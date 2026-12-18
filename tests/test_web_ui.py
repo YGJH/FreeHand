@@ -401,14 +401,38 @@ def test_the_add_project_button_opens_a_clickable_folder_chooser(page):
     root = Path(page.eval("view.overview.launch"))
     child = root / "workspace-child"
     child.mkdir()
+    (root / "notes.txt").write_text("x", encoding="utf-8")
     page.eval("$('add-project').click()")
-    page.wait_for("Boolean(document.querySelector('dialog.folder-dialog .folder-list button'))")
+    page.wait_for("Boolean(document.querySelector('dialog.folder-dialog .folder-tree .folder-node.current'))")
     assert page.eval("document.querySelector('dialog.folder-dialog .folder-path').value") == str(root)
-    page.eval("[...document.querySelectorAll('dialog.folder-dialog .folder-list button')]"
+    assert page.eval("Boolean(document.querySelector('[data-folder-action=home] svg') && "
+                     "document.querySelector('[data-folder-action=up] svg'))")
+    assert page.eval("[...document.querySelectorAll('dialog.folder-dialog .folder-entry.file')]"
+                     ".some(n => n.textContent === 'notes.txt')")
+    home_path = page.eval("document.querySelector('[data-folder-action=home]').dataset.path")
+    assert home_path
+    page.eval("document.querySelector('[data-folder-action=home]').click()")
+    page.wait_for("document.querySelector('dialog.folder-dialog .folder-path').value === "
+                  + json.dumps(home_path))
+    page.eval("[...document.querySelectorAll('dialog.folder-dialog .folder-places button')]"
+              ".find(b => b.textContent === 'Launch folder').click()")
+    page.wait_for("document.querySelector('dialog.folder-dialog .folder-path').value === "
+                  + json.dumps(str(root)))
+    page.eval("[...document.querySelectorAll('dialog.folder-dialog .folder-entry.folder')]"
               ".find(b => b.textContent === 'workspace-child').click()")
     page.wait_for("document.querySelector('dialog.folder-dialog .folder-path').value === "
                   + json.dumps(str(child)))
-    assert not page.eval("document.querySelector('dialog.folder-dialog .folder-bar button').disabled")
+    assert page.eval("document.querySelector('dialog.folder-dialog .folder-node.current').textContent") == \
+        "workspace-child"
+    assert not page.eval("document.querySelector('[data-folder-action=up]').disabled")
+    page.eval("document.querySelector('[data-folder-action=up]').click()")
+    page.wait_for("document.querySelector('dialog.folder-dialog .folder-path').value === "
+                  + json.dumps(str(root)))
+    page.eval("[...document.querySelectorAll('dialog.folder-dialog .folder-entry.folder')]"
+              ".find(b => b.textContent === 'workspace-child').click()")
+    page.wait_for("document.querySelector('dialog.folder-dialog .folder-path').value === "
+                  + json.dumps(str(child)))
+    assert not page.eval("document.querySelector('dialog.folder-dialog .row .btn.ink').disabled")
     page.eval("[...document.querySelectorAll('dialog.folder-dialog .row button')]"
               ".find(b => b.textContent === 'Choose this folder').click()")
     page.wait_for("view.cwd === " + json.dumps(str(child)) + " && !dialog.open && view.session === null")

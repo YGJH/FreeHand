@@ -33,6 +33,7 @@ const ICONS = {
   pin: "M9 4h6M10 4v5.5L7 13h10l-3-3.5V4M12 13v7",
   side: "M4 5h16v14H4zM9.5 5v14",
   file: "M7 3h7l4 4v14H7zM14 3v4h4",
+  home: "M4 11l8-7 8 7M6 10v10h4v-6h4v6h4V10", arrowUp: "M12 20V5M6 11l6-6 6 6",
   folder: "M3 7V5h6l2 2h10v13H3z", folderOpen: "M3 20V5h6l2 2h8v3M3 20l3-10h15l-3 10z", refresh: "M20 5v5h-5M20 10a8 8 0 1 0-1 7",
   terminal: "M3 5h18v14H3zM6 9l3 3-3 3M12 15h5",
   play: "M8 5.5v13l10.5-6.5z", panel: "M4 5h16v14H4zM14.5 5v14", code: "M8.5 7.5L4 12l4.5 4.5M15.5 7.5L20 12l-4.5 4.5",
@@ -705,32 +706,44 @@ function confirmDialog(title, text, action, { danger = false, extra = null } = {
   });
 }
 
-// The browser has no native folder dialog, so this lists directories for clicking through and choosing the folder to
-// work in. The path field stays editable for a path that is faster to type; nothing is chosen until the button.
+// The browser has no native folder dialog, so this is a tree: the trail of parent folders and the current folder's
+// children, one level at a time. Folders expand with a click; files are shown for context and are not selectable.
 function chooseFolder(start = "") {
   return openDialog((box, done) => {
     let current = start || "";
     let request = 0;
     const title = el("h2", "", "Choose a folder");
-    const hint = el("p", "", "Click a folder to open it, then choose this folder to work in.");
+    const hint = el("p", "", "Click a folder in the tree to expand it, then choose this folder to work in.");
+    const home = el("button", "btn quiet-btn folder-action");
+    home.type = "button";
+    home.dataset.folderAction = "home";
+    home.title = "Home";
+    home.setAttribute("aria-label", "Home");
+    home.append(icon("home"), el("span", "", "Home"));
+    home.disabled = true;
+    const up = el("button", "btn quiet-btn folder-action");
+    up.type = "button";
+    up.dataset.folderAction = "up";
+    up.title = "Up";
+    up.setAttribute("aria-label", "Up");
+    up.append(icon("arrowUp"), el("span", "", "Up"));
+    up.disabled = true;
     const pathInput = el("input", "folder-path");
     pathInput.type = "text";
     pathInput.value = current;
     pathInput.autocomplete = "off";
     pathInput.spellcheck = false;
     pathInput.setAttribute("aria-label", "Folder path");
-    const up = el("button", "btn quiet-btn", "Up");
-    up.type = "button";
-    up.disabled = true;
     const bar = el("div", "folder-bar");
-    bar.append(up, pathInput);
+    bar.append(home, up, pathInput);
     const places = el("div", "folder-places");
     const hiddenBox = el("input");
     hiddenBox.type = "checkbox";
     hiddenBox.setAttribute("aria-label", "Show hidden");
     const hidden = el("label", "folder-hidden");
     hidden.append(hiddenBox, el("span", "", "Show hidden"));
-    const list = el("div", "folder-list");
+    const tree = el("div", "folder-tree");
+    tree.setAttribute("role", "tree");
     const status = el("p", "lede folder-status", "");
     const cancel = el("button", "btn quiet-btn", "Cancel");
     cancel.type = "button";
@@ -739,12 +752,13 @@ function chooseFolder(start = "") {
     const row = el("div", "row");
     row.append(cancel, choose);
     const added = new Set();
-    const addPlace = (label, path) => {
+    const addPlace = (label, path, glyph = "") => {
       if (!path || added.has(label + path)) return;
       added.add(label + path);
       const button = el("button", "btn quiet-btn", label);
       button.type = "button";
       button.title = path;
+      if (glyph) button.prepend(icon(glyph));
       button.addEventListener("click", () => load(path));
       places.append(button);
     };
@@ -760,28 +774,55 @@ function chooseFolder(start = "") {
         if (mine !== request || !box.open) return;
         current = data.path;
         pathInput.value = current;
+        home.disabled = !data.home;
+        home.dataset.path = data.home || "";
         up.disabled = !data.parent;
         up.dataset.path = data.parent || "";
-        addPlace("Home", data.home);
-        addPlace("Launch folder", data.launch);
-        list.replaceChildren();
-        if (!data.items.length) list.append(el("p", "lede", "No folders here."));
-        for (const item of data.items) {
-          const button = el("button");
-          button.type = "button";
-          button.append(icon("folder"), el("span", "", item.name));
-          button.title = item.path;
-          button.addEventListener("click", () => load(item.path));
-          list.append(button);
+        addPlace("Launch folder", data.launch, "folder");
+        tree.replaceChildren();
+        const trail = Array.isArray(data.trail) && data.trail.length
+          ? data.trail : [{ name: current, path: current }];
+        const depth = trail.length - 1;
+        trail.forEach((node, index) => {
+          const ancestor = index < trail.length - 1;
+          const item = el(ancestor ? "button" : "div", `folder-node ${ancestor ? "ancestor" : "current"}`);
+          if (ancestor) item.type = "button";
+          item.style.paddingLeft = `${10 + index * 14}px`;
+          item.setAttribute("role", "treeitem");
+          item.setAttribute("aria-expanded", ancestor ? "false" : "true");
+          item.append(icon(ancestor ? "folder" : "folderOpen"), el("span", "", node.name));
+          item.title = node.path;
+          if (ancestor) item.addEventListener("click", () => load(node.path));
+          tree.append(item);
+        });
+        if (!data.items.length) {
+          const empty = el("p", "lede folder-empty", "This folder is empty.");
+          empty.style.paddingLeft = `${10 + (depth + 1) * 14}px`;
+          tree.append(empty);
         }
-        status.textContent = data.cut ? "Showing the first 2000 folders." : "";
+        for (const entry of data.items) {
+          const item = el(entry.directory ? "button" : "div",
+            `folder-entry ${entry.directory ? "folder" : "file"}`);
+          if (entry.directory) item.type = "button";
+          item.style.paddingLeft = `${10 + (depth + 1) * 14}px`;
+          item.setAttribute("role", "treeitem");
+          const mark = el("span", "tree-icon");
+          if (entry.directory) mark.append(icon("folder"));
+          else mark.innerHTML = fileIcon(entry.name);
+          item.append(mark, el("span", "", entry.name));
+          item.title = entry.path;
+          if (entry.directory) item.addEventListener("click", () => load(entry.path));
+          tree.append(item);
+        }
+        status.textContent = data.cut ? "Showing the first 2000 entries." : "";
         choose.disabled = false;
       } catch (error) {
         if (mine !== request || !box.open) return;
         status.textContent = error.message;
-        choose.disabled = true;
+        choose.disabled = !current;
       }
     };
+    home.addEventListener("click", () => { if (home.dataset.path) load(home.dataset.path); });
     up.addEventListener("click", () => { if (up.dataset.path) load(up.dataset.path); });
     pathInput.addEventListener("keydown", (event) => {
       if (event.key === "Enter") { event.preventDefault(); load(pathInput.value.trim()); }
@@ -789,7 +830,7 @@ function chooseFolder(start = "") {
     hiddenBox.addEventListener("change", () => load(current));
     cancel.addEventListener("click", () => done(null));
     choose.addEventListener("click", () => done(current));
-    box.append(title, hint, places, bar, hidden, list, status, row);
+    box.append(title, hint, bar, places, hidden, tree, status, row);
     setTimeout(() => { if (box.open) load(current); }, 0);
   }, "folder-dialog");
 }

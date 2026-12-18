@@ -705,10 +705,14 @@ def test_folder_browser_lists_subdirectories_without_files_or_hidden_entries(cli
     assert status == 200 and default["path"] == str(here) and default["launch"] == str(here)
     status, data = client.request("/api/folders?path=" + urllib.parse.quote(str(root)))
     assert status == 200 and data["path"] == str(root) and data["parent"] == str(here)
-    assert [item["name"] for item in data["items"]] == ["alpha", "Beta"]
-    assert all(Path(item["path"]).is_dir() for item in data["items"])
+    assert data["trail"][-1] == {"name": "browse-root", "path": str(root)}
+    assert data["trail"][0]["path"] == "/" and data["trail"][1]["path"] == "/" + root.parts[1]
+    assert [(item["name"], item["directory"]) for item in data["items"]] == [
+        ("alpha", True), ("Beta", True), ("notes.txt", False)]
+    assert all(Path(item["path"]).is_dir() == item["directory"] for item in data["items"])
     status, hidden = client.request("/api/folders?path=" + urllib.parse.quote(str(root)) + "&hidden=1")
-    assert [item["name"] for item in hidden["items"]] == [".private", "alpha", "Beta"]
+    assert [(item["name"], item["directory"]) for item in hidden["items"]] == [
+        (".private", True), ("alpha", True), ("Beta", True), ("notes.txt", False)]
     status, inside = client.request("/api/folders?path=" + urllib.parse.quote(str(root / "alpha")))
     assert status == 200 and inside["path"] == str(root / "alpha") and inside["items"] == []
     assert inside["parent"] == str(root)

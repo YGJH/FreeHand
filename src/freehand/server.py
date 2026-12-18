@@ -305,7 +305,7 @@ class Hub:
         return self.folder(data.get("cwd"))
 
     def folders(self, raw: Any, hidden: bool = False) -> dict[str, Any]:
-        """The subdirectories of *raw* (default: the launch folder), for the web folder chooser."""
+        """One level of *raw* (default: the launch folder) for the web folder tree: folders, files, and its trail."""
         path = self.folder(raw)
         try:
             entries = list(os.scandir(path))
@@ -316,14 +316,25 @@ class Hub:
             if not hidden and entry.name.startswith("."):
                 continue
             try:
-                if entry.is_dir():
-                    items.append({"name": entry.name, "path": entry.path})
+                items.append({"name": entry.name, "path": entry.path, "directory": entry.is_dir()})
             except OSError:
                 continue
-        items.sort(key=lambda item: item["name"].casefold())
+        items.sort(key=lambda item: (not item["directory"], item["name"].casefold()))
         parent = path.parent if path.parent != path else None
+        trail = []
+        if path.anchor:
+            base = Path(path.anchor)
+            trail.append({"name": path.anchor, "path": str(base)})
+            for part in path.parts[1:]:
+                base = base / part
+                trail.append({"name": part, "path": str(base)})
+        else:
+            base = Path()
+            for part in path.parts:
+                base = base / part
+                trail.append({"name": part, "path": str(base)})
         return {"path": str(path), "parent": str(parent) if parent else None,
-                "home": str(Path.home()), "launch": str(self.cwd),
+                "trail": trail, "home": str(Path.home()), "launch": str(self.cwd),
                 "items": items[:2000], "cut": len(items) > 2000}
 
     def controller(self, sid: str) -> Controller:

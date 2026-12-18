@@ -88,11 +88,15 @@
     "Extra request parameters (JSON)": "额外请求参数（JSON）", "Shell environment policy (JSON)": "Shell 环境策略（JSON）",
     "Custom endpoint API key (optional; kept in credential storage)": "自定义服务 API 密钥（可选，保存到凭据库）",
     "Choose a folder": "选择文件夹",
+    "Click a folder in the tree to expand it, then choose this folder to work in.":
+      "在树状列表中点击文件夹展开，再选择此文件夹作为工作目录。",
     "Click a folder to open it, then choose this folder to work in.":
       "点击文件夹进入，再选择此文件夹作为工作目录。",
     "Folder path": "文件夹路径", "Up": "上一层", "Home": "主目录", "Launch folder": "启动目录",
     "Show hidden": "显示隐藏文件夹", "Choose this folder": "选择此文件夹",
-    "No folders here.": "这里没有子文件夹。", "Showing the first 2000 folders.": "只显示前 2000 个文件夹。",
+    "This folder is empty.": "此文件夹为空。", "No folders here.": "这里没有子文件夹。",
+    "Showing the first 2000 entries.": "只显示前 2000 个项目。",
+    "Showing the first 2000 folders.": "只显示前 2000 个文件夹。",
     "Skill name": "技能名称", "New skill": "新建技能", "Save skill": "保存技能", "Edit": "编辑",
     "Import SKILL.md": "导入 SKILL.md", "Install & edit skills": "安装与编辑技能", "Your instructions": "你的指令",
     "Endpoint & gateway": "服务地址与网关", "Language & shortcuts": "语言与快捷键",
