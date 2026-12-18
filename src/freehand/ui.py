@@ -1910,6 +1910,10 @@ class Interactive:
                             goal.stop(self.dir)
                             self.renderer.notice("Goal cleared because you interrupted the turn.", "warn")
                         break
+                    cost = self.agent.meta.get("cost_usd") if self.agent.meta.get("cost_known", True) else None
+                    reminder = goal.cost_reminder(self.dir, cost)
+                    if reminder:
+                        self.renderer.notice(reminder, "warn")
                     attached = []
                     with self.queue_lock:
                         leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
@@ -2558,7 +2562,8 @@ class Interactive:
                 goal.stop(self.dir)
                 self.say("Goal cleared.", "dim")
             elif not arg:
-                self.say(goal.describe(goal.status(self.dir)))
+                cost = self.agent.meta.get("cost_usd") if self.agent.meta.get("cost_known", True) else None
+                self.say(goal.describe(goal.present(goal.status(self.dir), cost_usd=cost)))
             else:
                 _, problem = goal.reviewer_config()
                 if problem:
@@ -2568,7 +2573,7 @@ class Interactive:
                 if problem:
                     self.say(problem, "err")
                     return None
-                goal.start(self.dir, arg)
+                goal.start(self.dir, arg, cost_usd=self.agent.meta.get("cost_usd") or 0.0)
                 message = goal.initial_message(arg)
                 self.say(f"Goal set: {arg}")
                 self.renderer.user(message)

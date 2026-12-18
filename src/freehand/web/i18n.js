@@ -101,6 +101,11 @@
       "设置持续目标：一直做到达成为止（/goal off 清除）",
     "No goal is set.": "当前没有设置目标。", "Use /goal TEXT to set a goal.": "使用 /goal TEXT 设置目标。",
     "Goal cleared": "目标已清除", "Goal cleared because you interrupted the turn.": "已中断当前回合，目标已清除。",
+    "Goal cost reminder": "目标成本提醒", "Goal cost reminder (USD)": "目标成本提醒（美元）",
+    "Notify once when a goal's cost passes this amount (USD). It never stops the goal.":
+      "当目标成本超过此金额（美元）时通知一次；不会停止目标。",
+    "Cost reminder saved": "成本提醒已保存", "Cost reminder cleared": "成本提醒已清除",
+    "Enter a non-negative USD amount.": "请输入非负的美元金额。",
     "Goal mode": "目标模式", "Goal reviewer": "目标审阅代理",
     "Goal reviewer connection": "目标审阅代理连接", "Goal reviewer model": "目标审阅代理模型",
     "Not set (disable /goal)": "未设置（禁用 /goal）", "Model (optional)": "模型（可选）",

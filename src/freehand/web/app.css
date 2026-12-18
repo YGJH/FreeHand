@@ -1315,6 +1315,8 @@ dialog.settings .tabs nav button.on { background: var(--fill-strong); color: var
 dialog.settings .pane { margin-top: 40px; padding: 0; overflow: visible; display: block;
   animation: fade-in .18s var(--ease); }
 dialog.settings .pane .workbench, dialog.settings .settings-more .workbench { display: block; padding: 0; }
+.goal-chip { color: var(--muted); font-variant-numeric: tabular-nums; max-width: 320px; overflow: hidden;
+             text-overflow: ellipsis; white-space: nowrap; }
 dialog.settings .goal-reviewer-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
   justify-content: flex-end; }
 dialog.settings .goal-reviewer-controls input[type="text"] { width: 160px; margin-top: 0; }

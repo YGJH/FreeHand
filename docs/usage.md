@@ -116,7 +116,10 @@ Every third stop the configured goal reviewer checks whether the goal is achieve
 Settings → General (a saved connection, with an optional model override); `/goal` is disabled until one is set.
 In `config.json`, `goal_reviewer` is `{"connection": "<saved connection id>", "model": "<optional>"}` or a direct
 connection object (`provider`, `model`, `api_base`, `api_key_env`, `auth`). The command works in the terminal and
-the browser interface.
+the browser interface. The browser shows the goal's round, next review countdown, cost and elapsed time; the
+terminal shows them with `/goal`. A `goal_cost_reminder_usd` setting gives a one-time notice when the goal's cost
+passes that amount, without stopping the goal. The reviewer also receives read-only workspace evidence: file list,
+git status/diff summary, and recent command exit codes and output.
 
 With `auto`, supported terminals notify Freehand when their appearance changes. Other terminals are detected at
 startup; run `/theme auto` again to request a fresh background reading. Explicit `light` and `dark` selections stay

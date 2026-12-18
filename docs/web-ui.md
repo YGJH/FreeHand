@@ -73,7 +73,8 @@ add model tools, change messages, or introduce automatic agent workflows.
   servers, Skills); Data (Usage, Workspaces, Trash); and Freehand (Advanced, About, with the service's health). Each
   page has a title and a line on what it is for; its settings are rows grouped into cards, a name on the left and
   the control on the right. Settings opens on General once a model is connected, on Models before. **General →
-  Goal reviewer** chooses the connection that reviews `/goal` progress; unset disables `/goal`. Small windows use
+  Goal reviewer** chooses the connection that reviews `/goal` progress; unset disables `/goal`, and a **Goal cost
+  reminder** gives a one-time notice without stopping the goal. Small windows use
   a section picker above the content.
 
 - **Conversations** lists sessions without a project directly, separate from **Projects**, which contains only

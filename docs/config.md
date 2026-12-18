@@ -44,6 +44,7 @@ replaced by defaults and never written over.
 | `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
 | `gateway` | an object | none | one service for several model families: see [gateway.md](gateway.md) |
 | `goal_reviewer` | object | none | `/goal` reviewer: saved connection id + model; unset disables `/goal` |
+| `goal_cost_reminder_usd` | number or `null` | none | one-time notice when a goal's cost reaches this USD amount |
 | `mcp_servers` | `{"<name>": {...}}` | none | MCP servers, written by `freehand mcp add`: see [MCP servers](usage.md#mcp-servers) |
 
 `model`, `api_base`, `api_key_env`, `auth`, `request_extra` and `service_tier` belong to the `provider` in the same

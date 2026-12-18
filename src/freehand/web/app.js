@@ -1283,6 +1283,7 @@ function tick() {
   const took = boxes[boxes.length - 1];
   if (took && view.turnStart) took.textContent = duration((Date.now() - view.turnStart) / 1000);
   if (view.tool) view.tool.status.textContent = `running · ${duration((Date.now() - view.tool.started) / 1000)}`;
+  if ($("goal-chip")) drawGoal();
 }
 setInterval(tick, 1000);
 const working = (label) => { view.label = label; tick(); };
@@ -1864,7 +1865,10 @@ function showEvent(ev) {
       break;
     case "goal":
       if (ev.state) setState(ev.state);
-      if (ev.message && !view.replaying) toast(ev.message);
+      if (ev.message && !view.replaying) {
+        if (ev.status === "reminder" || ev.status === "unavailable") notice(ev.message);
+        else toast(ev.message);
+      }
       break;
     case "hello":
     case "idle":
@@ -2826,6 +2830,7 @@ function setState(state) {
   $("crumb").textContent = state ? (state.project === null ? "No project" : baseName(state.project || state.cwd)) : "";
   $("crumb").title = state?.cwd || "";
   drawModel();
+  drawGoal();
   $("more").disabled = !state;
   if (state) $("new").removeAttribute("aria-current"); else $("new").setAttribute("aria-current", "page");
   if (!state) { setChanges(null); hint(); return; }
@@ -3015,6 +3020,24 @@ function drawModel() {
   // whose plan or key the open conversation uses (or a new one would), beside Settings where it is changed
   drawService(from.service || "");
   chip.hidden = !from.model;
+}
+
+function drawGoal() {
+  const chip = $("goal-chip");
+  if (!chip) return;
+  const goal = view.state?.goal;
+  if (!goal || !goal.text) { chip.hidden = true; return; }
+  chip.hidden = false;
+  chip.title = goal.text;
+  const parts = [];
+  if (goal.achieved) parts.push("Goal achieved");
+  else if (goal.active) {
+    parts.push("Goal", `round ${goal.rounds ?? goal.stops ?? 0}`);
+    if (goal.next_review != null) parts.push(`review in ${goal.next_review}`);
+  } else parts.push("Goal paused");
+  if (goal.cost_usd != null) parts.push(`$${Number(goal.cost_usd).toFixed(2)}`);
+  if (goal.created) parts.push(duration(Math.max(0, Date.now() / 1000 - goal.created)));
+  chip.textContent = parts.join(" · ");
 }
 
 function hint() {
@@ -6055,6 +6078,30 @@ async function openSettings(tab = null, adding = null) {
         goalControls.append(reviewSelect, reviewModel, goalSave);
         pane.append(card("Goal reviewer",
           "The agent that checks whether a /goal is achieved. Not set disables /goal mode.", goalControls));
+        const reminderInput = el("input");
+        reminderInput.type = "number";
+        reminderInput.min = "0";
+        reminderInput.step = "0.01";
+        reminderInput.value = data.goal_cost_reminder_usd ?? "";
+        reminderInput.placeholder = "e.g. 5";
+        reminderInput.setAttribute("aria-label", "Goal cost reminder (USD)");
+        const reminderSave = el("button", "btn", "Save");
+        reminderSave.type = "button";
+        reminderSave.addEventListener("click", guard(async () => {
+          const raw = reminderInput.value.trim();
+          const value = raw === "" ? null : Number(raw);
+          if (raw !== "" && (!Number.isFinite(value) || value < 0)) {
+            toast("Enter a non-negative USD amount.");
+            return;
+          }
+          if (await set("goal_cost_reminder_usd", value)) {
+            toast(raw === "" ? "Cost reminder cleared" : "Cost reminder saved");
+          }
+        }));
+        const reminderControls = el("div", "goal-reviewer-controls");
+        reminderControls.append(reminderInput, reminderSave);
+        pane.append(card("Goal cost reminder",
+          "Notify once when a goal's cost passes this amount (USD). It never stops the goal.", reminderControls));
         pane.append(el("h3", "", "Notifications"));
         const blocked = "Notifications are blocked for this page: allow them in the browser's settings for this "
           + "site, then turn this on again.";

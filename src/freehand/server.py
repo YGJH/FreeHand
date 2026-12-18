@@ -20,6 +20,7 @@ import csv
 import io
 import hmac
 import json
+import math
 import os
 import queue
 import re
@@ -582,6 +583,7 @@ class Hub:
                         for n, spec in mcp.servers(s).items()],
                 "skills": session.skills(cwd or auth.home(), project=cwd is not None and session.trust(cwd) is True),
                 "goal_reviewer": s.get("goal_reviewer"), "connection_options": self.connection_options(s),
+                "goal_cost_reminder_usd": s.get("goal_cost_reminder_usd"),
                 "instructions": str(user) if user else None, "home": str(auth.home()), "version": __version__,
                 "paths": {"config": str(session.settings_path()), "sessions": str(session.sessions_dir())}}
 
@@ -1197,6 +1199,18 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "projects"]:
             return {"path": hub.list_project(data.get("path"), not data.get("remove"))}
         if parts == ["api", "settings"]:
+            if str(data.get("key")) == "goal_cost_reminder_usd":
+                value = data.get("value")
+                if value is None:
+                    kept = session.read_settings()
+                    kept.pop("goal_cost_reminder_usd", None)
+                    session.write_settings(kept)
+                else:
+                    if (isinstance(value, bool) or not isinstance(value, (int, float))
+                            or not math.isfinite(value) or value < 0 or value > 1e9):
+                        raise ApiError(400, "Enter a non-negative USD amount for the goal cost reminder.")
+                    session.save_setting("goal_cost_reminder_usd", float(value))
+                return hub.settings(hub.location(data))
             if str(data.get("key")) == "goal_reviewer":
                 value = data.get("value")
                 if value is None:

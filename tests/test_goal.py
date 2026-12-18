@@ -67,6 +67,8 @@ def test_web_goal_command_continues_until_the_reviewer_achieves_it(isolated_home
         wait_until(lambda: client.request(at)[1]["state"]["goal"]["achieved"] is True, what="goal achieved")
         state = client.request(at)[1]["state"]
         assert state["goal"]["active"] is False and state["goal"]["reviews"] == 1
+        assert state["goal"]["rounds"] == 3 and state["goal"]["next_review"] is None
+        assert "cost_usd" in state["goal"] and "elapsed_s" in state["goal"]
         assert len(main.requests) == 3 and len(reviewer.requests) == 1
         assert "working three" in json.dumps(client.request(at)[1]["history"])
         # The same command can show status and clear an unfinished goal.
@@ -105,6 +107,59 @@ def test_terminal_goal_command_auto_continues_and_marks_achieved(isolated_home, 
         assert "terminal task" in users[0] and users[1:] == [goal.KEEP_GOING, goal.KEEP_GOING]
     finally:
         main.close()
+        reviewer.close()
+
+
+def test_goal_present_shows_rounds_next_review_cost_and_elapsed():
+    state = {"text": "solve", "active": True, "stops": 2, "reviews": 0, "created": 100.0, "cost_start": 1.0}
+    shown = goal.present(state, cost_usd=2.5, now=160.0)
+    assert shown["rounds"] == 2 and shown["next_review"] == 1
+    assert shown["cost_usd"] == 1.5 and shown["elapsed_s"] == 60.0
+    text = goal.describe(shown)
+    assert "round 2" in text and "next review in 1" in text and "$1.50" in text and "1m 0s" in text
+    assert goal.present({**state, "achieved": True}, cost_usd=2.5, now=160.0)["next_review"] is None
+
+
+def test_cost_reminder_is_soft_and_fires_once(isolated_home, tmp_path):
+    session_dir = tmp_path / "goal-session"
+    (session_dir / ".state").mkdir(parents=True)
+    goal.start(session_dir, "solve", cost_usd=1.0)
+    session.save_setting("goal_cost_reminder_usd", 2.0)
+    assert goal.cost_reminder(session_dir, 2.5) is None
+    reminder = goal.cost_reminder(session_dir, 3.0)
+    assert reminder and "$2.00 spent" in reminder and "/goal off" in reminder
+    assert goal.status(session_dir)["active"] is True
+    assert goal.cost_reminder(session_dir, 3.5) is None
+
+
+def test_reviewer_receives_read_only_workspace_evidence(isolated_home, tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "result.txt").write_text("score 0.91", encoding="utf-8")
+    d = session.create(work, interactive=True)
+    outputs = d / "log" / "outputs"
+    outputs.mkdir(parents=True)
+    outfile = outputs / "t001_c1.txt"
+    outfile.write_text("$ pytest -q\nFAILED test_x.py::test_score\n1 failed\n", encoding="utf-8")
+    journal = d / "log" / "journal.jsonl"
+    journal.write_text(
+        json.dumps({"ts": 1, "turn": 1, "kind": "tool_call", "tool": "bash",
+                    "args": json.dumps({"command": "pytest -q"})}) + "\n" +
+        json.dumps({"ts": 2, "turn": 1, "kind": "tool_result", "tool": "bash", "exit_code": 1,
+                    "killed": False, "duration_s": 0.5, "chars": 40, "output": str(outfile)}) + "\n",
+        encoding="utf-8")
+    evidence = goal.workspace_evidence(d)
+    assert "result.txt" in evidence and "pytest -q" in evidence
+    assert "exit 1" in evidence and "FAILED test_x.py::test_score" in evidence
+    reviewer = FakeChat([{"content": "keep going, don't give up."}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        answer, _ = goal.review(d, "raise the score")
+        assert answer == "continue"
+        sent = json.dumps(reviewer.requests[0])
+        assert "result.txt" in sent and "FAILED test_x.py::test_score" in sent and "exit 1" in sent
+    finally:
         reviewer.close()
 
 
@@ -147,5 +202,11 @@ def test_goal_reviewer_is_chosen_in_settings_and_goal_is_disabled_when_unset(iso
             "value": {"connection": "missing"}})[0] == 400
         assert client.request("/api/settings", {"key": "goal_reviewer", "value": None})[0] == 200
         assert client.request("/api/settings")[1]["goal_reviewer"] is None
+        status, shown = client.request("/api/settings", {"key": "goal_cost_reminder_usd", "value": 5})
+        assert status == 200 and shown["goal_cost_reminder_usd"] == 5.0
+        assert client.request("/api/settings", {"key": "goal_cost_reminder_usd", "value": -1})[0] == 400
+        assert client.request("/api/settings", {"key": "goal_cost_reminder_usd", "value": True})[0] == 400
+        assert client.request("/api/settings", {"key": "goal_cost_reminder_usd", "value": None})[0] == 200
+        assert client.request("/api/settings")[1]["goal_cost_reminder_usd"] is None
     finally:
         client.close()

@@ -295,6 +295,7 @@ class Controller:
         info = session.info(self.dir)
         with self.lock:
             queued, waiting = list(self.queued), list(self.waiting)
+        cost = m.get("cost_usd") if m.get("cost_known", True) else None
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
@@ -317,7 +318,7 @@ class Controller:
                 "commands": m.get("bash_calls", 0), "items": len(self.agent.items),
                 "undo_off": self.snaps.disabled, "queued": queued,
                 "queued_messages": waiting, "pending": dict(self.pending),
-                "goal": goal.status(self.dir)}
+                "goal": goal.present(goal.status(self.dir), cost_usd=cost)}
 
     def invalidate_suggestion(self, *, persist: bool = True) -> None:
         self.suggestions.cancel()
@@ -614,7 +615,8 @@ class Controller:
             self.emit({"type": "goal", "status": "cleared", "message": "Goal cleared", "state": state})
             return {"ok": True, "goal": None, "state": state}
         if not stripped:
-            return {"goal": goal.status(self.dir), "state": self.state()}
+            cost = self.agent.meta.get("cost_usd") if self.agent.meta.get("cost_known", True) else None
+            return {"goal": goal.present(goal.status(self.dir), cost_usd=cost), "state": self.state()}
         if self.busy:
             raise ControlError("Wait for the current turn to finish before setting a new goal.")
         _, problem = goal.reviewer_config()
@@ -623,7 +625,7 @@ class Controller:
         problem = session.credentials_problem(self.agent.cfg)
         if problem:
             raise ControlError(problem)
-        goal.start(self.dir, stripped)
+        goal.start(self.dir, stripped, cost_usd=self.agent.meta.get("cost_usd") or 0.0)
         try:
             result = self.send(goal.initial_message(stripped), [], mode="steer")
         except Exception:
@@ -631,7 +633,7 @@ class Controller:
             raise
         state = self.state()
         self.emit({"type": "goal", "status": "set", "message": f"Goal set: {stripped}", "state": state})
-        return {"result": result, "goal": goal.status(self.dir), "state": state}
+        return {"result": result, "goal": state.get("goal"), "state": state}
 
     def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
         try:
@@ -644,6 +646,11 @@ class Controller:
                                    "message": "Goal cleared because you interrupted the turn.",
                                    "state": self.state()})
                     break
+                cost = self.agent.meta.get("cost_usd") if self.agent.meta.get("cost_known", True) else None
+                reminder = goal.cost_reminder(self.dir, cost)
+                if reminder:
+                    self.emit({"type": "goal", "status": "reminder", "message": reminder,
+                               "state": self.state()})
                 with self.lock:
                     leftovers = self.agent.take_pending(limit=1)
                     message, parts = leftovers[0] if leftovers else (None, [])
