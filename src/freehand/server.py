@@ -1236,6 +1236,8 @@ class Handler(BaseHTTPRequestHandler):
                 url = hub.html_previews.url(path) if action == "browser" and path.suffix.lower() in HTML_FILES else ""
                 linked_file_action(path, action, browser_url=url, editor=str(data.get("editor", "code")))
                 return {"ok": True}
+            if action == "goal":
+                return c.goal_command(str(data.get("text") or ""))
             if action == "message":
                 images = []
                 for img in (data.get("images") or [])[:IMAGES_MAX]:

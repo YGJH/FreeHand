@@ -40,8 +40,8 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, session,
-                      style, tui, usercommands)
+from freehand import (__version__, attachments, brand, cli, connections, export, goal, hooks, inputs, meter,
+                      session, style, tui, usercommands)
 from freehand.runtime import auth, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
@@ -51,6 +51,7 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")      # offered for a model w
 # the commands as /help groups them; the `/` menu lists them in this order
 COMMAND_GROUPS = [
     ("Conversation", {
+        "/goal": "set a goal to keep working toward until achieved (/goal TEXT, /goal off)",
         "/diff": "file changes since your last message (/diff all: since the first; /diff PATH: one file)",
         "/undo": "put the files back as they were before your last message",
         "/copy": "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)",
@@ -1905,6 +1906,9 @@ class Interactive:
                 attached = images or []
                 while message:
                     if not self.send(message, attached):
+                        if self.stopping and goal.status(self.dir):
+                            goal.stop(self.dir)
+                            self.renderer.notice("Goal cleared because you interrupted the turn.", "warn")
                         break
                     attached = []
                     with self.queue_lock:
@@ -1914,6 +1918,20 @@ class Interactive:
                     message = "\n\n".join(leftovers) if leftovers else None
                     if message:
                         self.renderer.user(message)
+                        continue
+                    decision = goal.advance(
+                        self.dir, on_review=lambda: self.renderer.notice(
+                            "Every third stop: DeepSeek is reviewing the goal…"))
+                    if decision["action"] == "achieved":
+                        self.renderer.notice(decision["message"], "ok")
+                        break
+                    if decision["action"] == "continue":
+                        if decision.get("detail"):
+                            self.renderer.notice(decision["detail"], "warn")
+                        message = decision["message"]
+                        self.renderer.user(message)
+                        continue
+                    break
             finally:
                 with self.queue_lock:
                     self.return_pending()
@@ -2535,6 +2553,22 @@ class Interactive:
                      "dim")
         elif cmd == "/fork":
             self.fork()
+        elif cmd == "/goal":
+            if arg.lower() in ("off", "stop", "clear", "none"):
+                goal.stop(self.dir)
+                self.say("Goal cleared.", "dim")
+            elif not arg:
+                self.say(goal.describe(goal.status(self.dir)))
+            else:
+                problem = session.credentials_problem(self.agent.cfg)
+                if problem:
+                    self.say(problem, "err")
+                    return None
+                goal.start(self.dir, arg)
+                message = goal.initial_message(arg)
+                self.say(f"Goal set: {arg}")
+                self.renderer.user(message)
+                self.start_turn(message)
         elif cmd == "/status":
             self.status()
         elif cmd == "/context":

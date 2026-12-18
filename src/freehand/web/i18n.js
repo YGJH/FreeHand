@@ -97,6 +97,10 @@
     "This folder is empty.": "此文件夹为空。", "No folders here.": "这里没有子文件夹。",
     "Showing the first 2000 entries.": "只显示前 2000 个项目。",
     "Showing the first 2000 folders.": "只显示前 2000 个文件夹。",
+    "set a persistent goal: keep working until achieved (/goal off clears)":
+      "设置持续目标：一直做到达成为止（/goal off 清除）",
+    "No goal is set.": "当前没有设置目标。", "Use /goal TEXT to set a goal.": "使用 /goal TEXT 设置目标。",
+    "Goal cleared": "目标已清除", "Goal cleared because you interrupted the turn.": "已中断当前回合，目标已清除。",
     "Skill name": "技能名称", "New skill": "新建技能", "Save skill": "保存技能", "Edit": "编辑",
     "Import SKILL.md": "导入 SKILL.md", "Install & edit skills": "安装与编辑技能", "Your instructions": "你的指令",
     "Endpoint & gateway": "服务地址与网关", "Language & shortcuts": "语言与快捷键",

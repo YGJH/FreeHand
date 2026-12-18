@@ -1862,6 +1862,10 @@ function showEvent(ev) {
     case "suggestion":
       if (!view.replaying) window.freehandSuggestions?.display(ev);
       break;
+    case "goal":
+      if (ev.state) setState(ev.state);
+      if (ev.message && !view.replaying) toast(ev.message);
+      break;
     case "hello":
     case "idle":
       setState(ev.state);
@@ -4539,6 +4543,7 @@ const runShell = async (text) => {
 
 // What typing "/" offers. Each does its thing here, in the page; nothing of it goes to the model.
 const COMMANDS = [
+  ["/goal", "set a persistent goal: keep working until achieved (/goal off clears)", () => {}],
   ["/new", "start a new session in this folder", () => clearSession()],
   ["/model", "switch the model", () => pickModelAndEffort()],
   ["/effort", "reasoning effort", () => pickEffort($("model"))],
@@ -4563,10 +4568,33 @@ const COMMANDS = [
   ["/help", "keys and commands", () => help()],
 ];
 
+const goalCommand = guard(async (text) => {
+  const arg = text.trim().slice("/goal".length).trim();
+  if (arg.toLowerCase() === "off" || arg.toLowerCase() === "stop" || arg.toLowerCase() === "clear") {
+    if (!view.session) { toast("No goal is set."); return; }
+    const result = await api(at("goal"), { text: arg });
+    if (result.state) setState(result.state);
+    toast("Goal cleared");
+    return;
+  }
+  if (!arg) {
+    if (!view.session) { toast("Use /goal TEXT to set a goal."); return; }
+    const result = await api(at("goal"), { text: "" });
+    const state = result.goal;
+    toast(!state?.text ? "No goal is set. Use /goal TEXT." : state.achieved
+      ? `Goal achieved: ${state.text}` : `Goal: ${state.text}`);
+    return;
+  }
+  if (!(await ensureSession())) return;
+  const result = await api(at("goal"), { text: arg });
+  if (result.state) setState(result.state);
+});
+
 // "ran", "unknown" (said so, the text stays in the input), or "message": a command that is a message (the server
 // puts in its text), or a path such as /usr/local/bin, sent as it is.
 function runCommand(text) {
   const name = text.split(/\s/)[0];
+  if (name === "/goal") { void goalCommand(text); return "ran"; }
   const found = COMMANDS.find((c) => c[0] === name);
   if (found) { found[2](); return "ran"; }
   if (view.commands.some((c) => `/${c.name}` === name.toLowerCase())) return "message";

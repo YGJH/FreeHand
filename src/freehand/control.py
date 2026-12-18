@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import attachments, export, hooks, inputs, session, ui
+from freehand import attachments, export, goal, hooks, inputs, session, ui
 from freehand.runtime import imagefiles
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError, Snapshots
@@ -316,7 +316,8 @@ class Controller:
                 "steer": bool(hasattr(self.agent.provider, "steerable") and self.agent.provider.steerable(self.agent)),
                 "commands": m.get("bash_calls", 0), "items": len(self.agent.items),
                 "undo_off": self.snaps.disabled, "queued": queued,
-                "queued_messages": waiting, "pending": dict(self.pending)}
+                "queued_messages": waiting, "pending": dict(self.pending),
+                "goal": goal.status(self.dir)}
 
     def invalidate_suggestion(self, *, persist: bool = True) -> None:
         self.suggestions.cancel()
@@ -604,16 +605,46 @@ class Controller:
         """The messages the person sent as turns (not the ones delivered mid-turn), oldest first."""
         return [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
 
+    def goal_command(self, text: str) -> dict[str, Any]:
+        """The web `/goal` command: set, show or clear the persistent goal."""
+        stripped = text.strip()
+        if stripped.lower() in ("off", "stop", "clear", "none"):
+            goal.stop(self.dir)
+            state = self.state()
+            self.emit({"type": "goal", "status": "cleared", "message": "Goal cleared", "state": state})
+            return {"ok": True, "goal": None, "state": state}
+        if not stripped:
+            return {"goal": goal.status(self.dir), "state": self.state()}
+        if self.busy:
+            raise ControlError("Wait for the current turn to finish before setting a new goal.")
+        problem = session.credentials_problem(self.agent.cfg)
+        if problem:
+            raise ControlError(problem)
+        goal.start(self.dir, stripped)
+        try:
+            result = self.send(goal.initial_message(stripped), [], mode="steer")
+        except Exception:
+            goal.stop(self.dir)
+            raise
+        state = self.state()
+        self.emit({"type": "goal", "status": "set", "message": f"Goal set: {stripped}", "state": state})
+        return {"result": result, "goal": goal.status(self.dir), "state": state}
+
     def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
         try:
             message: str | None = text
             while message:
                 if not self.turn(message, images):
+                    if self.stopping and goal.status(self.dir):
+                        goal.stop(self.dir)
+                        self.emit({"type": "goal", "status": "cleared",
+                                   "message": "Goal cleared because you interrupted the turn.",
+                                   "state": self.state()})
                     break
                 with self.lock:
                     leftovers = self.agent.take_pending(limit=1)
                     message, parts = leftovers[0] if leftovers else (None, [])
-                    mode = "steer"
+                    mode, images = "steer", []
                     images = [("image", base64.b64decode(p["image_url"].split(",", 1)[1])) for p in parts]
                     if message is None and self.deferred:
                         message, images = self.deferred.pop(0)
@@ -625,8 +656,25 @@ class Controller:
                         self.emit({"type": "user", "text": message, "images": len(images),
                                    "queue_id": entry.get("id") if entry else None,
                                    "pics": [p["image_url"] for p in parts], "n": len(self.asked())})
-                    else:
-                        break
+                if message:
+                    continue
+                decision = goal.advance(
+                    self.dir, on_review=lambda: self.emit(
+                        {"type": "goal", "status": "reviewing",
+                         "message": "Every third stop: DeepSeek is reviewing the goal…",
+                         "state": self.state()}))
+                if decision["action"] == "achieved":
+                    self.emit({"type": "goal", "status": "achieved", "message": decision["message"],
+                               "state": self.state()})
+                    break
+                if decision["action"] == "continue":
+                    if decision.get("detail"):
+                        self.emit({"type": "goal", "status": "unavailable", "message": decision["detail"],
+                                   "state": self.state()})
+                    message, images = decision["message"], []
+                    self.emit({"type": "user", "text": message, "images": 0, "n": len(self.asked())})
+                    continue
+                break
         finally:
             if self.tail:
                 self.tail.set()

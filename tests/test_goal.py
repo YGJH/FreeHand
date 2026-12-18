@@ -1,0 +1,108 @@
+"""Goal mode: automatic continuation, a DeepSeek review every third stop, and the web /goal command."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from fake_providers import FakeChat
+from fakes import FakeResponses, say
+from repl_driver import wait_until
+from test_server import Client
+from freehand import goal, session
+
+
+def test_reviewer_parses_only_the_two_allowed_answers(isolated_home, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    assert goal.verdict("goal achieved.") == "achieved"
+    assert goal.verdict("goal achieve.") == "achieved"
+    assert goal.verdict("keep going, don't give up.") == "continue"
+    assert goal.verdict("I cannot do that.") == "continue"
+    assert goal.verdict("") == "continue"
+    assert "finish kaggle" in goal.initial_message("finish kaggle")
+    assert "finish kaggle" in goal.describe({"text": "finish kaggle", "active": True, "stops": 0, "reviews": 0})
+    monkeypatch.setattr(session, "load_settings", lambda: {})
+    verdict, detail = goal.review(Path("/tmp/nonexistent-goal-session"), "finish kaggle")
+    assert verdict == "unavailable" and "DEEPSEEK_API_KEY" in detail
+
+
+def test_advance_reviews_every_third_stop_and_never_stops_for_a_continue(isolated_home, tmp_path):
+    reviewer = FakeChat([{"content": "keep going, don't give up."}, {"content": "goal achieved."}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "deepseek-v4-pro", "auth": "none"})
+        session_dir = tmp_path / "goal-session"
+        (session_dir / ".state").mkdir(parents=True)
+        goal.start(session_dir, "solve the task")
+        decisions = [goal.advance(session_dir) for _ in range(3)]
+        assert [d["action"] for d in decisions] == ["continue", "continue", "continue"]
+        assert len(reviewer.requests) == 1
+        state = goal.status(session_dir)
+        assert state["stops"] == 3 and state["reviews"] == 1 and state["active"] is True
+        # A second review at stop 6 can end the goal; after that nothing continues it.
+        for _ in range(3):
+            last = goal.advance(session_dir)
+        assert last["action"] == "achieved" and last["message"] == goal.ACHIEVED
+        assert len(reviewer.requests) == 2
+        state = goal.status(session_dir)
+        assert state["active"] is False and state["achieved"] is True
+        assert goal.advance(session_dir)["action"] == "none"
+    finally:
+        reviewer.close()
+
+
+def test_web_goal_command_continues_until_the_reviewer_achieves_it(isolated_home, tmp_path):
+    main = FakeResponses([[say("working one")], [say("working two")], [say("working three")],
+                         [say("second one")], [say("second two")], [say("second three")]])
+    reviewer = FakeChat([{"content": "goal achieved."}, {"content": "goal achieved."}])
+    client = Client(tmp_path / "project")
+    try:
+        session.set_trust(client.hub.cwd, True)
+        session.save_setting("api_base", main.url)
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "deepseek-v4-pro", "auth": "none"})
+        sid = client.request("/api/sessions", {})[1]["id"]
+        at = f"/api/sessions/{sid}"
+        status, result = client.request(at + "/goal", {"text": "solve the task"})
+        assert status == 200 and result["result"] == "started"
+        wait_until(lambda: client.request(at)[1]["state"]["goal"]["achieved"] is True, what="goal achieved")
+        state = client.request(at)[1]["state"]
+        assert state["goal"]["active"] is False and state["goal"]["reviews"] == 1
+        assert len(main.requests) == 3 and len(reviewer.requests) == 1
+        assert "working three" in json.dumps(client.request(at)[1]["history"])
+        # The same command can show status and clear an unfinished goal.
+        assert client.request(at + "/goal", {"text": ""})[1]["goal"]["achieved"] is True
+        status, result = client.request(at + "/goal", {"text": "another task"})
+        assert status == 200 and result["result"] == "started"
+        wait_until(lambda: not client.request(at)[1]["state"]["busy"], what="second goal turn ends")
+        assert client.request(at + "/goal", {"text": "off"})[0] == 200
+        assert client.request(at + "/goal", {"text": ""})[1]["goal"] is None
+    finally:
+        main.close()
+        reviewer.close()
+        client.close()
+
+
+def test_terminal_goal_command_auto_continues_and_marks_achieved(isolated_home, tmp_path):
+    import io
+    from prompt_toolkit.output import DummyOutput
+    from rich.console import Console
+    from freehand import ui
+
+    main = FakeResponses([[say("one")], [say("two")], [say("three")]])
+    reviewer = FakeChat([{"content": "goal achieved."}])
+    try:
+        session.save_setting("api_base", main.url)
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "deepseek-v4-pro", "auth": "none"})
+        d = session.create(tmp_path, interactive=True)
+        app = ui.Interactive(d, tmp_path, pt_output=DummyOutput(),
+                             console=Console(file=io.StringIO(), width=120))
+        assert app.handle("/goal terminal task") is None
+        wait_until(lambda: (goal.status(d) or {}).get("achieved") is True, what="terminal goal achieved")
+        assert len(main.requests) == 3 and len(reviewer.requests) == 1
+        users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
+                 if i.get("role") == "user"]
+        assert "terminal task" in users[0] and users[1:] == [goal.KEEP_GOING, goal.KEEP_GOING]
+    finally:
+        main.close()
+        reviewer.close()

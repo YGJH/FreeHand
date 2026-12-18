@@ -93,6 +93,7 @@ sharing.
 | `/theme auto` | follow terminal appearance where supported; run again to recheck the background |
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
+| `/goal` | set a persistent goal; keeps working until a DeepSeek reviewer says achieved (`/goal off` clears) |
 | `/context` | open the model's editable transcript in `$EDITOR` |
 | `/skills` | the skills this folder's sessions are told about |
 | `/diff` | what the files changed since your last message (`/diff all`: the whole session; `/diff PATH` for one) |
@@ -108,6 +109,12 @@ sharing.
 | `/login` | continue with ChatGPT or paste an API key (typed unseen) |
 | `/logout` | remove the ChatGPT sign-in or a saved key; asks which when there are several |
 | `/help`, `/quit` (or `/exit`) | commands by group and the keys; leave |
+
+**Goal mode.** `/goal TEXT` starts a goal and, after each normal reply, sends the model `keep going, don't give up.`
+Every third stop a DeepSeek reviewer checks whether the goal is achieved; only `goal achieved.` ends it. `/goal`
+shows the goal, its stop count and reviews; `/goal off` clears it. The reviewer uses `goal_reviewer` in `config.json`
+when present, otherwise a saved DeepSeek connection or the built-in DeepSeek preset with `DEEPSEEK_API_KEY`
+(`freehand login deepseek`). The command works in the terminal and the browser interface.
 
 With `auto`, supported terminals notify Freehand when their appearance changes. Other terminals are detected at
 startup; run `/theme auto` again to request a fresh background reading. Explicit `light` and `dark` selections stay
