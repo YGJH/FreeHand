@@ -53,6 +53,11 @@ RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
                      "max_output_tokens", "image_max_bytes", "model_options", "service_tier")
 PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that exists
+SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}")
+SKILL_FILE_MAX = 1_000_000
+SKILL_ZIP_MAX = 10_000_000
+SKILL_ZIP_TOTAL_MAX = 25_000_000
+SKILL_ZIP_FILES_MAX = 1000
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
 # Built-in service presets for `freehand login <service>` (label, provider, api_key_env, api_base, default_model).
 SERVICES: dict[str, dict[str, Any]] = {
@@ -153,6 +158,10 @@ def sessions_dir() -> Path:
 
 class SettingsError(ValueError):
     """config.json is there but cannot be used; the message says where and why."""
+
+
+class SkillExists(ValueError):
+    """A skill with this name is already installed, and replacement was not confirmed."""
 
 
 def settings_path() -> Path:
@@ -1033,6 +1042,152 @@ def skill_dirs(cwd: Path, project: bool = True) -> list[Path]:
         for base in dict.fromkeys([git_root(cwd) or cwd, cwd]):
             dirs += [base / ".agents" / "skills", base / ".freehand" / "skills"]
     return dirs
+
+
+def _zip_parts(name: str) -> tuple[str, ...]:
+    raw = name.replace("\\", "/")
+    if name.endswith("/") or name.endswith("\\"):
+        raw = raw.rstrip("/")
+    if (not raw or raw.startswith("/") or "\x00" in raw or any(ord(ch) < 32 for ch in raw)
+            or re.match(r"^[A-Za-z]:", raw)):
+        raise ValueError("The zip contains an unsafe path.")
+    parts = tuple(raw.split("/"))
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("The zip contains an unsafe path.")
+    return parts
+
+
+def install_skill_zip(data: bytes, *, replace: bool = False) -> str:
+    """Install one skill from a .zip under $FREEHAND_HOME/skills and return its name.
+
+    The zip must hold a SKILL.md at its root or inside one top-level folder. Only regular files below that folder
+    are extracted, after size, path, symlink and front-matter checks; a failure leaves an existing skill untouched."""
+    import io
+    import shutil
+    import stat
+    import tempfile
+    import zipfile
+    from freehand import safepath
+
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise ValueError("Choose a .zip file to import.")
+    if len(data) > SKILL_ZIP_MAX:
+        raise ValueError(f"Skill zip files are limited to {SKILL_ZIP_MAX // 1_000_000} MB.")
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(data))
+    except (zipfile.BadZipFile, OSError):
+        raise ValueError("That file is not a valid .zip archive.") from None
+    with archive:
+        entries: list[tuple[tuple[str, ...], zipfile.ZipInfo]] = []
+        seen: set[tuple[str, ...]] = set()
+        for info in archive.infolist():
+            parts = _zip_parts(info.filename)
+            if parts[0] == "__MACOSX" or parts[-1] == ".DS_Store":
+                continue
+            if info.is_dir():
+                continue
+            key = tuple(part.casefold() for part in parts)
+            if key in seen:
+                raise ValueError("The zip contains duplicate file names.")
+            seen.add(key)
+            kind = stat.S_IFMT((info.external_attr >> 16) & 0xFFFF)
+            if kind == stat.S_IFLNK:
+                raise ValueError("The zip contains a symbolic link; skills must contain regular files only.")
+            if kind and kind != stat.S_IFREG:
+                raise ValueError("The zip contains a non-regular file; skills must contain regular files only.")
+            if info.flag_bits & 0x1:
+                raise ValueError("Encrypted zip files are not supported.")
+            entries.append((parts, info))
+        if not entries:
+            raise ValueError("The zip is empty.")
+        paths = {parts for parts, _ in entries}
+        parents = {parts[:index] for parts in paths for index in range(1, len(parts))}
+        if paths & parents:
+            raise ValueError("The zip contains conflicting file paths.")
+        if len(entries) > SKILL_ZIP_FILES_MAX:
+            raise ValueError(f"A skill zip may contain at most {SKILL_ZIP_FILES_MAX} files.")
+        total = sum(max(info.file_size, 0) for _, info in entries)
+        if total > SKILL_ZIP_TOTAL_MAX:
+            raise ValueError(f"Skill zip contents are limited to {SKILL_ZIP_TOTAL_MAX // 1_000_000} MB.")
+        roots = {parts[:-1] for parts, _ in entries if parts[-1] == "SKILL.md" and len(parts) <= 2}
+        if not roots:
+            raise ValueError("The zip must contain a SKILL.md at its root or inside one top-level folder.")
+        if len(roots) > 1:
+            raise ValueError("Import one skill at a time: the zip contains more than one SKILL.md.")
+        root = next(iter(roots))
+        selected = [(parts, info) for parts, info in entries if parts[:len(root)] == root]
+        skill_entry = next(info for parts, info in selected if parts[len(root):] == ("SKILL.md",))
+        if skill_entry.file_size > SKILL_FILE_MAX:
+            raise ValueError("SKILL.md is limited to 1 MB.")
+        with archive.open(skill_entry) as stream:
+            raw = stream.read(SKILL_FILE_MAX + 1)
+        if len(raw) > SKILL_FILE_MAX:
+            raise ValueError("SKILL.md is limited to 1 MB.")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("SKILL.md must be UTF-8 text.") from None
+        meta = front_matter(text)
+        name = str(meta.get("name") or "").strip()
+        description = str(meta.get("description") or "").strip()
+        if not name or not description:
+            raise ValueError("SKILL.md must open with front matter containing `name:` and `description:`.")
+        if not SKILL_NAME.fullmatch(name):
+            raise ValueError(
+                "Use letters, numbers, dots, underscores or dashes for the skill name (up to 81 characters).")
+        root_dir = auth.home() / "skills"
+        root_dir.mkdir(parents=True, exist_ok=True)
+        target = root_dir / name
+        if target.is_symlink() or (target.exists() and not target.is_dir()):
+            raise ValueError("A linked skill cannot be replaced here.")
+        if target.exists() and not replace:
+            raise SkillExists(f"A skill named “{name}” already exists. Confirm replacement.")
+        temp = Path(tempfile.mkdtemp(prefix=".skill-import-", dir=auth.home()))
+        backup: Path | None = None
+        try:
+            written = 0
+            for parts, info in selected:
+                rel = parts[len(root):]
+                if not rel:
+                    continue
+                dest = temp.joinpath(*rel)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(info) as src, dest.open("wb") as out:
+                    while True:
+                        chunk = src.read(64 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > SKILL_ZIP_TOTAL_MAX:
+                            raise ValueError(
+                                f"Skill zip contents are limited to {SKILL_ZIP_TOTAL_MAX // 1_000_000} MB.")
+                        out.write(chunk)
+                mode = (info.external_attr >> 16) & 0o777
+                if mode & 0o111:
+                    dest.chmod(0o755)
+            if not (temp / "SKILL.md").is_file():
+                raise ValueError("The zip does not contain a usable SKILL.md.")
+            if target.exists():
+                backup = auth.home() / f".skill-replace-{uuid.uuid4().hex}"
+                os.replace(target, backup)
+                try:
+                    os.replace(temp, target)
+                except BaseException:
+                    os.replace(backup, target)
+                    backup = None
+                    raise
+                safepath.remove(auth.home(), backup)
+                backup = None
+            else:
+                os.replace(temp, target)
+            return name
+        finally:
+            if temp.exists():
+                shutil.rmtree(temp, ignore_errors=True)
+            if backup is not None and backup.exists():
+                if not target.exists():
+                    with contextlib.suppress(OSError):
+                        os.replace(backup, target)
 
 
 def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:

@@ -643,6 +643,24 @@ class Workbench:
                 session.sync_connection(settings)
                 session.write_settings(settings)
             return {"ok": True}
+        if action == "skill-zip":
+            import base64
+            import binascii
+            raw = data.get("data")
+            limit = (session.SKILL_ZIP_MAX + 2) // 3 * 4 + 8
+            require(isinstance(raw, str) and raw, "Choose a .zip file to import.")
+            require(len(raw) <= limit, f"Skill zip files are limited to {session.SKILL_ZIP_MAX // 1_000_000} MB.")
+            try:
+                archived = base64.b64decode(raw, validate=True)
+            except (binascii.Error, ValueError):
+                raise WorkbenchError("The uploaded file could not be read.") from None
+            try:
+                name = session.install_skill_zip(archived, replace=data.get("replace") is True)
+            except session.SkillExists as exc:
+                raise WorkbenchError(str(exc), 409, code="skill_exists") from None
+            except ValueError as exc:
+                raise WorkbenchError(str(exc)) from None
+            return {"ok": True, "name": name}
         if action == "skill":
             name = data.get("name", "")
             require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}", name),
@@ -654,7 +672,7 @@ class Workbench:
             require(not target.is_symlink(), "A linked skill cannot be edited here.")
             if data.get("remove"):
                 require(data.get("confirm") is True, "Confirm removal.")
-                target.unlink()
+                safepath.remove(root, path)
             else:
                 text = data.get("text")
                 require(isinstance(text, str) and 0 < len(text.encode()) <= 1_000_000,

@@ -134,6 +134,69 @@ def test_empty_and_trashed_sessions_keep_workspace_ownership(client):
     assert not cwd.exists()
 
 
+def _skill_zip(entries, links=()):
+    import io
+    import stat
+    import zipfile
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, body in entries.items():
+            archive.writestr(name, body)
+        for name, target in links:
+            info = zipfile.ZipInfo(name)
+            info.create_system = 3
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            archive.writestr(info, target)
+    return buffer.getvalue()
+
+
+def test_skill_zip_import_validates_layout_paths_links_and_replaces_atomically(client):
+    import base64
+    def import_zip(data, **extra):
+        return post(client, "skill-zip", name="skill.zip", data=base64.b64encode(data).decode(), **extra)
+    skill_md = "---\nname: review-bot\ndescription: Review changes carefully\n---\nRead the diff.\n"
+    archive = _skill_zip({"pack-main/SKILL.md": skill_md,
+                          "pack-main/scripts/check.sh": "#!/bin/sh\necho ok\n",
+                          "__MACOSX/._SKILL.md": "metadata"})
+    status, result = import_zip(archive)
+    assert status == 200 and result["name"] == "review-bot"
+    root = auth.home() / "skills" / "review-bot"
+    assert (root / "SKILL.md").read_text(encoding="utf-8") == skill_md
+    assert (root / "scripts" / "check.sh").is_file()
+    assert not (auth.home() / "skills" / "pack-main").exists()
+    assert [s["name"] for s in get(client, "skills")[1]["items"]] == ["review-bot"]
+    assert "review-bot" in [s["name"] for s in client.request("/api/settings")[1]["skills"]]
+    # An existing skill is not overwritten until replacement is confirmed.
+    changed = skill_md.replace("Read the diff.", "Read the changed diff.")
+    status, error = import_zip(_skill_zip({"SKILL.md": changed}))
+    assert status == 409 and error["code"] == "skill_exists"
+    assert (root / "SKILL.md").read_text(encoding="utf-8") == skill_md
+    status, result = import_zip(_skill_zip({"SKILL.md": changed}), replace=True)
+    assert status == 200 and "changed diff" in (root / "SKILL.md").read_text(encoding="utf-8")
+    # Removing a skill removes its whole folder, including files that came from the zip.
+    assert post(client, "skill", name="review-bot", remove=True, confirm=True)[0] == 200
+    assert not root.exists()
+    # A SKILL.md at the zip root also works, and its assets land beside it.
+    root_md = "---\nname: root-skill\ndescription: Root layout\n---\nBody\n"
+    assert import_zip(_skill_zip({"SKILL.md": root_md, "notes.txt": "asset"}))[0] == 200
+    assert (auth.home() / "skills" / "root-skill" / "notes.txt").read_text() == "asset"
+    # Unsafe or malformed archives are refused before anything is written.
+    bad = [
+        _skill_zip({"../escape/SKILL.md": root_md}),
+        _skill_zip({"/abs/SKILL.md": root_md}),
+        _skill_zip({"SKILL.md": root_md}, links=[("linked", "/etc/passwd")]),
+        _skill_zip({"one/SKILL.md": root_md, "two/SKILL.md": root_md}),
+        _skill_zip({"SKILL.md": "---\nname: no-description\n---\n"}),
+        _skill_zip({"notes.txt": "no skill marker"}),
+        _skill_zip({"big/SKILL.md": root_md, **{f"big/{i}.txt": "" for i in range(1001)}}),
+    ]
+    for data in bad:
+        assert import_zip(data)[0] == 400
+    assert post(client, "skill-zip", data="not base64!!")[0] == 400
+    assert post(client, "skill-zip", data=base64.b64encode(b"not a zip").decode())[0] == 400
+    assert not list(auth.home().glob(".skill-import-*"))
+
+
 def test_mcp_quotes_advanced_settings_and_skill_management(client):
     assert client.request("/api/mcp", {"name": "space", "command_line": '"/path with spaces/server" "one two" ""',
                                        "pairs_line": 'HOME="a b" ARG="a=b"'})[0] == 200

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from freehand import server, session
+from freehand.runtime import auth
 from test_server import Client
 import test_web_e2e as e2e
 import test_workbench as wb
@@ -99,6 +100,33 @@ def test_terminal_does_not_send_model_messages_and_appearance_survives_reload(cl
     chrome_page.eval("freehandStorage.flush()")
     chrome_page.navigate(server.address(client.httpd, client.hub))
     chrome_page.wait_for("document.documentElement.lang === 'zh-CN'")
+    assert client.hub.controller(sid).agent.meta["model_calls"] == 0
+    assert not chrome_page.exceptions
+
+
+def test_skill_zip_imports_and_use_puts_its_command_in_the_composer(client, chrome_page, tmp_path):
+    import zipfile
+    sid = create(client)
+    start(chrome_page, client, sid)
+    archive = tmp_path / "review.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        z.writestr("pack/SKILL.md",
+                   "---\nname: review-bot\ndescription: Review a diff\n---\nRead the diff.\n")
+        z.writestr("pack/scripts/check.sh", "#!/bin/sh\necho ok\n")
+    chrome_page.eval("void openSettings('skills')")
+    chrome_page.wait_for("Boolean(document.querySelector('dialog.settings .skill-editor'))")
+    doc = chrome_page.call("DOM.getDocument")["root"]["nodeId"]
+    node = chrome_page.call("DOM.querySelector", {"nodeId": doc,
+      "selector": "dialog.settings input[type=file][accept*='zip']"})["nodeId"]
+    assert node
+    chrome_page.call("DOM.setFileInputFiles", {"nodeId": node, "files": [str(archive)]})
+    chrome_page.wait_for("document.querySelector('dialog.settings').textContent.includes('review-bot')")
+    assert (auth.home() / "skills" / "review-bot" / "scripts" / "check.sh").is_file()
+    chrome_page.eval("[...document.querySelectorAll('dialog.settings .card')].find(c => "
+      "c.querySelector('b')?.textContent === 'review-bot')?.querySelector('button')?.click()")
+    chrome_page.wait_for("!document.querySelector('#dialog').open && input.value.startsWith('/review-bot ')")
+    assert chrome_page.eval("input.value") == "/review-bot "
+    assert chrome_page.eval("document.activeElement === input")
     assert client.hub.controller(sid).agent.meta["model_calls"] == 0
     assert not chrome_page.exceptions
 

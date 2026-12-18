@@ -3625,6 +3625,18 @@ function putInInput(text) {
   grow();
 }
 
+// Put a skill in the message box: its slash command when the name is a valid command, otherwise an explicit
+// instruction that names the file (so a skill with dots or uppercase, or one not in this session's <skills>, works).
+function useSkill(skill) {
+  if (dialog.open && dialog.classList.contains("settings")) dialogResolve?.(null);
+  const name = String(skill?.name || "");
+  const lower = name.toLowerCase();
+  const text = /^[a-z0-9][a-z0-9_-]{0,39}$/.test(lower)
+    ? `/${lower} ` : `Use the \`${name}\` skill: read ${skill.path} first and follow it. `;
+  putInInput(text);
+  grow();
+}
+
 // *loading*: the page has just loaded, and the input is empty because nothing has been brought to it yet, not
 // because the draft of the new session was taken out
 function clearSession(loading = false) {

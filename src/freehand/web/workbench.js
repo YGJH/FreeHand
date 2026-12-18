@@ -2523,13 +2523,43 @@
           || file.name.replace(/\.md$/i, "").replace(/^SKILL$/i, "");
         upload.value = "";
       }));
-      const rows = data.items.map((skill) => card(skill.name, about(skill.text) || short(skill.path),
-        button(tr("Edit", "编辑"), () => edit(skill)),
-        button(tr("Remove…", "移除…"), async () => {
-          if (await danger("Remove skill?", skill.name, "Remove")) {
-            await post("skill", { name: skill.name, remove: true, confirm: true }); await open("skills");
-          }
-        }, "danger")));
+      const zipUpload = el("input"); zipUpload.type = "file";
+      zipUpload.accept = ".zip,application/zip,application/x-zip-compressed"; zipUpload.hidden = true;
+      zipUpload.setAttribute("aria-label", tr("Import skill zip", "导入技能 zip"));
+      zipUpload.addEventListener("change", guard(async () => {
+        const file = zipUpload.files[0]; if (!file) return;
+        zipUpload.value = "";
+        if (file.size > 10_000_000) throw new Error(tr("Skill zips are limited to 10 MB.", "技能 zip 最大 10 MB。"));
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let binary = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        const payload = { name: file.name, data: btoa(binary), replace: false };
+        let result;
+        try {
+          result = await post("skill-zip", payload);
+        } catch (error) {
+          if (error.code === "skill_exists"
+              && await danger(tr("Replace skill?", "替换技能？"), error.message, tr("Replace", "替换"))) {
+            result = await post("skill-zip", { ...payload, replace: true });
+          } else throw error;
+        }
+        window.loadCommands?.();
+        await open("skills"); toast(tr(`Skill imported: ${result.name}`, `已导入技能：${result.name}`));
+      }));
+      const rows = data.items.map((skill) => {
+        const use = button(tr("Use", "使用"), () => useSkill(skill), "ink");
+        use.title = tr("Put this skill in the message box", "将此技能放入输入框");
+        return card(skill.name, about(skill.text) || short(skill.path), use,
+          button(tr("Edit", "编辑"), () => edit(skill)),
+          button(tr("Remove…", "移除…"), async () => {
+            if (await danger("Remove skill?", skill.name, "Remove")) {
+              await post("skill", { name: skill.name, remove: true, confirm: true });
+              window.loadCommands?.(); await open("skills");
+            }
+          }, "danger"));
+      });
       const nameRow = card(tr("Name", "名称"), tr("Letters, digits and dashes", "字母、数字和连字符"), name);
       sheet.append(el("h3", "", tr("Write a skill", "编写技能")), nameRow, content.wrap,
         actions(tr("Review a skill before you save it: conversations follow it.", "保存前请检查：会话会照做。"),
@@ -2539,12 +2569,18 @@
             if (exists && !editing && !await danger("Replace skill?", "New conversations can discover these "
               + "instructions.", "Replace")) return;
             await post("skill", { name: name.value.trim(), text: content.input.value, replace: editing || exists });
+            window.loadCommands?.();
             await open("skills"); toast("Skill saved");
           }, "ink")));
       body.replaceChildren(heading(tr("Your skills", "你的技能"),
-        button(tr("Import…", "导入…"), () => upload.click()), button(tr("New skill", "新建技能"), () => edit(null))),
-      ...rows, ...(rows.length ? [] : [el("div", "card empty", tr("No skills yet. Write one, or import a SKILL.md.",
-        "还没有技能。新建一个，或导入 SKILL.md。"))]), upload, sheet);
+        button(tr("Import .zip…", "导入 .zip…"), () => zipUpload.click()),
+        button(tr("Import SKILL.md", "导入 SKILL.md"), () => upload.click()),
+        button(tr("New skill", "新建技能"), () => edit(null))),
+      el("p", "lede", tr("Use puts the skill in the message box so you can add details before sending. "
+        + "A zip holds one skill: SKILL.md at its root or inside one top-level folder.",
+        "“使用”会把技能放入输入框，发送前可补充细节。zip 内只能有一个技能：SKILL.md 需位于根目录或单一顶层文件夹中。")),
+      ...rows, ...(rows.length ? [] : [el("div", "card empty", tr("No skills yet. Write one, or import a .zip "
+        + "or SKILL.md.", "还没有技能。新建一个，或导入 .zip 或 SKILL.md。"))]), upload, zipUpload, sheet);
     },
     async appearance(body) {
       body.replaceChildren();
