@@ -10,6 +10,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -690,6 +691,31 @@ def test_a_turn_is_stopped_and_a_message_sent_meanwhile_is_given_back(project):
     assert end["status"] == "interrupted" and end["not_sent"] == ["and then this"]
     assert seen[-1]["state"]["busy"] is False and seen[-1]["state"]["queued"] == []
     assert len(srv.requests) == 1
+
+
+def test_folder_browser_lists_subdirectories_without_files_or_hidden_entries(client):
+    here = client.hub.cwd
+    root = here / "browse-root"
+    root.mkdir()
+    (root / "alpha").mkdir()
+    (root / "Beta").mkdir()
+    (root / ".private").mkdir()
+    (root / "notes.txt").write_text("x", encoding="utf-8")
+    status, default = client.request("/api/folders")
+    assert status == 200 and default["path"] == str(here) and default["launch"] == str(here)
+    status, data = client.request("/api/folders?path=" + urllib.parse.quote(str(root)))
+    assert status == 200 and data["path"] == str(root) and data["parent"] == str(here)
+    assert [item["name"] for item in data["items"]] == ["alpha", "Beta"]
+    assert all(Path(item["path"]).is_dir() for item in data["items"])
+    status, hidden = client.request("/api/folders?path=" + urllib.parse.quote(str(root)) + "&hidden=1")
+    assert [item["name"] for item in hidden["items"]] == [".private", "alpha", "Beta"]
+    status, inside = client.request("/api/folders?path=" + urllib.parse.quote(str(root / "alpha")))
+    assert status == 200 and inside["path"] == str(root / "alpha") and inside["items"] == []
+    assert inside["parent"] == str(root)
+    assert client.request("/api/folders?path=" + urllib.parse.quote(str(root / "notes.txt")))[0] == 400
+    assert client.request("/api/folders?path=" + urllib.parse.quote(str(here / "missing")))[0] == 400
+    status, ping = client.request("/api/ping")
+    assert status == 200 and ping["instance"] and ping["launch"] == str(here)
 
 
 def test_the_sidebar_lists_projects_with_their_sessions_and_one_is_added_and_taken_off(tmp_path, client):

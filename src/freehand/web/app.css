@@ -768,6 +768,22 @@ dialog .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16
 dialog .files-list { font: 12px/1.7 var(--mono); max-height: 220px; overflow: auto; margin-top: 10px;
                      background: var(--codebg); border: 1px solid var(--hair); border-radius: 8px;
                      padding: 8px 12px; }
+/* the folder chooser: click through directories instead of typing an absolute path */
+dialog.folder-dialog { width: min(560px, calc(100vw - 32px)); }
+.folder-dialog .folder-bar { display: flex; gap: 8px; align-items: center; }
+.folder-dialog .folder-bar input { margin-top: 0; flex: 1; min-width: 0; }
+.folder-dialog .folder-places { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.folder-dialog .folder-places .btn { padding: 4px 10px; border-radius: 999px; }
+.folder-dialog .folder-hidden { display: inline-flex; align-items: center; gap: 6px; margin-top: 8px;
+                                color: var(--muted); font-size: 12.5px; }
+.folder-dialog .folder-hidden input { margin: 0; width: auto; }
+.folder-dialog .folder-list { display: flex; flex-direction: column; gap: 2px; margin-top: 10px;
+                              max-height: min(42vh, 360px); overflow-y: auto; }
+.folder-dialog .folder-list button { display: flex; align-items: center; gap: 9px; width: 100%; text-align: left;
+                                     padding: 7px 10px; border-radius: 8px; }
+.folder-dialog .folder-list button:hover { background: var(--hover); }
+.folder-dialog .folder-list .i { width: 16px; height: 16px; color: var(--muted); flex: none; }
+.folder-dialog .folder-status { min-height: 18px; margin: 0; }
 dialog.rewind-dialog { width: min(580px, calc(100vw - 32px)); padding: 22px 24px; }
 .rewind-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .rewind-header h2 { font-size: 20px; letter-spacing: -.4px; margin: 0; }

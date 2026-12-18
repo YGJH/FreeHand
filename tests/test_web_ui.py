@@ -397,6 +397,37 @@ def test_switcher_does_not_offer_no_project_as_a_project(page):
     assert page.eval("document.querySelector('#projects .none').textContent") == "No projects yet"
 
 
+def test_the_add_project_button_opens_a_clickable_folder_chooser(page):
+    root = Path(page.eval("view.overview.launch"))
+    child = root / "workspace-child"
+    child.mkdir()
+    page.eval("$('add-project').click()")
+    page.wait_for("Boolean(document.querySelector('dialog.folder-dialog .folder-list button'))")
+    assert page.eval("document.querySelector('dialog.folder-dialog .folder-path').value") == str(root)
+    page.eval("[...document.querySelectorAll('dialog.folder-dialog .folder-list button')]"
+              ".find(b => b.textContent === 'workspace-child').click()")
+    page.wait_for("document.querySelector('dialog.folder-dialog .folder-path').value === "
+                  + json.dumps(str(child)))
+    assert not page.eval("document.querySelector('dialog.folder-dialog .folder-bar button').disabled")
+    page.eval("[...document.querySelectorAll('dialog.folder-dialog .row button')]"
+              ".find(b => b.textContent === 'Choose this folder').click()")
+    page.wait_for("view.cwd === " + json.dumps(str(child)) + " && !dialog.open && view.session === null")
+    assert page.eval("document.querySelector('#projects').textContent.includes('workspace-child')")
+    assert page.eval("document.querySelector('#log .welcome .where b').textContent") == "workspace-child"
+
+
+def test_a_fresh_web_launch_starts_in_the_launch_folder_instead_of_old_saved_state(page):
+    launch = str(page.eval("view.overview.launch"))
+    page.eval("keep('freehand.instance', 'previous-server'); keep('freehand.cwd', null); "
+              "keep('freehand.lastSession', 'old-session'); window.beforeReload = true")
+    page.call("Page.reload")
+    page.wait_for("!window.beforeReload && typeof view !== 'undefined' && Boolean(view.overview)")
+    assert page.eval("view.cwd") == launch
+    assert page.eval("view.session") is None
+    assert page.eval("view.overview.cwd") == launch
+    assert page.eval("document.querySelector('#log .welcome')") is not None
+
+
 def test_new_conversation_closes_the_mobile_sidebar_and_preserves_project_draft(page):
     page.set_viewport(390, 844)
     folder = page.eval("view.cwd")

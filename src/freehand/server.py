@@ -238,6 +238,7 @@ class Hub:
     def __init__(self, cwd: Path) -> None:
         self.cwd = cwd.resolve()
         self.token = secrets.token_urlsafe(24)
+        self.instance = secrets.token_urlsafe(12)    # changes with every server start; the page uses it to start fresh
         self.tickets: dict[str, tuple[str, float]] = {}
         self.controllers: dict[str, Controller] = {}
         self.lock = threading.Lock()
@@ -302,6 +303,28 @@ class Hub:
         if data.get("no_project") in (True, "1") or ("project" in data and data["project"] is None):
             return None
         return self.folder(data.get("cwd"))
+
+    def folders(self, raw: Any, hidden: bool = False) -> dict[str, Any]:
+        """The subdirectories of *raw* (default: the launch folder), for the web folder chooser."""
+        path = self.folder(raw)
+        try:
+            entries = list(os.scandir(path))
+        except OSError:
+            raise ApiError(403, f"This folder cannot be read: {path}") from None
+        items = []
+        for entry in entries:
+            if not hidden and entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_dir():
+                    items.append({"name": entry.name, "path": entry.path})
+            except OSError:
+                continue
+        items.sort(key=lambda item: item["name"].casefold())
+        parent = path.parent if path.parent != path else None
+        return {"path": str(path), "parent": str(parent) if parent else None,
+                "home": str(Path.home()), "launch": str(self.cwd),
+                "items": items[:2000], "cut": len(items) > 2000}
 
     def controller(self, sid: str) -> Controller:
         with self.lock:
@@ -457,6 +480,7 @@ class Hub:
         fresh = session.new_config(cwd or self.cwd, interactive=True)
         return {"version": __version__, "message_modes": ["steer", "queue"],
                 "cwd": str(cwd) if cwd else None, "no_project": no_project,
+                "launch": str(self.cwd), "instance": self.instance,
                 "home": str(Path.home()), "sessions": rows,
                 "image_input_max": attachments.INPUT_MAX, "image_max_bytes": attachments.budget(fresh),
                 "model": fresh.get("model"), "reasoning_effort": fresh.get("reasoning_effort"),
@@ -918,8 +942,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, body, "application/pdf", {"Content-Disposition": "inline",
                        "Content-Security-Policy": "sandbox; frame-ancestors 'self'"})
         elif parts == ["api", "ping"]:              # desktop heartbeat and build replacement safety
-            self.json({"build": hub.build, "version": __version__,
-                       "busy": hub.busy() or hub.workbench.terminals_running(), "pid": os.getpid()})
+            self.json({"build": hub.build, "version": __version__, "instance": hub.instance,
+                       "launch": str(hub.cwd), "busy": hub.busy() or hub.workbench.terminals_running(),
+                       "pid": os.getpid()})
         elif parts == ["api", "state"]:
             limit = int(query["projects"]) if str(query.get("projects") or "").isdigit() else MAX_LISTED
             every = [p for p in str(query.get("all") or "").split("\n") if p]
@@ -952,6 +977,8 @@ class Handler(BaseHTTPRequestHandler):
         elif parts == ["api", "files"]:
             cwd = hub.location(query)
             self.json({"files": hub.files(cwd, query.get("q", "")) if cwd else []})
+        elif parts == ["api", "folders"]:
+            self.json(hub.folders(query.get("path") or "", query.get("hidden") == "1"))
         elif len(parts) == 4 and parts[:2] == ["api", "mcp"] and parts[3] == "tools":
             spec = mcp.servers(session.load_settings()).get(parts[2])
             if spec is None:

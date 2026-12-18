@@ -186,8 +186,9 @@ other way round. The page is its own interface, not the terminal's redrawn.
 See also the [interface controls guide](web-ui.md) for previews, code wrapping and panel shortcuts:
 
 - **Conversations.** Use `+` beside **Conversations** to start without a project, or choose **No project** from
-  **Work in** on the welcome page. The desktop app starts here when it has no saved selection; `freehand web` still
-  starts in the folder you launched it from. No directory is created until you start a session. Each new session gets
+  **Work in** on the welcome page. The desktop app starts here when it has no saved selection; `freehand web` starts
+  a new conversation in the folder you launched it from (a new server launch does not restore an earlier browser
+  selection). No directory is created until you start a session. Each new session gets
   `~/.freehand/workspaces/<session-id>/` as its working directory (`$FREEHAND_HOME/workspaces/` with a custom home).
   Its files persist across restarts. These sessions appear directly in **Conversations**, separate from
   **Projects**. The session menu's **Copy working directory** gives you the path. Forks share that directory, just as
@@ -249,7 +250,8 @@ See also the [interface controls guide](web-ui.md) for previews, code wrapping a
   with ChatGPT or save an API key), Context, MCP servers (add, check, remove), Skills, Usage, Workspaces, Trash,
   Advanced (the defaults new conversations start with) and About.
 - **Projects.** The sidebar lists the folders you have worked in, each with its sessions. `+` beside "Projects"
-  adds a folder; `+` beside a project starts a session in it; its menu takes it off the list (the sessions stay,
+  opens a folder chooser: click through directories (or type a path) and choose the folder to work in; `+` beside a
+  project starts a session in it; its menu takes it off the list (the sessions stay,
   and working there again brings it back). "New conversation" starts one in the project you are in.
 - **Sessions.** Search (the magnifier, across Conversations and Projects; it finds projects by name too), rename
   (F2, or Enter on the title), pin to the top, archive (off the list; the Conversations or project menu lists them,

@@ -705,6 +705,95 @@ function confirmDialog(title, text, action, { danger = false, extra = null } = {
   });
 }
 
+// The browser has no native folder dialog, so this lists directories for clicking through and choosing the folder to
+// work in. The path field stays editable for a path that is faster to type; nothing is chosen until the button.
+function chooseFolder(start = "") {
+  return openDialog((box, done) => {
+    let current = start || "";
+    let request = 0;
+    const title = el("h2", "", "Choose a folder");
+    const hint = el("p", "", "Click a folder to open it, then choose this folder to work in.");
+    const pathInput = el("input", "folder-path");
+    pathInput.type = "text";
+    pathInput.value = current;
+    pathInput.autocomplete = "off";
+    pathInput.spellcheck = false;
+    pathInput.setAttribute("aria-label", "Folder path");
+    const up = el("button", "btn quiet-btn", "Up");
+    up.type = "button";
+    up.disabled = true;
+    const bar = el("div", "folder-bar");
+    bar.append(up, pathInput);
+    const places = el("div", "folder-places");
+    const hiddenBox = el("input");
+    hiddenBox.type = "checkbox";
+    hiddenBox.setAttribute("aria-label", "Show hidden");
+    const hidden = el("label", "folder-hidden");
+    hidden.append(hiddenBox, el("span", "", "Show hidden"));
+    const list = el("div", "folder-list");
+    const status = el("p", "lede folder-status", "");
+    const cancel = el("button", "btn quiet-btn", "Cancel");
+    cancel.type = "button";
+    const choose = el("button", "btn ink", "Choose this folder");
+    choose.type = "button";
+    const row = el("div", "row");
+    row.append(cancel, choose);
+    const added = new Set();
+    const addPlace = (label, path) => {
+      if (!path || added.has(label + path)) return;
+      added.add(label + path);
+      const button = el("button", "btn quiet-btn", label);
+      button.type = "button";
+      button.title = path;
+      button.addEventListener("click", () => load(path));
+      places.append(button);
+    };
+    const load = async (path) => {
+      const mine = ++request;
+      status.textContent = "Loading…";
+      choose.disabled = true;
+      const params = new URLSearchParams();
+      if (path) params.set("path", path);
+      if (hiddenBox.checked) params.set("hidden", "1");
+      try {
+        const data = await api(`/api/folders${String(params) ? `?${params}` : ""}`);
+        if (mine !== request || !box.open) return;
+        current = data.path;
+        pathInput.value = current;
+        up.disabled = !data.parent;
+        up.dataset.path = data.parent || "";
+        addPlace("Home", data.home);
+        addPlace("Launch folder", data.launch);
+        list.replaceChildren();
+        if (!data.items.length) list.append(el("p", "lede", "No folders here."));
+        for (const item of data.items) {
+          const button = el("button");
+          button.type = "button";
+          button.append(icon("folder"), el("span", "", item.name));
+          button.title = item.path;
+          button.addEventListener("click", () => load(item.path));
+          list.append(button);
+        }
+        status.textContent = data.cut ? "Showing the first 2000 folders." : "";
+        choose.disabled = false;
+      } catch (error) {
+        if (mine !== request || !box.open) return;
+        status.textContent = error.message;
+        choose.disabled = true;
+      }
+    };
+    up.addEventListener("click", () => { if (up.dataset.path) load(up.dataset.path); });
+    pathInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") { event.preventDefault(); load(pathInput.value.trim()); }
+    });
+    hiddenBox.addEventListener("change", () => load(current));
+    cancel.addEventListener("click", () => done(null));
+    choose.addEventListener("click", () => done(current));
+    box.append(title, hint, places, bar, hidden, list, status, row);
+    setTimeout(() => { if (box.open) load(current); }, 0);
+  }, "folder-dialog");
+}
+
 // ---- the conversation ---------------------------------------------------------------------------------------------
 const log = $("log");
 // Following the newest lines until the person scrolls up, by any amount; back at the bottom, following again.
@@ -6394,8 +6483,7 @@ const newConversation = () => {
 };
 const addProject = guard(async (folder) => {
   const picked = folder || (desktop ? await desktop.pickFolder()
-    : await askText("Add a project", "A folder on this machine to work in, as a path.", view.cwd || "",
-                    { action: "Add" }));
+    : await chooseFolder(view.cwd || view.overview?.launch || ""));
   if (!picked) return;
   await openFolder((await api("/api/projects", { path: picked })).path);
 });
@@ -6582,12 +6670,19 @@ window.addEventListener("hashchange", () => {
 
 (async function start() {
   const initialLoad = sessionLoad;
-  const wanted = location.hash.slice(1) || recall("freehand.lastSession", "");             // read now: a first message sent meanwhile sets the hash too
+  const info = await api("/api/ping").catch(() => null);
+  const fresh = !desktop && Boolean(info?.instance) && recall("freehand.instance", "") !== info.instance;
+  if (fresh) {
+    keep("freehand.instance", info.instance);
+    keep("freehand.lastSession", "");
+  }
+  // read now: a first message sent meanwhile sets the hash too
+  const wanted = location.hash.slice(1) || (fresh ? "" : recall("freehand.lastSession", ""));
   try {
     // the folder last looked at (a server kept in the background was started in some other one)
     const last = (() => { try { return localStorage.getItem("freehand.cwd"); } catch { return null; } })();
     const saved = desktop?.lastFolder ? await desktop.lastFolder() : desktop ? null : undefined;
-    const folder = last === "null" ? null : last || saved;
+    const folder = fresh ? info.launch : (last === "null" ? null : last || saved);
     await loadOverview(folder).catch(() => loadOverview(desktop ? null : undefined));
     if (sessionLoad !== initialLoad || view.session) {
       // Navigation may still be loading; startup must not cancel the person's selection.

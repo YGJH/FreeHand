@@ -58,7 +58,8 @@ add model tools, change messages, or introduce automatic agent workflows.
   clicks inside it and confirmations stacked above it keep the window open.
   Its live Changes count uses the current message's checkpoint, including after Undo.
   Terminal also opens with Cmd/Ctrl-J.
-- The start page keeps the project picker, suggestions and composer together; the picker lists every project, the
+- The start page keeps the project picker, suggestions and composer together; the picker lists every project, and
+  **Add a project…** (or `+` beside Projects) opens a folder chooser that can be clicked through or typed into, the
   one in use ticked. During a conversation the composer returns to the bottom.
 - The side panel's tabs (Changes, Files, Git, Preview) are a segmented control in its header; Activity opens from the
   sidebar. Opened from the header, the panel shows the tab last chosen while it has something to show (Preview only
