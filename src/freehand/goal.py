@@ -1,5 +1,5 @@
-"""Persistent /goal mode: after each reply the agent is told to keep going until a DeepSeek reviewer says it is
-achieved. The reviewer runs every third stop, outside the session, and may only answer achieved or keep going."""
+"""Persistent /goal mode: after each reply the agent is told to keep going until a configured goal reviewer says
+it is achieved. The reviewer runs every third stop, outside the session, and may only answer achieved or keep going."""
 from __future__ import annotations
 
 import json
@@ -91,49 +91,46 @@ def _missing_key(cfg: dict[str, Any]) -> str | None:
     if not env or providers.api_key(env):
         return None
     return (f"Goal reviewer is not available: no API key in {env}. "
-            f"Run `freehand login deepseek`, set {env}, or configure goal_reviewer in config.json.")
+            f"Set {env} or choose another connection in Settings → General.")
 
 
 def reviewer_config(settings: dict[str, Any] | None = None) -> tuple[dict[str, Any], str | None]:
-    """The DeepSeek reviewer's config: goal_reviewer, a saved DeepSeek connection, or the built-in preset."""
+    """The configured goal reviewer: a saved connection id (+ optional model), or a direct connection config."""
     settings = session.load_settings() if settings is None else settings
-    preset = session.SERVICES["deepseek"]
-    cfg: dict[str, Any] = {"provider": providers.CHAT, "model": preset["model"], "api_base": preset["api_base"],
-                           "api_key_env": preset["api_key_env"], "auth": "api_key"}
     configured = settings.get("goal_reviewer")
-    if isinstance(configured, dict):
-        chosen = {k: configured[k] for k in ("provider", "model", "api_base", "api_key_env", "auth")
-                  if configured.get(k) is not None}
-        cfg.update(chosen)
-        return cfg, _missing_key(cfg)
+    if not isinstance(configured, dict) or not configured:
+        return {}, "Goal mode is off: choose a Goal reviewer in Settings → General."
+    if configured.get("connection"):
+        connection = str(configured["connection"])
+        try:
+            from freehand import connections
+            profiles = connections.materialize(settings).get("connections") or {}
+        except Exception:  # noqa: BLE001 -- an invalid connection list means the saved connection cannot be used
+            profiles = {}
+        profile = profiles.get(connection)
+        if not isinstance(profile, dict) or not isinstance(profile.get("config"), dict):
+            return {}, f"Goal reviewer connection {connection!r} was not found. Choose it in Settings → General."
+        found = profile["config"]
+        cfg: dict[str, Any] = {k: found[k] for k in ("provider", "model", "api_base", "api_key_env", "auth")
+                               if found.get(k) is not None}
+        if configured.get("model"):
+            cfg["model"] = str(configured["model"]).strip()
+        if not cfg.get("model"):
+            return {}, "Goal reviewer has no model. Set one on its connection or in Settings → General."
+    else:
+        cfg = {k: configured[k] for k in ("provider", "model", "api_base", "api_key_env", "auth")
+               if configured.get(k) is not None}
+        if not cfg or not cfg.get("model"):
+            return {}, "Goal reviewer is incomplete. Choose a saved connection in Settings → General."
     try:
-        from freehand import connections
-        data = connections.materialize(settings)
-        profiles = data.get("connections") or {}
-        active = data.get("active_connection")
-        order = [active, *[cid for cid in profiles if cid != active]]
-        for cid in order:
-            profile = profiles.get(cid)
-            if not isinstance(profile, dict) or not isinstance(profile.get("config"), dict):
-                continue
-            found = profile["config"]
-            name = str(profile.get("name") or "").lower()
-            model = str(found.get("model") or "").lower()
-            prov_name = str(found.get("provider") or providers.RESPONSES)
-            try:
-                prov = providers.get(prov_name)
-                address = str(found.get("api_base") or prov.api_base or "").rstrip("/")
-            except ValueError:
-                continue
-            if (session.service_of(prov_name, address) == "deepseek" or "deepseek" in name
-                    or "deepseek" in model):
-                for key in ("provider", "model", "api_base", "api_key_env", "auth"):
-                    if found.get(key) is not None:
-                        cfg[key] = found[key]
-                return cfg, _missing_key(cfg)
-    except Exception:  # noqa: BLE001 -- an invalid connection list falls back to the built-in DeepSeek preset
-        pass
-    return cfg, _missing_key(cfg)
+        prov = providers.get(str(cfg.get("provider") or providers.RESPONSES))
+    except ValueError:
+        return {}, f"Goal reviewer uses an unknown provider {cfg.get('provider')!r}."
+    cfg["provider"] = prov.name
+    problem = _missing_key(cfg)
+    if problem:
+        return {}, problem
+    return cfg, None
 
 
 def conversation_text(session_dir: Path, limit: int = 30, max_chars: int = 30000) -> str:
@@ -165,7 +162,7 @@ def verdict(text: str) -> str:
 
 
 def review(session_dir: Path, goal_text: str, settings: dict[str, Any] | None = None) -> tuple[str, str]:
-    """Ask a DeepSeek model whether the goal is achieved. Returns (achieved|continue|unavailable, detail)."""
+    """Ask the configured reviewer whether the goal is achieved. Returns (achieved|continue|unavailable, detail)."""
     cfg, problem = reviewer_config(settings)
     if problem:
         return "unavailable", problem

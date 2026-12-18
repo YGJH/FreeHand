@@ -72,8 +72,9 @@ add model tools, change messages, or introduce automatic agent workflows.
 - Settings is one window with a sidebar of pages: General, Appearance, Shortcuts, Models, Context; Tools (MCP
   servers, Skills); Data (Usage, Workspaces, Trash); and Freehand (Advanced, About, with the service's health). Each
   page has a title and a line on what it is for; its settings are rows grouped into cards, a name on the left and
-  the control on the right. Settings opens on General once a model is connected, on Models before. Small windows
-  use a section picker above the content.
+  the control on the right. Settings opens on General once a model is connected, on Models before. **General →
+  Goal reviewer** chooses the connection that reviews `/goal` progress; unset disables `/goal`. Small windows use
+  a section picker above the content.
 
 - **Conversations** lists sessions without a project directly, separate from **Projects**, which contains only
   folders and their sessions. Its **+** starts a conversation without selecting a folder. Archived conversations

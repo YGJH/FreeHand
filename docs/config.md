@@ -43,7 +43,7 @@ replaced by defaults and never written over.
 | `stream_idle_timeout_ms` | milliseconds | `300000` | timeout waiting for response data; a connection that sends only keep-alives gets four times as long |
 | `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
 | `gateway` | an object | none | one service for several model families: see [gateway.md](gateway.md) |
-| `goal_reviewer` | object | DeepSeek preset | `/goal` reviewer: provider, model, api_base, api_key_env, auth |
+| `goal_reviewer` | object | none | `/goal` reviewer: saved connection id + model; unset disables `/goal` |
 | `mcp_servers` | `{"<name>": {...}}` | none | MCP servers, written by `freehand mcp add`: see [MCP servers](usage.md#mcp-servers) |
 
 `model`, `api_base`, `api_key_env`, `auth`, `request_extra` and `service_tier` belong to the `provider` in the same

@@ -101,6 +101,12 @@
       "设置持续目标：一直做到达成为止（/goal off 清除）",
     "No goal is set.": "当前没有设置目标。", "Use /goal TEXT to set a goal.": "使用 /goal TEXT 设置目标。",
     "Goal cleared": "目标已清除", "Goal cleared because you interrupted the turn.": "已中断当前回合，目标已清除。",
+    "Goal mode": "目标模式", "Goal reviewer": "目标审阅代理",
+    "Goal reviewer connection": "目标审阅代理连接", "Goal reviewer model": "目标审阅代理模型",
+    "Not set (disable /goal)": "未设置（禁用 /goal）", "Model (optional)": "模型（可选）",
+    "The agent that checks whether a /goal is achieved. Not set disables /goal mode.":
+      "检查 /goal 是否达成的代理。未设置时禁用 /goal 模式。",
+    "Goal reviewer saved": "目标审阅代理已保存", "Goal mode disabled": "目标模式已禁用",
     "Skill name": "技能名称", "New skill": "新建技能", "Save skill": "保存技能", "Edit": "编辑",
     "Import SKILL.md": "导入 SKILL.md", "Install & edit skills": "安装与编辑技能", "Your instructions": "你的指令",
     "Endpoint & gateway": "服务地址与网关", "Language & shortcuts": "语言与快捷键",

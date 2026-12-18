@@ -22,7 +22,7 @@ def test_reviewer_parses_only_the_two_allowed_answers(isolated_home, monkeypatch
     assert "finish kaggle" in goal.describe({"text": "finish kaggle", "active": True, "stops": 0, "reviews": 0})
     monkeypatch.setattr(session, "load_settings", lambda: {})
     verdict, detail = goal.review(Path("/tmp/nonexistent-goal-session"), "finish kaggle")
-    assert verdict == "unavailable" and "DEEPSEEK_API_KEY" in detail
+    assert verdict == "unavailable" and "Goal mode is off" in detail
 
 
 def test_advance_reviews_every_third_stop_and_never_stops_for_a_continue(isolated_home, tmp_path):
@@ -106,3 +106,46 @@ def test_terminal_goal_command_auto_continues_and_marks_achieved(isolated_home, 
     finally:
         main.close()
         reviewer.close()
+
+
+def test_goal_reviewer_is_chosen_in_settings_and_goal_is_disabled_when_unset(isolated_home, tmp_path):
+    import io
+    from prompt_toolkit.output import DummyOutput
+    from rich.console import Console
+    from freehand import ui
+
+    # Terminal /goal refuses before any model call when no reviewer is configured.
+    d = session.create(tmp_path / "terminal", interactive=True)
+    app = ui.Interactive(d, tmp_path / "terminal", pt_output=DummyOutput(),
+                         console=Console(file=io.StringIO(), width=120))
+    assert app.handle("/goal terminal task") is None
+    assert goal.status(d) is None
+    assert "Goal mode is off" in app.c.file.getvalue()
+
+    client = Client(tmp_path / "project")
+    try:
+        session.write_settings({
+            "connections": {"rev": {"name": "Reviewer", "config": {
+                "provider": "openai-chat", "api_base": "http://127.0.0.1:9/v1", "model": "judge",
+                "auth": "none"}}},
+            "provider": "openai-chat", "api_base": "http://127.0.0.1:9/v1", "model": "judge", "auth": "none",
+            "active_connection": "rev",
+        })
+        session.set_trust(client.hub.cwd, True)
+        shown = client.request("/api/settings")[1]
+        assert any(c["id"] == "rev" and c["name"] == "Reviewer" and c["model"] == "judge"
+                   for c in shown["connection_options"])
+        sid = client.request("/api/sessions", {})[1]["id"]
+        status, error = client.request(f"/api/sessions/{sid}/goal", {"text": "solve"})
+        assert status == 409 and "Goal mode is off" in error["error"]
+        status, shown = client.request("/api/settings", {"key": "goal_reviewer",
+            "value": {"connection": "rev", "model": "judge-2"}})
+        assert status == 200 and shown["goal_reviewer"] == {"connection": "rev", "model": "judge-2"}
+        cfg, problem = goal.reviewer_config()
+        assert problem is None and cfg["model"] == "judge-2" and cfg["provider"] == "openai-chat"
+        assert client.request("/api/settings", {"key": "goal_reviewer",
+            "value": {"connection": "missing"}})[0] == 400
+        assert client.request("/api/settings", {"key": "goal_reviewer", "value": None})[0] == 200
+        assert client.request("/api/settings")[1]["goal_reviewer"] is None
+    finally:
+        client.close()

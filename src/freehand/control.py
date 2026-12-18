@@ -617,6 +617,9 @@ class Controller:
             return {"goal": goal.status(self.dir), "state": self.state()}
         if self.busy:
             raise ControlError("Wait for the current turn to finish before setting a new goal.")
+        _, problem = goal.reviewer_config()
+        if problem:
+            raise ControlError(problem)
         problem = session.credentials_problem(self.agent.cfg)
         if problem:
             raise ControlError(problem)

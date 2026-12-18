@@ -2560,6 +2560,10 @@ class Interactive:
             elif not arg:
                 self.say(goal.describe(goal.status(self.dir)))
             else:
+                _, problem = goal.reviewer_config()
+                if problem:
+                    self.say(problem, "err")
+                    return None
                 problem = session.credentials_problem(self.agent.cfg)
                 if problem:
                     self.say(problem, "err")

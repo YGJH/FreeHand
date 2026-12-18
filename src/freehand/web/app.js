@@ -6025,6 +6025,36 @@ async function openSettings(tab = null, adding = null) {
         editors.setAttribute("aria-label", "Open files in");
         editors.addEventListener("change", () => keep("freehand.editor", editors.value));
         pane.append(card("Open files in", "The editor that Open in editor uses", editors));
+        pane.append(el("h3", "", "Goal mode"));
+        const reviewSelect = el("select");
+        reviewSelect.setAttribute("aria-label", "Goal reviewer connection");
+        const noReviewer = el("option", "", "Not set (disable /goal)");
+        noReviewer.value = "";
+        reviewSelect.append(noReviewer);
+        for (const option of data.connection_options || []) {
+          const node = el("option", "", option.model ? `${option.name} · ${option.model}` : option.name);
+          node.value = option.id;
+          reviewSelect.append(node);
+        }
+        const reviewer = data.goal_reviewer || {};
+        reviewSelect.value = reviewer.connection || "";
+        const reviewModel = el("input");
+        reviewModel.type = "text";
+        reviewModel.value = reviewer.model || "";
+        reviewModel.placeholder = "Model (optional)";
+        reviewModel.setAttribute("aria-label", "Goal reviewer model");
+        const goalSave = el("button", "btn", "Save");
+        goalSave.type = "button";
+        goalSave.addEventListener("click", guard(async () => {
+          const id = reviewSelect.value;
+          const value = id ? { connection: id,
+            ...(reviewModel.value.trim() ? { model: reviewModel.value.trim() } : {}) } : null;
+          if (await set("goal_reviewer", value)) toast(id ? "Goal reviewer saved" : "Goal mode disabled");
+        }));
+        const goalControls = el("div", "goal-reviewer-controls");
+        goalControls.append(reviewSelect, reviewModel, goalSave);
+        pane.append(card("Goal reviewer",
+          "The agent that checks whether a /goal is achieved. Not set disables /goal mode.", goalControls));
         pane.append(el("h3", "", "Notifications"));
         const blocked = "Notifications are blocked for this page: allow them in the browser's settings for this "
           + "site, then turn this on again.";

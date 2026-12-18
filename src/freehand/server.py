@@ -581,8 +581,24 @@ class Hub:
                 "mcp": [{"name": n, "target": mcp.describe(spec), "kind": "url" if spec.get("url") else "command"}
                         for n, spec in mcp.servers(s).items()],
                 "skills": session.skills(cwd or auth.home(), project=cwd is not None and session.trust(cwd) is True),
+                "goal_reviewer": s.get("goal_reviewer"), "connection_options": self.connection_options(s),
                 "instructions": str(user) if user else None, "home": str(auth.home()), "version": __version__,
                 "paths": {"config": str(session.settings_path()), "sessions": str(session.sessions_dir())}}
+
+    @staticmethod
+    def connection_options(settings: dict[str, Any]) -> list[dict[str, str]]:
+        try:
+            profiles = connections.materialize(settings).get("connections") or {}
+        except Exception:  # noqa: BLE001 -- an invalid connection list simply has no options
+            return []
+        rows = []
+        for cid, profile in profiles.items():
+            if not isinstance(profile, dict):
+                continue
+            cfg = profile.get("config") if isinstance(profile.get("config"), dict) else {}
+            rows.append({"id": str(cid), "name": str(profile.get("name") or cid),
+                         "model": str(cfg.get("model") or "")})
+        return rows
 
     def save_key(self, service: str, key: str, make_default: bool = False) -> None:
         """An API key typed into the page: kept in auth.json like `freehand login <service>` keeps it. The only
@@ -1181,6 +1197,29 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "projects"]:
             return {"path": hub.list_project(data.get("path"), not data.get("remove"))}
         if parts == ["api", "settings"]:
+            if str(data.get("key")) == "goal_reviewer":
+                value = data.get("value")
+                if value is None:
+                    kept = session.read_settings()
+                    kept.pop("goal_reviewer", None)
+                    session.write_settings(kept)
+                else:
+                    if not isinstance(value, dict) or not isinstance(value.get("connection"), str):
+                        raise ApiError(400, "Choose a saved connection for the goal reviewer.")
+                    try:
+                        profiles = connections.materialize(session.read_settings()).get("connections") or {}
+                    except Exception:  # noqa: BLE001
+                        profiles = {}
+                    if value["connection"] not in profiles:
+                        raise ApiError(400, "Choose a saved connection for the goal reviewer.")
+                    model = value.get("model")
+                    if model is not None and (not isinstance(model, str) or len(model) > 200):
+                        raise ApiError(400, "Invalid goal reviewer model.")
+                    spec = {"connection": value["connection"]}
+                    if isinstance(model, str) and model.strip():
+                        spec["model"] = model.strip()
+                    session.save_setting("goal_reviewer", spec)
+                return hub.settings(hub.location(data))
             key, value = str(data.get("key")), data.get("value")
             if (key not in SETTINGS or value not in SETTINGS[key]
                     or (key in ("progress_updates", "next_question")
