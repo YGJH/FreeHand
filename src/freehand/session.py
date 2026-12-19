@@ -40,9 +40,14 @@ DISPLAY_NOTE = ("\n## Displaying images\n\n"
                 "session directory,\n"
                 "or system temporary directory. Adding an image to your transcript lets you inspect it; it does not "
                 "display it in your\nreply.\n")
-# Appended to the system prompt in interactive sessions only; headless runs use prompt.md unchanged.
+# Appended to the system prompt in interactive sessions only.
 INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply without a tool call ends your turn and is "
                     "shown to them; their next message continues the session.\n")
+# Appended only where the delegate command can run: the runtime copied into task containers has no CLI.
+SUBAGENT_NOTE = ("\nSub-agents: `freehand delegate [options] < brief.md` (see `freehand delegate --help`) runs an "
+                 "independent session and returns only its final report. Use it when a separate context or another "
+                 "model helps, give it a self-contained brief, and verify its result yourself. Give the bash call a "
+                 "`timeout_s` that covers the sub-agent.\n")
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
@@ -154,6 +159,29 @@ MODELS_TTL_S = 24 * 3600
 
 def sessions_dir() -> Path:
     return auth.home() / "sessions"
+
+
+def subagent_depth() -> int:
+    """How many delegations deep this process is; set by `freehand delegate` for its child."""
+    try:
+        return max(0, int(os.environ.get("FREEHAND_SUBAGENT_DEPTH") or 0))
+    except ValueError:
+        return 0
+
+
+def subagent_max_depth() -> int:
+    """The nesting limit from settings (`subagent_max_depth`, default 1: children do not delegate further)."""
+    raw = load_settings().get("subagent_max_depth", 1)
+    if isinstance(raw, bool):
+        return 1
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 1
+
+
+def subagents_available() -> bool:
+    return subagent_depth() < subagent_max_depth()
 
 
 class SettingsError(ValueError):
@@ -586,7 +614,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
 
 
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
-           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False) -> Path:
+           project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
+           subagents: bool | None = None) -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
@@ -596,8 +625,13 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         cwd = (auth.home() / "workspaces" / sid).resolve()
         cwd.mkdir(parents=True)
     prompt = PROMPT.read_text(encoding="utf-8")
-    prompt += DISPLAY_NOTE if web else ""
-    (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
+    if web:
+        prompt += DISPLAY_NOTE
+    if (subagents_available() if subagents is None else subagents):
+        prompt += SUBAGENT_NOTE
+    if interactive:
+        prompt += INTERACTIVE_NOTE
+    (d / "prompt.md").write_text(prompt, encoding="utf-8")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.

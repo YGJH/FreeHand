@@ -319,6 +319,53 @@ With `--json`, stdout carries one JSON object per line instead:
 `schema` is 1. It goes up when an event changes its meaning or loses a field; new events and new fields do not
 change it, so ignore what you do not know.
 
+## Sub-agents
+
+`freehand delegate` starts one fresh headless session for a brief and prints only that session's final report.
+It is a command the model may choose to run through `bash`; it is not a new tool or a fixed workflow. A child
+gets its own context window, transcript, journal and trace, so the parent keeps only the brief it sent and the
+report it receives.
+
+```bash
+freehand delegate --service deepseek --model deepseek-v4.1-flash < brief.md
+freehand delegate --worktree --branch fix-tests --max-turns 60 --json < brief.md
+freehand delegate --resume <child-session> "Run the failing test and report back."
+```
+
+- Without a positional TASK, or with `-`, the brief is read from standard input; `--brief FILE` reads it from a file.
+  Give the child everything it needs: goal, relevant paths, constraints, tests, and the report you want back. It
+  does not receive the parent transcript.
+- The child gets the normal first-message context block for its working directory: its `AGENTS.md` and project
+  skills only when that folder is trusted, the user's instructions, available skills and MCP server names.
+- `--workdir DIR` sets the child's working directory (the current directory by default). `--worktree` creates a
+  fresh Git worktree of the current repository on `--branch NAME` (default `subagent-<timestamp>-xxxx`) and runs
+  there; the main checkout is untouched and the result names the worktree path and branch for review.
+- `--resume SESSION` sends a follow-up to an existing child session; it keeps that session's provider and working
+  directory. `--model` and `--effort` can still change for that run.
+- `--service NAME` uses a `freehand login` preset, such as `deepseek`, `openrouter` or `gemini`; `--model`,
+  `--provider`, `--api-base` and `--api-key-env` set the child's model API explicitly, so the main model can call a
+  different provider from its own.
+- `--max-turns` (default 100; `0` means no limit), `--max-cost-usd` and `--timeout` (default 1800 seconds; `0`
+  means no limit) bound one child. A child cannot delegate further unless `subagent_max_depth` in settings is raised
+  above its default of 1.
+- `--env-inherit core` limits the variables visible to the child's commands to the usual core set (and excludes
+  secrets); `none` leaves them empty. The default uses your `shell_environment_policy`. This filters the child's
+  command environment, not its access to the account.
+- Standard output carries the child's final report; standard error carries one line with its status, model, usage,
+  session id, and any worktree. `--json` instead prints one JSON object on standard output with `ok`, `status`,
+  `summary`, `session`, `model`, `usage`, `workdir`, `worktree` and `exit_code`. The exit status is 0 when the child
+  finished normally, 1 when it stopped with an error or hit its turn/cost limit, 2 when the delegation could not
+  start, 124 on timeout, and 130 when interrupted.
+
+The child runs as your account. Freehand has no sandbox: `--workdir`, `--worktree` and `--env-inherit` scope the
+usual place and environment of the work, but they are not security boundaries. For untrusted code or a hard sandbox,
+run the whole top-level session in a container or VM.
+
+The full child conversation stays in its own session, inspectable with `freehand sessions --all` and
+`freehand trace <session>`. The child's `session.json` records the parent session id. A model running a long
+delegation should pass a `timeout_s` to its `bash` call that covers `--timeout`; otherwise the bash tool may kill
+the delegating command first.
+
 ## Trust and permissions
 
 Freehand has no sandbox and does not ask before a command runs. Every command the model runs, and every MCP server it

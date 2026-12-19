@@ -687,6 +687,31 @@ def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
     return found[pick]["path"] if pick is not None else None
 
 
+def cmd_delegate(args: argparse.Namespace) -> int:
+    """Run a sub-agent in an independent session and print its final report."""
+    from freehand import subagent
+    if args.brief and args.task not in (None, "-"):
+        print("Give the brief once: as TASK or with --brief FILE.", file=sys.stderr)
+        return 2
+    try:
+        if args.brief:
+            brief = Path(args.brief).read_text(encoding="utf-8")
+        elif args.task and args.task != "-":
+            brief = args.task
+        else:
+            brief = sys.stdin.read()
+    except OSError as exc:
+        print(f"Cannot read the brief: {exc}", file=sys.stderr)
+        return 2
+    result = subagent.run_delegate(
+        brief, workdir=args.workdir, worktree=args.worktree, branch=args.branch, resume=args.resume,
+        model=args.session_model, effort=args.session_effort, provider=args.provider, api_base=args.api_base,
+        api_key_env=args.api_key_env, service=args.service, max_turns=args.max_turns,
+        max_cost_usd=args.max_cost_usd, timeout=args.timeout, env_inherit=args.env_inherit)
+    subagent.emit(result, as_json=args.json)
+    return int(result.get("exit_code") or 0)
+
+
 def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, Any]) -> int:
     if not sys.stdin.isatty():
         print("The interactive session needs a terminal; use `freehand -p \"<task>\"` for scripts.", file=sys.stderr)
@@ -1311,6 +1336,40 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("arguments", nargs="?", default="{}")
     for x in (t, c):
         x.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the server (default 120)")
+    p = sub.add_parser(
+        "delegate", help="run a sub-agent in an independent session and print its final report",
+        description="Start a fresh headless Freehand session with only its context block and your brief. Its "
+                    "transcript and trace stay separate; stdout gets its final report and stderr a one-line result "
+                    "with the session id, model and usage. Read the brief from standard input when TASK is omitted "
+                    "or `-`. A child session may not delegate further unless subagent_max_depth in settings allows it.",
+        epilog="Example:\n"
+               "  freehand delegate --service deepseek --model deepseek-v4.1-flash < brief.md\n"
+               "  freehand delegate --worktree --branch fix-tests --max-turns 60 < brief.md\n\n"
+               "Freehand has no sandbox: --workdir and --worktree scope where the child normally works, and "
+               "--env-inherit core limits the variables its commands see, but it still runs as your account.",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("task", nargs="?", help="the brief; `-` or omitted reads standard input")
+    p.add_argument("--brief", metavar="FILE", help="read the brief from FILE")
+    p.add_argument("--workdir", metavar="DIR", help="the child session's working directory (default: current directory)")
+    p.add_argument("--worktree", action="store_true", help="run in a fresh Git worktree of the current repository")
+    p.add_argument("--branch", help="branch name for --worktree (default: subagent-<timestamp>)")
+    p.add_argument("--resume", metavar="SESSION", help="send a follow-up to an existing sub-agent session")
+    p.add_argument("--service", metavar="SERVICE", help="a `freehand login` service preset, e.g. deepseek, openrouter")
+    p.add_argument("--model", dest="session_model", help="model for the child session")
+    p.add_argument("--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],
+                   help="reasoning effort for the child session")
+    p.add_argument("--provider", choices=list(providers.PROVIDERS), help="model API for the child session")
+    p.add_argument("--api-base", help="API base URL for the child session")
+    p.add_argument("--api-key-env", help="environment variable holding the child provider's API key")
+    p.add_argument("--max-turns", type=int, default=100,
+                   help="turns before the child stops (default 100; 0 = unlimited)")
+    p.add_argument("--max-cost-usd", type=float, help="stop the child when its cost reaches this amount")
+    p.add_argument("--timeout", type=float, default=1800.0,
+                   help="seconds before the child is stopped (default 1800; 0 = no limit)")
+    p.add_argument("--env-inherit", choices=["all", "core", "none"],
+                   help="environment visible to the child's commands (default: your settings)")
+    p.add_argument("--json", action="store_true", help="print the result as one JSON object on stdout")
+    p.set_defaults(func=cmd_delegate)
     sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)
     p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
     p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")
