@@ -226,6 +226,13 @@ uv run pyflakes src tests
 uv run pytest -q
 ```
 
+To make the `freehand` command on your PATH use this local checkout instead of the PyPI release, install it in
+editable mode (rerun after switching branches or pulling changes):
+
+```bash
+uv tool install --force --editable .
+```
+
 The code layout and the rules for a change are in [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
 
 <!-- agentopt-series:start -->
