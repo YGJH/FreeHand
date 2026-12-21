@@ -1,7 +1,7 @@
 """On the new-session page the model picker lists the other saved connections' models in groups, and picking one
-makes that connection the default. Inside a conversation the picker stays limited to that conversation's
-connection, and with one connection the rows, their order and how a pick works are unchanged (the picker's
-combobox accessibility attributes are new in every picker)."""
+makes that connection the default. Inside a conversation the picker lists the conversation's own connection first
+and the other connections' groups below; picking one there asks before switching the session (B3), and with one
+connection the rows, their order and how a pick works are unchanged."""
 from __future__ import annotations
 
 import json
@@ -86,16 +86,20 @@ def clean(page):
     assert not page.console_errors, page.console_errors
 
 
-def test_groups_appear_only_on_the_new_session_page_with_two_or_more_connections(client, chrome_page, monkeypatch):
+def test_groups_appear_on_both_pages_with_two_or_more_connections(client, chrome_page, monkeypatch):
     page = chrome_page
     a, b, c = services(client, monkeypatch)
     sid = wb.create(client)
     start(page, client, sid)
     assert mp.picker(page) == [CLAUDE, "shared"]
-    # a conversation: no groups box at all — the rows, their order and how a pick works are as they always were
-    assert page.eval("document.querySelector('.pop.models .model-groups') === null")
-    assert page.eval("document.getElementById('model-groups') === null")
-    assert page.eval("document.querySelector('.pop.models input').getAttribute('aria-controls')") == "model-list"
+    # a conversation: the current connection's list stays the model-list, another connections below in groups
+    page.wait_for("document.querySelectorAll('.model-groups button').length === 6")
+    assert page.eval("document.querySelector('.pop.models .model-groups') !== null")
+    assert page.eval("document.getElementById('model-groups') !== null")
+    assert page.eval("document.querySelector('.pop.models input').getAttribute('aria-controls')") == \
+        "model-list model-groups"
+    headings = page.eval("[...document.querySelectorAll('.model-groups h3')].map((h) => h.textContent)")
+    assert "B" in headings and "C" in headings
     new_page(page)
     open_picker(page, 3)
     page.wait_for("document.querySelectorAll('.model-groups button').length === 6")
@@ -894,5 +898,7 @@ def test_favorites_show_their_connection_and_route_in_the_list_and_composer(clie
     page.eval("closeMenus()")
     page.eval(f"openSession({json.dumps(sid)})")
     assert mp.picker(page) == models[A_BASE]
-    assert page.eval(sources) == ["OpenRouter"] * 3 and page.eval(chip) == "OpenRouter"
+    page.wait_for("document.querySelectorAll('.model-groups button').length === 2")
+    assert page.eval(sources) == ["OpenRouter"] * 3 + ["Gateway › substrate", "Gateway › copilot"]
+    assert page.eval(chip) == "OpenRouter"
     clean(page)

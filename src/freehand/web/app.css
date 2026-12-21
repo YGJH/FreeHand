@@ -764,6 +764,21 @@ dialog input[type="text"], dialog input[type="password"], dialog input[type="sea
   margin-top: 8px; font-size: 13.5px; }
 dialog .inline-key input { margin-top: 0; min-width: 0; }
 dialog input:focus, dialog textarea:focus { outline: none; border-color: var(--muted); box-shadow: var(--ring); }
+dialog.switch-dialog { width: min(580px, calc(100vw - 32px)); }
+.switch-facts { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.switch-fact { display: flex; flex-direction: column; gap: 2px; padding: 9px 11px; border: 1px solid var(--hair);
+  border-radius: 9px; background: var(--side); }
+.switch-fact b { font-size: 12.5px; color: var(--ink); }
+.switch-fact span { color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+.switch-dialog .switch-problem { color: var(--red); font-size: 12.5px; margin: 10px 0 0; }
+.switch-options { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
+.switch-options label { display: flex; align-items: flex-start; gap: 8px; padding: 9px 11px; border: 1px solid var(--hair);
+  border-radius: 9px; cursor: pointer; font-size: 13px; color: var(--ink); }
+.switch-options label.current { border-color: var(--violet); }
+.switch-options input { margin-top: 3px; }
+.switch-options label > span { display: flex; flex-direction: column; gap: 2px; }
+.switch-options small { color: var(--muted); font-size: 12px; line-height: 1.4; }
+.switch-dialog .row { margin-top: 14px; }
 dialog .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; align-items: center; }
 dialog .files-list { font: 12px/1.7 var(--mono); max-height: 220px; overflow: auto; margin-top: 10px;
                      background: var(--codebg); border: 1px solid var(--hair); border-radius: 8px;

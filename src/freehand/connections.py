@@ -316,9 +316,10 @@ def mutate(request: dict) -> dict:
     return {"id": cid, "ok": True, "check_required": check_required}
 
 
-def picker_config(cid: str | None, cwd: Path) -> dict:
-    """The config a new session would get were *cid* active: the models route answers what a saved connection's
-    picker shows without activating it. The active connection's gateway and overrides must not leak into it."""
+def picker_config(cid: str | None, cwd: Path, model: str | None = None) -> dict:
+    """The config a session on *cid* would get: the models route answers what a saved connection's picker shows
+    without activating it, and a switcher uses *model* to resolve that connection's gateway route. The active
+    connection's gateway and overrides must not leak into it."""
     data = materialize(session.read_settings())
     require(isinstance(cid, str) and cid in data["connections"], "Connection not found.", 404)
     config = data["connections"][cid]["config"]
@@ -332,10 +333,11 @@ def picker_config(cid: str | None, cwd: Path) -> dict:
     cfg.update(config)
     cfg["api_key_env"] = providers.key_env(cfg, prov)       # the provider's own key only at the provider's own address
     # A profile without an explicit model runs the provider's default (new_config sets it); current answers it.
-    cfg.setdefault("model", session.DEFAULT_MODELS.get(prov.name))
+    target_model = str(model or config.get("model") or session.DEFAULT_MODELS.get(prov.name) or "")
+    cfg["model"] = target_model or cfg.get("model")
     gw = config.get("gateway")
     if gw:
-        cfg.update(session.gateway_route(str(config.get("model") or session.DEFAULT_MODEL), gw))
+        cfg.update(session.gateway_route(str(cfg.get("model") or session.DEFAULT_MODEL), gw))
     cfg["connection_id"] = cid
     return cfg
 

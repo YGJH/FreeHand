@@ -19,9 +19,10 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import attachments, export, goal, hooks, inputs, session, ui
-from freehand.runtime import imagefiles
-from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part
+from freehand import attachments, connections, export, goal, hooks, inputs, session, ui
+from freehand.runtime import imagefiles, providers
+from freehand.runtime.agent import (Agent, Cancelled, LONG_CONTEXT_ABOVE, PRICING, SessionBusy, base_model,
+                                    cached_pricing, image_part, plan_signs)
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -34,6 +35,49 @@ OUTPUT_MAX = 20000            # characters of a command's output sent to an inte
 TAIL_EVERY_S = 0.2            # how often a running command's output file is read for the interface
 WATCH_EVERY_S = 0.5           # how often the journal is looked at for what another Freehand process does
 IMAGES_MAX = attachments.IMAGES_MAX
+CONNECTION_KEYS = (*session.CONNECTION_SETTINGS, "accounts", "model_defaults", "connection_id")
+
+
+def connection_billing(cfg: dict[str, Any]) -> dict[str, Any]:
+    """How a connection charges for a call, in words for the warning shown before a session moves to it."""
+    provider = str(cfg.get("provider") or providers.RESPONSES)
+    env = str(cfg.get("api_key_env") or "")
+    if provider == providers.COPILOT:
+        return {"mode": "subscription", "title": "GitHub Copilot",
+                "detail": "Uses your GitHub Copilot subscription; usage counts toward Copilot limits, not per-token "
+                          "API charges."}
+    if plan_signs(cfg):
+        return {"mode": "subscription", "title": "ChatGPT plan",
+                "detail": "Uses your ChatGPT plan quota; there is no per-token API charge for this connection, but "
+                          "plan limits and model availability apply."}
+    if cfg.get("auth") == "google":
+        return {"mode": "cloud", "title": "Google Cloud Vertex AI",
+                "detail": "Usage is billed to your Google Cloud project at Vertex AI rates."}
+    if cfg.get("auth") == "none":
+        return {"mode": "none", "title": "No API key",
+                "detail": "This endpoint needs no key; it may be local or free, or billed separately by its host."}
+    service = ui.service_text(cfg)
+    key = ui.key_text(env)
+    credential = f" Signs with {key}." if key else f" The key comes from ${env} or its saved value." if env else ""
+    return {"mode": "pay_per_token", "title": f"{service} · API key",
+            "detail": f"Paid API usage at {service}'s token rates.{credential}"}
+
+
+def pricing_preview(cfg: dict[str, Any], tokens: int) -> dict[str, Any] | None:
+    """The target model's listed input/output prices and what its first request would cost for *tokens*."""
+    model = str(cfg.get("model") or "")
+    pr = (cfg.get("pricing_per_token") or PRICING.get(base_model(model)) or cached_pricing(model) or {})
+    if not isinstance(pr, dict) or not pr:
+        return None
+    rates = pr["long"] if pr.get("long") and tokens > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
+    try:
+        inp, out = float(rates.get("input") or 0), float(rates.get("output") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not inp and not out:
+        return None
+    return {"input_per_million": round(inp * 1e6, 4), "output_per_million": round(out * 1e6, 4),
+            "estimated_history_input_usd": round(tokens * inp, 6) if tokens else 0.0}
 
 
 
@@ -303,7 +347,9 @@ class Controller:
                 "pinned": bool(info.get("pinned")), "archived": bool(info.get("archived")),
                 "image_max_bytes": attachments.budget(cfg),
                 "model": cfg.get("model"), "reasoning_effort": cfg.get("reasoning_effort"),
-                "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
+                "efforts": session.model_efforts(
+                    cfg, self.pending.get("model") or (self.pending.get("connection") or {}).get("model")
+                    or cfg.get("model")),
                 "compaction": cfg.get("compaction"), "progress_updates": cfg.get("progress_updates") is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
                 "provider": cfg.get("provider") or "openai-responses", "models_scope": ui.models_scope(cfg),
@@ -710,9 +756,11 @@ class Controller:
                 self.emit({"type": "idle", "state": state, **({"problem": problem} if problem else {})})
 
     def apply_pending(self) -> str | None:
-        """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""
+        """The model, connection or effort chosen while the turn ran, set now that it is over (what could not be,
+        said). A connection switch goes first: its own model and effort travel with it."""
         pending, self.pending = self.pending, {}
-        for key, value in sorted(pending.items(), key=lambda kv: kv[0] != "model"):    # the effort is the model's
+        order = {"connection": 0, "model": 1, "reasoning_effort": 2}
+        for key, value in sorted(pending.items(), key=lambda kv: order.get(kv[0], 3)):
             if key == "reasoning_effort":
                 value = session.fit_effort(value, session.model_efforts(self.agent.cfg))
             try:
@@ -1157,9 +1205,109 @@ class Controller:
         return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),
                 "path": str(self.dir / "transcript.json")}
 
+    def _connection_target(self, cid: str, model: str) -> dict[str, Any]:
+        """The session config a move to saved connection *cid* with *model* would have, keeping this session's
+        non-connection settings."""
+        if not isinstance(cid, str) or not cid:
+            raise ControlError("Choose a saved connection.")
+        if not isinstance(model, str) or not model.strip() or len(model) > 1000:
+            raise ControlError("Choose a model.")
+        model = model.strip()
+        try:
+            profiles = connections.materialize(session.read_settings()).get("connections") or {}
+            if cid not in profiles:
+                raise ControlError("Connection not found.")
+            target = connections.picker_config(cid, self.cwd, model)
+        except ControlError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- a broken profile is a message for the person
+            raise ControlError(str(exc)) from None
+        keep = {k: v for k, v in self.agent.cfg.items() if k not in CONNECTION_KEYS}
+        target.update(keep)
+        target["model"] = model
+        target.update(session.model_changes(target, model))
+        target["reasoning_effort"] = session.fit_effort(target.get("reasoning_effort"),
+                                                        session.model_efforts(target, model))
+        target["connection_id"] = cid
+        return target
+
+    def connection_preview(self, cid: str, model: str) -> dict[str, Any]:
+        """What moving this session to *cid* and *model* would bill and send, before the person confirms."""
+        target = self._connection_target(cid, model)
+        model = str(target["model"])
+        problem = session.credentials_problem(target)
+        actual = int(self.agent.context_est or self.agent.meta.get("last_context_tokens") or 0)
+        estimated = False
+        if actual <= 0 and self.agent.items:
+            actual = max(1, len(json.dumps(self.agent.items, ensure_ascii=False)) // 4)
+            estimated = True
+        profile = connections.materialize(session.read_settings())["connections"][cid]
+        billing = connection_billing(target)
+        pricing = pricing_preview(target, actual)
+        return {"connection": {"id": cid, "name": str(profile.get("name") or cid)}, "model": model,
+                "provider": target.get("provider"), "from_provider": self.agent.provider.name,
+                "service": ui.service_text(target),
+                "format_changes": self.agent.provider.name != target.get("provider"),
+                "billing": billing, "pricing": pricing, "credential_problem": problem,
+                "context": {"items": len(self.agent.items), "tokens": actual, "estimated": estimated,
+                            "window": target.get("context_window")},
+                "files_preserved": True}
+
+    def switch_connection(self, cid: str, model: str, keep_context: bool = False) -> bool:
+        """Move this session to another saved connection (and model). Returns True when queued for the end of the
+        running turn; the switch is never applied halfway through one."""
+        if type(keep_context) is not bool:
+            raise ControlError("Choose whether to keep the earlier conversation.")
+        target = self._connection_target(cid, model)
+        model = str(target["model"])
+        problem = session.credentials_problem(target)
+        if problem:
+            raise ControlError(problem)
+        with self.lock:
+            if self.busy:
+                self.pending.pop("model", None)
+                self.pending.pop("reasoning_effort", None)
+                self.pending["connection"] = {"id": cid, "model": model, "keep_context": keep_context}
+                return True
+        self._apply_connection(cid, model, keep_context)
+        return False
+
+    def _apply_connection(self, cid: str, model: str, keep_context: bool) -> None:
+        target = self._connection_target(cid, model)
+        model = str(target["model"])
+        problem = session.credentials_problem(target)
+        if problem:
+            raise ControlError(problem)
+        settings = {k: target[k] for k in CONNECTION_KEYS if k in target and k not in ("model", "provider")}
+        try:
+            self.agent.switch_api(model, str(target["provider"]), clear=CONNECTION_KEYS, fresh=not keep_context,
+                                  **settings)
+        except ValueError as exc:
+            raise ControlError(str(exc)) from None
+        if not keep_context:
+            self.agent.context_est = None
+            self.agent.meta["last_context_tokens"] = 0
+            self.agent.save_meta()
+        try:
+            cfg = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cfg = {}
+        for key in CONNECTION_KEYS:
+            cfg.pop(key, None)
+        cfg.update({k: target[k] for k in CONNECTION_KEYS if k in target})
+        cfg.update(model=model, provider=target["provider"])
+        session._atomic_write_json(self.dir / "config.json", cfg)
+        self.mine()                                  # the switch is journaled
+
     def configure(self, key: str, value: Any) -> None:
         """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
         works, it is set when the turn is over: a turn does not change model halfway."""
+        if key == "connection":
+            if not isinstance(value, dict):
+                raise ControlError("Choose a saved connection.")
+            self.switch_connection(str(value.get("id") or ""), str(value.get("model") or ""),
+                                   bool(value.get("keep_context")))
+            return
         if key == "reasoning_effort":
             model = self.pending.get("model") or self.agent.cfg.get("model")
             offered = session.model_efforts(self.agent.cfg, model)

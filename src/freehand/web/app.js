@@ -3007,7 +3007,8 @@ function drawModel() {
   const chip = $("model");
   // what was chosen while the model works shows as what the next message gets
   const next = (view.state ? view.state.pending : view.next) || {};
-  const model = next.model || from.model || "", effort = next.reasoning_effort || from.reasoning_effort;
+  const model = next.connection?.model || next.model || from.model || "";
+  const effort = next.reasoning_effort || from.reasoning_effort;
   chip.replaceChildren(modelName(model, modelLabel(model)));
   const source = modelOrigin(model, pickerName(), hasMultipleSources(view.models));
   if (source) chip.append(el("span", "source raw", source));
@@ -4795,14 +4796,17 @@ function prefetchModels() {
   return loading;
 }
 
-const modelNow = () => (view.state ? view.state.pending?.model || view.state.model : nextModel().model);
+const modelNow = () => (view.state
+  ? view.state.pending?.connection?.model || view.state.pending?.model || view.state.model
+  : nextModel().model);
 
 // Recent and favorite models are kept per connection: one model ID on two services is two different choices.
 // The lists kept before, one for every connection, are what a connection shows until its own list is first
 // written, so nothing starred disappears; from then on each connection's lists are its own.
 const MODEL_LISTS = { recent: ["freehand.recentByConnection", "freehand.recentModels"],
                       favorites: ["freehand.favoritesByConnection", "freehand.favoriteModels"] };
-const pickerConnection = () => (view.state ? view.state.connection : view.overview?.connection) || "current";
+const pickerConnection = () => (view.state ? (view.state.pending?.connection?.id || view.state.connection)
+  : view.overview?.connection) || "current";
 const pickerName = () => view.overview?.connection_names?.[pickerConnection()]
   || (view.state || view.overview)?.service || "";
 const modelLists = (kind) => {
@@ -4857,6 +4861,108 @@ const chooseConnectionModel = guard(async (connection, model) => {
   input.focus();
 });
 
+const usd = (value) => { const n = Number(value); return n >= 1 ? `$${n.toFixed(2)}` : `$${n.toFixed(4)}`; };
+
+// B3: a pick from another saved connection in an open conversation asks first, because it changes billing and may
+// drop the earlier model's reasoning. "Start fresh" is the default: earlier context is left out of the new model.
+const chooseSessionConnection = guard(async (connection, model) => {
+  closeMenus();
+  const preview = await api(at("connection-preview"), { id: connection.id, model });
+  const choice = await openDialog((box, done) => {
+    const billing = preview.billing || {};
+    const context = preview.context || {};
+    const pricing = preview.pricing;
+    const pay = billing.mode === "pay_per_token" || billing.mode === "cloud";
+    const tokens = Number(context.tokens || 0);
+    const items = Number(context.items || 0);
+    box.append(el("h2", "", `Switch to ${preview.connection.name}?`),
+               el("p", "", `${model} · ${preview.service || preview.provider || ""}`));
+    const facts = el("div", "switch-facts");
+    const fact = (title, detail) => {
+      const row = el("div", "switch-fact");
+      row.append(el("b", "", title), el("span", "", detail));
+      facts.append(row);
+    };
+    const rates = pricing
+      ? `Listed API rates: ${usd(pricing.input_per_million)} per 1M input tokens, `
+        + `${usd(pricing.output_per_million)} per 1M output tokens.`
+      : "Token prices are not listed for this model; check the provider's pricing before continuing.";
+    const billingDetail = `${billing.detail || "Check the provider's billing terms."} ${pay ? rates : ""}`.trim();
+    fact("Billing after this switch", `${billing.title || "Billing"} — ${billingDetail}`);
+    if (!items) {
+      fact("Earlier context", "There is no earlier conversation context to send to the new model.");
+    } else {
+      const count = `This conversation has about ${tokens.toLocaleString()} tokens`
+        + `${context.estimated ? " (estimated)" : ""} across ${items} transcript item(s).`;
+      const cost = pay && pricing && tokens
+        ? ` Keeping it would cost about ${usd(pricing.estimated_history_input_usd)} in input tokens on the next `
+          + "request at the listed rates (output is extra)."
+        : pay ? " Keeping it sends those tokens again and is billed at the new model's input rate." : "";
+      fact("Earlier context", `${count} If you keep it, the next request includes all of it.${cost} `
+        + "If you start fresh, it is not sent to the new model.");
+    }
+    const format = preview.format_changes
+      ? ` The API format changes (${preview.from_provider || "old"} → ${preview.provider || "new"}); earlier `
+        + "reasoning cannot be carried over." : "";
+    fact("Files and conversation", "Files in this folder are not deleted or changed, and the new model can still "
+      + "read them with bash. Start fresh removes earlier messages and images from what the model sees; they stay "
+      + `in this session's log.${format}`);
+    box.append(facts);
+    if (preview.credential_problem) {
+      box.append(el("p", "switch-problem", `This connection is not ready: ${preview.credential_problem}`));
+    }
+    const options = el("div", "switch-options");
+    const pick = (value, title, detail, checked) => {
+      const label = el("label", checked ? "current" : "");
+      const input = el("input");
+      input.type = "radio";
+      input.name = "switch-context";
+      input.value = value;
+      input.checked = checked;
+      input.addEventListener("change", () => {
+        options.querySelectorAll("label").forEach((label) => {
+          const radio = label.querySelector("input");
+          label.classList.toggle("current", Boolean(radio && radio.checked));
+        });
+      });
+      const text = el("span");
+      text.append(el("b", "", title), el("small", "", detail));
+      label.append(input, text);
+      options.append(label);
+      return input;
+    };
+    const fresh = pick("fresh", "Start fresh (default)",
+      "Don't send earlier messages or images. Lowest token cost; files on disk stay available.", true);
+    const keep = pick("keep", "Keep conversation",
+      "Convert and resend the earlier conversation; the new model sees it and it counts toward its billing/quota.",
+      false);
+    box.append(options);
+    const row = el("div", "row");
+    const cancel = el("button", "btn", "Cancel");
+    const ok = el("button", "btn ink", "Switch connection");
+    cancel.type = ok.type = "button";
+    if (preview.credential_problem) ok.disabled = true;
+    cancel.addEventListener("click", () => done(null));
+    ok.addEventListener("click", () => done(keep.checked ? "keep" : fresh.checked ? "fresh" : "fresh"));
+    row.append(cancel, ok);
+    box.append(row);
+  }, "switch-dialog");
+  if (!choice) { input.focus(); return; }
+  const keep = choice === "keep";
+  const result = await api(at("connection"), { id: connection.id, model, keep_context: keep });
+  setState(result.state);
+  rememberModel(model, connection.id);
+  if (result.queued) {
+    toast(`Switching to ${connection.name} · ${model} after this turn`);
+  } else if (keep) {
+    toast(`Switched to ${preview.connection.name} · ${model}; `
+      + (preview.format_changes ? "transcript converted and earlier reasoning left out" : "conversation kept"));
+  } else {
+    toast(`Switched to ${preview.connection.name} · ${model}; started fresh (earlier messages are no longer sent)`);
+  }
+  input.focus();
+});
+
 const setEffort = guard(async (effort) => {
   if (!view.session) chooseNext("reasoning_effort", effort);
   else setState((await api(at("config"), { key: "reasoning_effort", value: effort })).state);
@@ -4896,7 +5002,8 @@ function pickModelAndEffort() {
   search.setAttribute("aria-label", search.placeholder);
   search.autocomplete = "off";
   // a combobox whose options are the rows below: arrowing through them is announced and Enter on a group row
-  // switches the default connection, so the active row is named for assistive technology.
+  // asks to switch connection in a conversation (or switches the new-session default), so the active row is named
+  // for assistive technology.
   search.setAttribute("role", "combobox");
   search.setAttribute("aria-expanded", "true");
   search.setAttribute("aria-autocomplete", "list");
@@ -4972,8 +5079,10 @@ function pickModelAndEffort() {
     }
     button.addEventListener("click", (event) => {
       if (event.target.closest(".star")) toggleFavorite(name, connection);
-      else if (connection) chooseConnectionModel(connection, name);
-      else chooseModel(name);
+      else if (connection) {
+        if (view.session) chooseSessionConnection(connection, name);
+        else chooseConnectionModel(connection, name);
+      } else chooseModel(name);
     });
     button.addEventListener("pointermove", () => {
       const i = [...list.querySelectorAll("button"), ...groups.querySelectorAll("button")].indexOf(button);
@@ -5012,7 +5121,7 @@ function pickModelAndEffort() {
       });
       if (!sourceMatch) shown.push({ name: typed, connection: null });
     }
-    if (grouped && (shown.length || !q)) {
+    if (grouped && (shown.length || !q) && !view.session) {
       const heading = el("h3", "model-heading");
       heading.append(mainName, " · ", el("span", "", "Default"));
       list.append(heading);
@@ -5022,7 +5131,9 @@ function pickModelAndEffort() {
     shown.forEach((row, i) => {
       const name = row.name, listed = available.has(name);
       const group = listed && favorites.has(name) ? "Favorites" : recent.includes(name) ? "Recent" : "All models";
-      if (!grouped && group !== section) { list.append(el("h3", "model-heading", group)); section = group; }
+      if ((!grouped || view.session) && group !== section) {
+        list.append(el("h3", "model-heading", group)); section = group;
+      }
       list.append(modelRow(name, listed, null, i));
     });
     if (view.models && !view.models.length && !typed) {
@@ -5095,7 +5206,8 @@ function pickModelAndEffort() {
       event.preventDefault();
       const pick = shown[at];
       if (pick) {
-        if (pick.connection) chooseConnectionModel(pick.connection, pick.name);
+        if (pick.connection && view.session) chooseSessionConnection(pick.connection, pick.name);
+        else if (pick.connection) chooseConnectionModel(pick.connection, pick.name);
         else chooseModel(pick.name);
       }
     } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "d") {
@@ -5152,11 +5264,12 @@ function pickModelAndEffort() {
   search.focus({ preventScroll: true });
   watchMenu(pop, anchor);
   prefetchModels().then(() => { if (pop.isConnected) { draw(); place(); } });
-  if (!view.session) {
+  {
     // The other saved connections' models, one request per connection so a slow one does not hold the others
-    // back — the default list's own request included. Only this panel's latest answers are drawn (guarded like
-    // prefetchModels is), so an answer arriving after the panel was closed or reopened, or after the context
-    // changed, is dropped.
+    // back — the current list's own request included. In an open conversation the column is headed "Current";
+    // choosing one there asks before switching this session's connection (B3). Only this panel's latest answers
+    // are drawn (guarded like prefetchModels is), so an answer arriving after the panel was closed or reopened,
+    // or after the context changed, is dropped.
     const context = modelsContext();
     const loadGroups = async () => {
       const current = () => pop.isConnected && modelsContext() === context;
@@ -5179,10 +5292,12 @@ function pickModelAndEffort() {
       }
       if (!current()) return;
       // Every overview item is a real connection (Settings' "Your connections" lists them all, the legacy
-      // "current" profile included); only the active one is already the default list above.
-      const others = (overview.items || []).filter((item) => item.id !== overview.active);
+      // "current" profile included); only this conversation's own connection (or the new session's default) is
+      // already listed above.
+      const currentId = view.session ? (view.state?.connection || "current") : overview.active;
+      const others = (overview.items || []).filter((item) => item.id !== currentId);
       if (!others.length) return;                     // one connection: the panel is exactly as before
-      mainName = (overview.items || []).find((item) => item.id === overview.active)?.name || mainName;
+      mainName = (overview.items || []).find((item) => item.id === currentId)?.name || mainName;
       groupOrder = others;
       others.forEach((connection) => {
         // Without credentials its list cannot be fetched — except an OpenAI-compatible service, which lists

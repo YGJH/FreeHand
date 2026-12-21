@@ -111,9 +111,12 @@ can update it with `uv run python scripts/model-metadata.py`, or generate it off
 `uv run python scripts/model-metadata.py --source /path/to/api.json`. The same input produces the same file.
 Custom request headers, capability declarations, pricing editors and named parameter variants are not implemented.
 
-Connection changes affect **new conversations only**; an existing conversation retains its connection snapshot,
-including gateway routes and model overrides. Picking a model in an older, different connection does not replace
-the current new-conversation default. Explicit model/effort selections in a session on the unchanged active
+Connection changes in Settings affect **new conversations only**; an existing conversation retains its connection
+snapshot, including gateway routes and model overrides, until the person explicitly moves it to another saved
+connection from the conversation's model picker. That switch warns about billing and context; Start fresh drops
+earlier messages from the model's context, while Keep conversation converts the transcript and leaves out earlier
+reasoning when the API format changes. Picking a model in an older, different connection does not replace the
+current new-conversation default. Explicit model/effort selections in a session on the unchanged active
 connection retain the existing CLI behavior of also updating new-session defaults.
 
 Credentials are stored in `auth.json`, not profile configuration. Custom connections without an explicit key

@@ -941,17 +941,22 @@ class Agent:
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
-    def switch_api(self, model: str, provider: str, **settings: Any) -> None:
+    def switch_api(self, model: str, provider: str, *, clear: tuple[str, ...] = (), fresh: bool = False,
+                   **settings: Any) -> None:
         """Interactive, between turns: move the session to another API (a /model pick of a model that another API
-        serves, e.g. Claude after GPT through one gateway). transcript.json is converted to that API's format, earlier
-        reasoning is left out (it only verifies for the model that wrote it), and the model is told."""
+        serves, e.g. Claude after GPT through one gateway, or a saved connection change). transcript.json is
+        converted to that API's format, earlier reasoning is left out (it only verifies for the model that wrote
+        it), and the model is told. *clear* drops provider keys of the previous connection; *fresh* drops the old
+        conversation context instead of sending it to the new model."""
         self.load_transcript_if_edited(when="between turns")
         old = self.provider.name
-        items = _providers.convert(_images.capture(self), old, provider)
+        items = [] if fresh else _providers.convert(_images.capture(self), old, provider)
         if items is None:
             raise ValueError(f"a session cannot move from {old} to {provider}; start a new one with /new")
         before, previous = len(self.items), self.cfg.get("model")
         self.items = items
+        for key in clear:
+            self.cfg.pop(key, None)
         self.cfg.update(model=model, provider=provider, **settings)
         if hasattr(self.provider, "close"):
             self.provider.close()
@@ -961,12 +966,17 @@ class Agent:
         self._last_wire, self._keepalive_off = None, False
         self.edited_pending = False
         if before:
-            self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
-                              f"{self.h / 'transcript.json'} was converted to the "
-                              f"{_providers.FORMAT_NAMES.get(provider, provider)} API format; earlier reasoning could "
-                              f"not be carried over.")
+            if fresh:
+                self.notes = []
+                self.notes.append(f"[harness] the person switched the model from {previous} to {model} and started "
+                                  "with a fresh context. Earlier conversation messages are not included.")
+            else:
+                self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
+                                  f"{self.h / 'transcript.json'} was converted to the "
+                                  f"{_providers.FORMAT_NAMES.get(provider, provider)} API format; earlier reasoning "
+                                  "could not be carried over.")
             self.journal("api_switch", model=model, before=old, after=provider, items_before=before,
-                         items_after=len(items))
+                         items_after=len(items), cleared=bool(fresh))
             self.save_transcript()
             self.save_meta()
 

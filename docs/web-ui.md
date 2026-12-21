@@ -142,8 +142,11 @@ add model tools, change messages, or introduce automatic agent workflows.
   that connection the default for new conversations everywhere, as Settings' **Make default** does, and uses the
   picked model for this conversation.
   For a connection without a default model, the picked model is saved as its default in the same step. Search,
-  the arrow keys and stars work across the groups; inside a conversation the picker stays limited to that
-  conversation's connection.
+  the arrow keys and stars work across the groups. Inside a conversation the groups list the other saved
+  connections; picking one opens a warning about billing, token rates and context before switching. Start fresh
+  (the default) leaves earlier messages and images out of the new model's context while keeping the files on disk
+  and the session log; Keep conversation converts the transcript and resends it, leaving out earlier reasoning when
+  the API format changes.
 - A model's brand icon comes before its name in the composer and the picker. The icons and the index that says
   whose model a name is ship with Freehand (`model-icons.json`, written by `scripts/model-icons.py` from the
   [models.dev](https://models.dev) catalog and the [LobeHub icon set](https://github.com/lobehub/lobe-icons)), so

@@ -1357,6 +1357,22 @@ class Handler(BaseHTTPRequestHandler):
             if action == "config":
                 c.configure(str(data.get("key")), data.get("value"))
                 return {"state": c.state()}
+            if action == "connection-preview":
+                return c.connection_preview(str(data.get("id") or ""), str(data.get("model") or ""))
+            if action == "connection":
+                if not isinstance(data.get("keep_context"), bool):
+                    raise ApiError(400, "Choose whether to keep the earlier conversation.")
+                queued = c.switch_connection(str(data.get("id") or ""), str(data.get("model") or ""),
+                                             data["keep_context"])
+                return {"state": c.state(), "queued": queued}
+            if action == "connection-preview":
+                return c.connection_preview(str(data.get("id") or ""), str(data.get("model") or ""))
+            if action == "connection":
+                if not isinstance(data.get("keep_context"), bool):
+                    raise ApiError(400, "Choose whether to keep the earlier conversation.")
+                queued = c.switch_connection(str(data.get("id") or ""), str(data.get("model") or ""),
+                                             data["keep_context"])
+                return {"state": c.state(), "queued": queued}
             if action == "title":
                 session.set_title(c.dir, " ".join(str(data.get("title") or "").split())[:200])
                 c.emit({"type": "title", "title": c.state().get("title") or ""})   # the other tabs
