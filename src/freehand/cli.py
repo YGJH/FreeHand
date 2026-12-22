@@ -971,11 +971,20 @@ def cmd_web(args: argparse.Namespace) -> int:
             print(str(exc), file=sys.stderr)
             return 1
         return 0
+    port = args.port if args.port is not None else server.DEFAULT_PORT
     try:
-        httpd, hub = server.make_server(Path.cwd(), args.port)
+        token = server.token_for_port(port) if port else None
+        httpd, hub = server.make_server(Path.cwd(), port, token)
     except OSError as exc:
-        print(f"Could not listen on 127.0.0.1:{args.port} ({exc}).", file=sys.stderr)
-        return 1
+        if args.port is not None or port == 0:
+            print(f"Could not listen on 127.0.0.1:{port} ({exc}).", file=sys.stderr)
+            return 1
+        print(f"Port {port} is in use; using a free one for this run.", file=sys.stderr)
+        try:
+            httpd, hub = server.make_server(Path.cwd(), 0)
+        except OSError as exc2:
+            print(f"Could not listen on 127.0.0.1 ({exc2}).", file=sys.stderr)
+            return 1
     url = server.address(httpd, hub)
     if args.json:                                    # one line for the program that started us
         print(json.dumps({"url": url, "version": __version__}), flush=True)
@@ -1372,7 +1381,8 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_delegate)
     sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)
     p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
-    p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")
+    p.add_argument("--port", type=int, default=None,
+                   help="port on 127.0.0.1 (default: 8080, or a free one if that is in use; 0: any free one)")
     p.add_argument("--no-open", action="store_true", help="print the address instead of opening a browser")
     p.add_argument("--background", action="store_true",
                    help="for the desktop app: use the server running in the background, or start one that outlives "

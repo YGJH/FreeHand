@@ -130,7 +130,11 @@ def ensure(cwd: Path) -> dict[str, Any]:
 def serve(cwd: Path) -> int:
     """Run as the background server: say where in web.json (readable by this account only), end when idle."""
     from freehand import __version__, server
-    httpd, hub = server.make_server(cwd, 0)
+    try:
+        port = server.DEFAULT_PORT
+        httpd, hub = server.make_server(cwd, port, server.token_for_port(port))
+    except OSError:
+        httpd, hub = server.make_server(cwd, 0)
     build = build_id()
     hub.build = build
     state = {"url": server.address(httpd, hub), "token": hub.token, "pid": os.getpid(), "build": build,

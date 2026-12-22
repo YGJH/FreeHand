@@ -17,6 +17,9 @@ def stop(state):
         os.kill(state["pid"], 15)
     except (ProcessLookupError, TypeError, KeyError):
         pass
+    end = time.time() + 10
+    while time.time() < end and daemon.ping(state) is not None:
+        time.sleep(0.05)
 
 
 @pytest.mark.parametrize("truncated_shutdown", [False, True])
@@ -42,8 +45,9 @@ def test_a_background_server_is_started_reused_and_replaced_by_a_newer_build(
         assert daemon.ping(state)["busy"] is False
         monkeypatch.setenv("FREEHAND_WEB_BUILD", "build-b")                     # an update, while it is idle
         second = daemon.ensure(tmp_path)
-        assert second["reused"] is False and second["url"] != first["url"]
-        assert daemon.ping(state) is None and daemon.read_state()["build"] == "build-b"
+        assert second["reused"] is False and second["url"] == first["url"]   # the same address and sign-in survive
+        replaced = daemon.read_state()
+        assert replaced["build"] == "build-b" and replaced["pid"] != state["pid"]
     finally:
         stop(daemon.read_state() or {})
 

@@ -233,6 +233,23 @@ def test_only_the_page_that_holds_the_token_is_answered(client):
     assert bad.value.code == 403
 
 
+def test_the_localhost_name_redirects_to_the_saved_origin(client):
+    import http.client
+    port = client.httpd.server_address[1]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+    try:
+        conn.request("GET", "/?x=1", headers={"Host": f"localhost:{port}"})
+        resp = conn.getresponse()
+        assert resp.status == 302 and resp.getheader("Location") == f"http://127.0.0.1:{port}/?x=1"
+        resp.read()
+        conn.request("GET", "/", headers={"Host": f"localhost:{port}"})
+        resp = conn.getresponse()
+        assert resp.status == 302 and resp.getheader("Location") == f"http://127.0.0.1:{port}/"
+        resp.read()
+    finally:
+        conn.close()
+
+
 def test_model_icons_are_public_but_static_files_still_check_the_host(client):
     with urllib.request.urlopen(f"{client.base}/api/model-icons/anthropic.svg", timeout=20) as icon:
         assert icon.status == 200 and icon.read()
@@ -353,6 +370,41 @@ def test_two_servers_keep_their_tokens_separate(tmp_path):
     finally:
         first.close()
         second.close()
+
+
+def test_a_fixed_port_keeps_its_token_and_address_across_restarts(tmp_path):
+    import os
+    import signal
+    import socket
+    import subprocess
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    token = server.token_for_port(port)
+    assert server.token_for_port(port) == token and server.token_for_port(port + 1) != token
+    assert oct(server.token_path(port).stat().st_mode)[-3:] == "600"
+    httpd, hub = server.make_server(tmp_path, 0, token)
+    assert hub.token == token
+    httpd.server_close()
+
+    def start():
+        proc = subprocess.Popen([sys.executable, "-m", "freehand", "web", "--json", "--port", str(port)], cwd=tmp_path,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ})
+        started = json.loads(proc.stdout.readline())
+        wait_until(lambda: urllib.request.urlopen(started["url"], timeout=2).status == 200, what="the web server")
+        return proc, started
+    first, a = start()
+    try:
+        assert a["url"] == f"http://127.0.0.1:{port}/?token={token}"
+    finally:
+        first.send_signal(signal.SIGINT)
+        assert first.wait(20) == 0
+    second, b = start()
+    try:
+        assert b["url"] == a["url"]                          # a bookmark to the address stays signed in
+    finally:
+        second.send_signal(signal.SIGINT)
+        assert second.wait(20) == 0
 
 
 def test_the_web_command_prints_its_address_as_json_and_stops_on_an_interrupt(tmp_path):

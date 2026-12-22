@@ -189,9 +189,14 @@ this client asks a server for; a server's own requests (sampling, roots, elicita
 ## In a browser, and the desktop app
 
 ```bash
-freehand web              # opens http://127.0.0.1:<port>/ in your browser; Ctrl-C stops it
+freehand web              # opens http://127.0.0.1:8080/ in your browser; Ctrl-C stops it
 freehand web --no-open --port 8123
 ```
+
+The port is the same on every launch: 8080, or the one `--port` names (if another program holds 8080, that launch uses
+a free port and says so). Its sign-in token is kept in Freehand's home (mode 0600), so a bookmark to the plain
+address stays signed in across restarts; `#<session-id>` in the address is only the conversation open in that tab.
+Typing `localhost:8080` also works: it redirects to `127.0.0.1` so the saved sign-in is shared.
 
 These are the same sessions as in the terminal: one started here continues there with `freehand --resume`, and the
 other way round. The page is its own interface, not the terminal's redrawn.

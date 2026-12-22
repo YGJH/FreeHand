@@ -32,6 +32,11 @@ import tempfile
 import threading
 import time
 import urllib.parse
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -71,6 +76,7 @@ FILES_MAX = 20000              # files looked through for an @ mention
 # what the page may change in config.json, and the values each takes (None: back to the default)
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
 PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
+DEFAULT_PORT = 8080                                   # the address a bookmark can keep; --port changes it
 # the page's own slash commands: a command file or skill of the same name does not take their place
 PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp",
                  "skills", "login", "settings", "help", "pin", "archive")
@@ -236,9 +242,9 @@ def linked_file_action(path: Path, action: str, *, browser_url: str = "", editor
 class Hub:
     """What one server process holds: the token, the folder it was started in, and the sessions it has open."""
 
-    def __init__(self, cwd: Path) -> None:
+    def __init__(self, cwd: Path, token: str | None = None) -> None:
         self.cwd = cwd.resolve()
-        self.token = secrets.token_urlsafe(24)
+        self.token = token or secrets.token_urlsafe(24)
         self.instance = secrets.token_urlsafe(12)    # changes with every server start; the page uses it to start fresh
         self.tickets: dict[str, tuple[str, float]] = {}
         self.controllers: dict[str, Controller] = {}
@@ -902,6 +908,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.own_host():
             self.reply(403, b"Not this server's host.\n", "text/plain; charset=utf-8")
             return
+        if url.path == "/" and (self.headers.get("Host") or "").lower().startswith("localhost:"):
+            port = self.server.server_address[1]
+            self.reply(302, b"", "text/plain; charset=utf-8", {"Location": f"http://127.0.0.1:{port}{self.path}"})
+            return
         if url.path.startswith("/api/model-icons/") and url.path.endswith(".svg"):
             body = modelicons.svg(url.path[len("/api/model-icons/"):-4])
             if body is None:
@@ -1380,8 +1390,43 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(404, "Not found.")
 
 
-def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
-    hub = Hub(cwd)
+def token_path(port: int) -> Path:
+    return auth.home() / f"web-token-{port}"
+
+
+def token_for_port(port: int) -> str:
+    """The token for a fixed local port, kept in Freehand's home (0600) across restarts so a bookmark stays signed
+    in. A different port gets a different token, as two servers running at once still do not share one."""
+    path = token_path(port)
+    lock_path = auth.home() / ".web-tokens.lock"
+    auth.home().mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(lock_path, "a+") as lock:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            try:
+                token = path.read_text(encoding="utf-8").strip()
+            except OSError:
+                token = ""
+            if token:
+                return token
+            token = secrets.token_urlsafe(24)
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(token)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            os.chmod(path, 0o600)
+            return token
+        finally:
+            if fcntl:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def make_server(cwd: Path, port: int = 0, token: str | None = None) -> tuple[ThreadingHTTPServer, Hub]:
+    hub = Hub(cwd, token)
     handler = type("FreehandHandler", (Handler,), {"hub": hub})
     httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
     httpd.daemon_threads = True
