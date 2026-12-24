@@ -498,6 +498,18 @@ class Controller:
             if data["name"] == "bash":
                 output, ok, status = ui.bash_parts(output)
             self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
+        elif kind == "tool_background":
+            if self.tail:
+                self.tail.set()
+            self.emit({"type": "tool_end", "name": data.get("name") or "bash",
+                       "output": f"Command moved to background job {data.get('job')}; still running.",
+                       "ok": True, "status": f"background {data.get('elapsed', 0):.1f}s"})
+        elif kind == "background_result":
+            output, ok, status = str(data.get("result")), True, ""
+            if (data.get("name") or "bash") == "bash":
+                output, ok, status = ui.bash_parts(output)
+            self.emit({"type": "tool", "name": data.get("name") or "bash", "args": data.get("args") or {},
+                       "done": True, "ok": ok, "status": status, "output": clip(output)})
         elif kind == "compaction_start":
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):

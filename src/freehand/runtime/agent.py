@@ -205,6 +205,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "reasoning_summary": None,
     "service_tier": None,
     "progress_updates": False,
+    "mid_tool_steering": "auto",
     "max_output_tokens": None,
     "parallel_tool_calls": True,
     "keep_reasoning_items": True,
@@ -244,6 +245,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
         "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
         "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
+        "mid_tool_steering": "auto | true | false: move a running bash command to the background so a message typed "
+                             "meanwhile reaches the model at once; auto: interactive sessions (see docs/usage.md)",
         "max_output_tokens": "cap on output tokens per model call; null = no cap",
         "parallel_tool_calls": "whether the model may emit several tool calls in one turn (they run in order)",
         "keep_reasoning_items": "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)",
@@ -683,6 +686,10 @@ def network_error(exc: BaseException) -> bool:
         urllib.error.URLError, TimeoutError, http.client.HTTPException, ssl.SSLError))
 
 
+class _BackgroundCommand(Exception):
+    """A running bash command was moved to the background so a queued message can reach the model now."""
+
+
 class Cancelled(Exception):
     """The person stopped the turn (Agent.cancel from another thread)."""
 
@@ -749,6 +756,12 @@ class Agent:
         self._resp: Any = None                         # the open model response, so cancel() can cut it
         self._abort: Callable[[], None] | None = None  # cuts the active network socket even before headers arrive
         self._steer: Any = None                        # while a steerable call runs: sends a message into it
+        self._jobs: list[dict[str, Any]] = []           # bash commands moved to the background and still running
+        self._done_jobs: list[dict[str, Any]] = []      # background results not yet delivered to the model
+        self._bg_lock = threading.Lock()
+        self._bg_wake = threading.Event()               # a queued message or a finished background command
+        self._bg_seq = 0
+        self._last_tool_bg: dict[str, Any] | None = None  # the command tool_bash just moved to the background
         self.tools_gate: Any = None                    # an Event set once the files' snapshot is taken (see ui)
         self.steerable = False                         # set by an interface someone types into (see Responses)
         self._ws_off = False                           # the service refused WebSocket mode: HTTP for the session
@@ -815,11 +828,17 @@ class Agent:
         with self._cancel_lock:
             self._cancel.set()
             proc, resp, abort = self._proc, self._resp, self._abort
-        if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+        with self._bg_lock:
+            jobs = [job for job in self._jobs if job.get("cancelled") is not True]
+            for job in jobs:
+                job["cancelled"] = True
+        for p in ([proc] if proc is not None else []) + [job["proc"] for job in jobs]:
+            if p is not None and p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        self._bg_wake.set()
         if abort is not None:
             try:
                 abort()
@@ -848,6 +867,7 @@ class Agent:
             self._inbox.append((text, list(images or [])))
             # Do not let a later text steer overtake an image waiting for the next call.
             steer = self._steer if not any(parts for _, parts in self._inbox) else None
+        self._bg_wake.set()
         if steer is not None:
             steer(text)
 
@@ -1578,9 +1598,13 @@ class Agent:
                     os.killpg(p.pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     pass
+            wait_deadline = time.monotonic() + timeout
             killed = False
+            bg_job: dict[str, Any] | None = None
             try:
-                rc = self._wait_command(p, timeout)
+                rc = self._wait_command(p, timeout, wait_deadline)
+            except _BackgroundCommand:
+                bg_job = self._start_background(p, outfile, cmd, t1, wait_deadline, timeout, k)
             except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
                 try:
                     os.killpg(p.pid, signal.SIGKILL)
@@ -1598,6 +1622,14 @@ class Agent:
             finally:
                 with self._cancel_lock:
                     self._proc = None
+        if bg_job is not None:
+            self._last_tool_bg = bg_job
+            elapsed = now() - t1
+            return (f"$ {cmd}\n"
+                    f"[harness] the command is still running (pid {bg_job['pid']}); it was moved to background job "
+                    f"{bg_job['id']} so the person's message can be answered now. Its output goes to {outfile}; "
+                    f"the result will be delivered when it finishes. You can answer the person or do other work "
+                    f"meanwhile.\n[background job {bg_job['id']}, {elapsed:.1f}s]")
         self._check_cancel()                   # cancel() killed it: the turn ends, the output is not shown to the model
         dur = now() - t1
         if self.post_bash_hook:
@@ -1605,6 +1637,10 @@ class Agent:
                 self.post_bash_hook(cmd, rc, dur)
             except Exception:  # noqa: BLE001
                 pass
+        return self._bash_result_text(outfile, cmd, rc, killed, dur, timeout)
+
+    def _bash_result_text(self, outfile: Path, cmd: str, rc: int, killed: bool, dur: float, timeout: int,
+                          *, background: bool = False, job: int | None = None) -> str:
         size = outfile.stat().st_size
         with open(outfile, "rb") as f:
             if size <= 4_000_000:
@@ -1617,21 +1653,157 @@ class Agent:
         prefix = f"$ {cmd}\n"
         text = text[len(prefix):] if text.startswith(prefix) else text
         self.meta["bash_calls"] += 1
-        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1), chars=len(text), output=str(outfile))
+        extra = {"background": True, "job": job} if background else {}
+        self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1),
+                     chars=len(text), output=str(outfile), **extra)
         shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 
-    def _wait_command(self, p: subprocess.Popen, timeout: int) -> int:
-        deadline = time.monotonic() + timeout
+    def _mid_tool_steering(self) -> bool:
+        setting = self.cfg.get("mid_tool_steering", "auto")
+        if setting in (False, "off"):
+            return False
+        return bool(self.steerable) or setting in (True, "on")
+
+    def _has_pending_message(self) -> bool:
+        with self._inbox_lock:
+            return bool(self._inbox)
+
+    def _wait_process(self, p: subprocess.Popen, until: float) -> int:
+        """Wait for the command to exit until *until* (monotonic), checking for a message to steer in mid-command."""
+        while True:
+            left = until - time.monotonic()
+            if self._mid_tool_steering() and self._has_pending_message():
+                # Let a command that is about to finish return its result normally; only a real wait is backgrounded.
+                grace = min(0.1, max(0.0, left))
+                if grace > 0:
+                    try:
+                        return p.wait(timeout=grace)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if self._has_pending_message():
+                    raise _BackgroundCommand()
+                left = until - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(p.args, 0)
+            try:
+                return p.wait(timeout=min(left, 0.05))
+            except subprocess.TimeoutExpired:
+                continue
+
+    def _start_background(self, p: subprocess.Popen, outfile: Path, cmd: str, t1: float,
+                          deadline: float, timeout: int, k: int) -> dict[str, Any]:
+        with self._bg_lock:
+            self._bg_seq += 1
+            job: dict[str, Any] = {
+                "id": self._bg_seq, "proc": p, "pid": p.pid, "command": cmd, "output": str(outfile),
+                "k": k, "t1": t1, "deadline": deadline, "timeout": timeout, "started": now(),
+                "rc": None, "killed": False, "dur": 0.0, "cancelled": False,
+            }
+            self._jobs.append(job)
+        self.journal("tool_background", tool="bash", job=job["id"], pid=p.pid, command=cmd,
+                     output=str(outfile), duration_s=round(now() - t1, 1))
+        threading.Thread(target=self._monitor_background, args=(job,),
+                         name=f"freehand-bg-{job['id']}", daemon=True).start()
+        return job
+
+    def _monitor_background(self, job: dict[str, Any]) -> None:
+        p = job["proc"]
+        killed = False
+        rc: int | None = None
+        try:
+            remaining = max(0.0, job["deadline"] - time.monotonic())
+            try:
+                rc = p.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                killed = True
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                rc = p.wait()
+        except Exception:  # noqa: BLE001 -- a monitor problem must not leak a thread or hide the command's exit
+            rc = p.poll()
+        finally:
+            job["rc"] = rc if rc is not None else (p.poll() if p.poll() is not None else 0)
+            job["killed"] = killed
+            job["dur"] = now() - job["t1"]
+            with self._bg_lock:
+                cancelled = job.get("cancelled") is True
+                if job in self._jobs:
+                    self._jobs.remove(job)
+                if not cancelled:
+                    self._done_jobs.append(job)
+            self._bg_wake.set()
+
+    def _discard_background(self) -> None:
+        """Drop background commands and their undelivered results (a stopped or failed turn must not leak them)."""
+        with self._bg_lock:
+            jobs = list(self._jobs)
+            for job in jobs:
+                job["cancelled"] = True
+            self._jobs.clear()
+            self._done_jobs.clear()
+        for job in jobs:
+            p = job.get("proc")
+            if p is not None and p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        self._bg_wake.set()
+
+    def _deliver_background_results(self) -> None:
+        """Append the output of background commands that finished since the last model call."""
+        with self._bg_lock:
+            jobs, self._done_jobs = self._done_jobs, []
+        for job in jobs:
+            try:
+                text = self._bash_result_text(Path(job["output"]), job["command"], int(job["rc"] or 0),
+                                              bool(job["killed"]), float(job["dur"]), int(job["timeout"]),
+                                              background=True, job=int(job["id"]))
+            except OSError as exc:
+                text = f"[harness] background job {job['id']} finished, but its output could not be read ({exc})"
+                self.journal("tool_result", tool="bash", exit_code=job["rc"], killed=job["killed"],
+                             duration_s=round(job["dur"], 1), chars=0, output=job["output"], background=True,
+                             job=job["id"])
+            if self.post_bash_hook:
+                try:
+                    self.post_bash_hook(job["command"], int(job["rc"] or 0), float(job["dur"]))
+                except Exception:  # noqa: BLE001
+                    pass
+            self.observe("background_result", job=job["id"], name="bash",
+                         args={"command": job["command"]}, output=job["output"], result=text)
+            self.append_note(f"[harness] background job {job['id']} finished: $ {job['command']}\n{text}")
+
+    def _has_background(self) -> bool:
+        with self._bg_lock:
+            return bool(self._jobs or self._done_jobs)
+
+    def _wait_background(self) -> None:
+        """Wait for a background command to finish or for a new message, so the model answers messages at once and
+        continues the task when the command ends."""
+        while True:
+            self._check_cancel()
+            if self._has_pending_message():
+                return
+            with self._bg_lock:
+                if self._done_jobs or not self._jobs:
+                    return
+            self._bg_wake.wait(0.1)
+            self._bg_wake.clear()
+
+    def _wait_command(self, p: subprocess.Popen, timeout: int, deadline: float | None = None) -> int:
+        deadline = time.monotonic() + timeout if deadline is None else deadline
         interval = self.cfg.get("cache_keepalive_s")
         if not self._last_wire or type(interval) not in (int, float) or not 0 < interval < 300:
-            return p.wait(timeout=timeout)
+            return self._wait_process(p, deadline)
         rates = self._rates(self.meta["last_context_tokens"])
         read = float(rates.get("cached_input") or 0)
         write = float(rates.get("cache_write", rates.get("input")) or 0)
         if not 0 < read < write:
-            return p.wait(timeout=timeout)
+            return self._wait_process(p, deadline)
         # A refresh is only useful while its cost is less than the write it can save.
         cap = self.cfg.get("cache_keepalive_max")
         stop_at = self.meta["cost_usd"] + self._last_cache_tokens * (write - read)
@@ -1641,9 +1813,10 @@ class Agent:
             if not self._last_wire or due >= deadline - time.monotonic():
                 break
             try:
-                return p.wait(timeout=due)
+                return self._wait_process(p, min(deadline, time.monotonic() + due))
             except subprocess.TimeoutExpired:
-                pass
+                if time.monotonic() >= deadline:
+                    raise
             after = self.meta["cost_usd"] + self._last_cache_tokens * read
             if after >= stop_at or (budget and after > float(budget)):
                 break
@@ -1656,7 +1829,7 @@ class Agent:
             except Exception as exc:  # noqa: BLE001 -- even failure to start the worker must not abandon the process
                 self._last_wire = None
                 self.log(f"prompt cache keep-alive failed ({exc.__class__.__name__})")
-        return p.wait(timeout=max(0.0, deadline - time.monotonic()))
+        return self._wait_process(p, deadline)
 
     def _refresh_cache(self, p: subprocess.Popen, deadline: float) -> None:
         # Only the command's owner updates the session. A stalled request must never delay killing the process.
@@ -1722,6 +1895,7 @@ class Agent:
                 f"{(now() - m['t0']) / 60:.1f} min elapsed")
 
     def finish(self, status: str, summary: str) -> None:
+        self._discard_background()
         self.meta["status"] = status
         self.meta["finish_summary"] = summary
         (self.log_dir / "result.md").write_text(f"# {status}\n\n{summary}\n", encoding="utf-8")
@@ -1799,6 +1973,8 @@ class Agent:
                 # from here after that would put this process's older transcript over that turn's.
                 (on_cancel or self.interrupted)()
                 raise
+            if status not in ("replied", "done"):
+                self._discard_background()
             self.meta["status"] = "idle" if status in ("replied", "done") else status
             self.meta["finish_summary"] = None if status in ("replied", "done") else summary
             if status == "error":
@@ -1811,6 +1987,7 @@ class Agent:
         submit() calls this itself, under the session lock; call it only for a turn that did not go through it."""
         for call_id in self.provider.open_calls(self.items):
             self.items.append(self.provider.tool_result(call_id, "[interrupted by the user before this finished]"))
+        self._discard_background()
         self.notes.append("[harness] the user interrupted your previous turn.")
         self.journal("interrupt")
         self.meta["status"] = "idle"
@@ -1840,6 +2017,7 @@ class Agent:
             if frozen is not self.items:
                 self.items = frozen
                 self.save_transcript()
+            self._deliver_background_results()
             self.flush_notes()
             for text, images in self.take_pending():
                 self.items.append(self.provider.user([{"type": "input_text", "text": text}, *images]))
@@ -1976,7 +2154,9 @@ class Agent:
                 # output: where a bash command's output is being written, for a display to show it as it comes
                 self.observe("tool_start", name=name, args=args,
                              output=str(self.out_path(k)) if name == "bash" and result is None else None)
+                bg_job = None
                 if result is None:
+                    self._last_tool_bg = None
                     try:
                         if name == "bash":
                             result = self.tool_bash(args, k)
@@ -1987,8 +2167,15 @@ class Agent:
                     except Exception as exc:  # noqa: BLE001  -- a tool error is the model's to see, not a crash
                         result = f"{name}: the tool call failed ({exc.__class__.__name__}: {exc})"
                         self.journal("tool_error", tool=name, error=result[:3000])
+                    if self._last_tool_bg is not None:
+                        bg_job, self._last_tool_bg = self._last_tool_bg, None
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
-                self.observe("tool_end", name=name, args=args, result=result)
+                if bg_job is not None:
+                    self.observe("tool_background", job=bg_job["id"], pid=bg_job["pid"], name=name, args=args,
+                                 output=bg_job["output"], result=result,
+                                 elapsed=round(now() - bg_job["t1"], 1))
+                else:
+                    self.observe("tool_end", name=name, args=args, result=result)
             # The next disposable session imports the new tool output too. Keep this estimate out of billing.
             if calls and self.cfg.get("provider") == _providers.COPILOT:
                 self.context_est = m["last_context_tokens"] + _compaction.estimate(self.items[response_start:])
@@ -2001,6 +2188,9 @@ class Agent:
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
+                if self._has_background():
+                    self._wait_background()
+                    continue
                 return ("replied" if interactive else "done"), reply
 
 

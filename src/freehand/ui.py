@@ -462,8 +462,11 @@ def bash_parts(result: str) -> tuple[str, bool, str]:
     body, _, tail = result.rpartition("\n")
     if not tail.startswith("["):
         body, tail = result, ""
-    ok = tail.startswith("[exit 0")
+    background = tail.startswith("[background")
+    ok = tail.startswith("[exit 0") or background
     parts = tail.strip("[]").split(", ") if tail else ["not run"]
+    if background:
+        return body, True, " · ".join(["background"] + parts[1:])
     return body, ok, " · ".join(parts[1:] if ok else parts)
 
 
@@ -891,6 +894,10 @@ class Renderer:
             self.tool_start(data["name"], data["args"])
         elif kind == "tool_end":
             self.tool_end(data["name"], data["args"], str(data["result"]))
+        elif kind == "tool_background":
+            self.tool_background(data)
+        elif kind == "background_result":
+            self.background_result(data)
         elif kind == "compaction_start":
             self.spinner.start("compacting context")
         elif kind in ("compaction", "compaction_failed"):
@@ -1069,6 +1076,24 @@ class Renderer:
             self.last_output = (head, result)
         else:
             self.result(name, args, False, result.splitlines()[:3])
+
+    def tool_background(self, data: dict[str, Any]) -> None:
+        """The running command was moved to the background so a message could reach the model at once."""
+        self.tool_end(str(data.get("name") or "bash"), data.get("args") or {}, str(data.get("result") or ""))
+        self.notice(f"Command moved to background job {data.get('job')}; the model can answer now.", "dim")
+
+    def background_result(self, data: dict[str, Any]) -> None:
+        """A background command finished: show it with its real output on its own line."""
+        name, args = str(data.get("name") or "bash"), data.get("args") or {}
+        result = str(data.get("result") or "")
+        body, ok, status = bash_parts(result) if name == "bash" else (result, True, "")
+        self.close_line()
+        self.gap("tool")
+        head = Deferred(lambda: self.header(name, args, Text(status, style="dim" if ok else "err")))
+        self.c.print(head)
+        if body.strip():
+            self.output_lines(body, "" if ok else status)
+        self.last_output = (head, result)
 
     def end_group(self) -> None:
         """The run of commands is over: it becomes its summary line (printed now where it could not be drawn live)."""

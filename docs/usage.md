@@ -444,9 +444,15 @@ it is called again. With the GPT-6 family at OpenAI (a ChatGPT sign-in or an Ope
 session and the browser instead use the Responses API's WebSocket mode and send the message into the response the
 model is writing (`response.steer`). The service lets the model finish the item it is on (a paragraph of its reply,
 a thought, a tool call) and continues in a new response that has your message, so the model changes course without
-first finishing what it was doing. A response that ends in a command is not continued by the service; your message
-then goes with the command's output, as before. `"mid_turn_steering": false` in `config.json` turns this off,
-`true` turns it on for a gateway that supports it; headless runs never use it.
+first finishing what it was doing. A response that ends in a command is not continued by the service.
+
+When a message arrives while a long bash command is running, the interactive session and the browser move that
+command to the background and return a short "still running" result to the model, so your message is answered at
+once while the command keeps running. The command keeps its timeout and its output file; when it finishes, its
+real result is delivered back into the same turn and session and the model carries on. A short command that
+finishes before the handoff returns normally, with your message after its output. `"mid_tool_steering": false` in
+`config.json` turns this off; headless runs never use it. `"mid_turn_steering": false` turns off the live
+response steering above (`true` turns it on for a gateway that supports it); headless runs never use it.
 
 ### Local images in an edited transcript
 

@@ -103,6 +103,7 @@ def timeline(d: Path) -> Iterator[dict[str, Any]]:
 
 def _timeline(d: Path) -> Iterator[dict[str, Any]]:
     pending: dict[str, Any] | None = None
+    backgrounds: list[dict[str, Any]] = []
     known = _known_calls(d)
     for ev in journal(d):
         kind = ev.get("kind")
@@ -132,8 +133,19 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
                        "ts": ev.get("ts")}
             else:
                 pending = {"kind": str(ev.get("tool")), "args": args, "result": None}
-        elif kind == "tool_result":
+        elif kind == "tool_background":
             if pending and pending["kind"] == ev.get("tool"):
+                pending["job"] = ev.get("job")
+                backgrounds.append(pending)
+                pending = None
+        elif kind == "tool_result":
+            if ev.get("background") and ev.get("job") is not None:
+                entry = next((b for b in backgrounds if b.get("job") == ev.get("job")), None)
+                if entry is not None:
+                    backgrounds.remove(entry)
+                    entry["result"] = ev
+                    yield entry
+            elif pending and pending["kind"] == ev.get("tool"):
                 pending["result"] = ev
                 yield pending
                 pending = None
@@ -159,6 +171,9 @@ def _timeline(d: Path) -> Iterator[dict[str, Any]]:
                    "ts": ev.get("ts")}
         elif kind == "model_call":
             yield {"kind": "step", **{k: ev.get(k) for k in ("model", "input_tokens", "cached_tokens", "output_tokens")}}
+    for entry in backgrounds:
+        entry["stopped"] = True
+        yield entry
     if pending:
         yield pending
 

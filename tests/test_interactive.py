@@ -295,7 +295,8 @@ def test_repl_sends_a_message_with_context_runs_a_command_and_quits(tmp_path):
 
 
 def test_typing_while_the_model_works_is_delivered_at_its_next_step(tmp_path):
-    srv = FakeResponses([[call("bash", 1, command="sleep 1.5; echo slept")], [say("Checked both.")]])
+    srv = FakeResponses([[call("bash", 1, command="sleep 1.2; echo slept")], [say("Checked both.")],
+                         [say("Also finished.")]])
     try:
         session.save_setting("api_base", srv.url)
         drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
@@ -307,7 +308,7 @@ def test_typing_while_the_model_works_is_delivered_at_its_next_step(tmp_path):
         drv.quit()
     finally:
         srv.close()
-    assert len(srv.requests) == 2
+    assert len(srv.requests) == 3
     second = srv.requests[1]["input"]
     texts = [c.get("text", "") for i in second if i.get("role") == "user" for c in i["content"]]
     assert texts[-1] == "also check b"
@@ -315,6 +316,9 @@ def test_typing_while_the_model_works_is_delivered_at_its_next_step(tmp_path):
     user_at = max(n for n, i in enumerate(second) if i.get("role") == "user")
     assert user_at > out_at and "Checked both." in drv.out
     assert drv.out.index("also check b") < drv.out.index("Checked both.")      # shown when the model received it
+    third = json.dumps(srv.requests[2]["input"])
+    assert "slept" in third and "Also finished." in drv.out
+    assert "background" in drv.out.lower()
 
 
 def test_esc_stops_a_running_command_and_the_session_goes_on(tmp_path):

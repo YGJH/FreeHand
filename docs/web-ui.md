@@ -8,7 +8,9 @@ add model tools, change messages, or introduce automatic agent workflows.
 - New installations open in **Dark**. **Settings → Appearance → Theme** still offers Light and System;
   an explicit choice is preserved, including on the first frame of the opening animation.
 - **Enter** sends a message; while working it steers the current task (live where the service supports it,
-  otherwise at the next model step). **Cmd-Enter** on macOS, **Ctrl-Enter** elsewhere queues a separate follow-up
+  otherwise at the next model step; a long command moves to the background so the message is answered at once,
+  and the command's result returns to the same turn when it ends). **Cmd-Enter** on macOS, **Ctrl-Enter** elsewhere
+  queues a separate follow-up
   until the current turn finishes. When idle, either sends immediately. **Shift-Enter** inserts a new line.
   The shortcuts appear beside the composer. Queued text and images can be taken back before delivery;
   stopping or a failed turn returns unstarted follow-ups to the input.

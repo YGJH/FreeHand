@@ -142,7 +142,11 @@ def test_messages_a_stop_left_unsent_go_back_into_the_input_before_what_is_typed
     srv = FakeResponses([[call("bash", 1, command="echo $$ > pid; sleep 30")]])
     try:
         session.save_setting("api_base", srv.url)
-        drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+        d = session.create(tmp_path, interactive=True)
+        cfg = json.loads((d / "config.json").read_text())
+        cfg["mid_tool_steering"] = False                    # a queued message stays unsent until the command ends
+        (d / "config.json").write_text(json.dumps(cfg))
+        drv = Driver(d, tmp_path)
         buffer = drv.app.prompt.buffer
         drv.send("run the long job\r")
         wait_until(lambda: (tmp_path / "pid").exists() and (tmp_path / "pid").read_text().strip(), what="the command")
