@@ -1157,7 +1157,7 @@ class Controller:
         for name in ("config.json", "prompt.md", "snapshots.json"):
             if (self.dir / name).exists():
                 shutil.copy2(self.dir / name, d / name)
-        for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
+        for name in ("images", imagefiles.DIRECTORY, "snapshots.git", "attachments"):
             if (self.dir / name).is_dir():
                 shutil.copytree(self.dir / name, d / name)
         (d / "log").mkdir(exist_ok=True)

@@ -239,9 +239,10 @@ See also the [interface controls guide](web-ui.md) for previews, code wrapping a
   the context is and what the session has cost) opens the transcript the model reads and edits, item by item with
   its share of the tokens. It is for looking; nothing there changes it.
 - **The input.** `/` lists the commands, `@` finds a file, `!command` runs in your own shell and shares the output
-  with your next message (`!!command` does not share), images are pasted, dropped or attached; a text file attached
-  or dropped goes with the message as a fenced block. In the desktop app, other files appear as removable cards
-  with their name, type, size and an optional native preview; the model receives the local path. Hold Shift while
+  with your next message (`!!command` does not share), images are pasted, dropped or attached; a short text file
+  (up to five lines) attached or dropped goes with the message as a fenced block, while a longer one is sent by its
+  local path (in a browser, a copy kept with the session). In the desktop app, other files appear as removable
+  cards with their name, type, size and an optional native preview; the model receives the local path. Hold Shift while
   dropping to insert an editable path instead. Your own commands (below) are listed after `/`. Enter while the
   model works sends the message to its next step, or, with a GPT-6 model at OpenAI, steers the response it is
   writing (below). Cmd/Ctrl-Enter queues a separate follow-up until the turn finishes; Shift-Enter adds a new line,

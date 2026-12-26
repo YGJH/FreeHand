@@ -4070,11 +4070,14 @@ function drawThumbs() {
   view.files.forEach((file, i) => {
     if (file.path) { box.append(localFileCard(file, i)); return; }
     const chip = el("span", "file");
-    chip.title = `${file.name} · ${file.text.length.toLocaleString()} characters, sent with the message`;
+    const detail = file.upload ? `${file.lines.toLocaleString()} lines, sent by path`
+                               : `${file.text.length.toLocaleString()} characters`;
+    chip.title = `${file.name} · ${detail}, sent with the message`;
     const type = el("span", "attachment-type");
     type.innerHTML = fileIcon(file.name);
+    const label = file.upload ? "Path only" : "Contents";
     chip.append(type, el("span", "", file.name),
-                el("small", "sub", `Contents · ${file.size ? fileSize(file.size) : file.text.length + " chars"}`));
+                el("small", "sub", `${label} · ${file.size ? fileSize(file.size) : file.text.length + " chars"}`));
     const remove = el("button", "", "×");
     remove.type = "button";
     remove.setAttribute("aria-label", `Remove ${file.name}`);
@@ -4164,6 +4167,8 @@ function localFileCard(file, index) {
 
 // A browser cannot tell the page where a binary file lives. Desktop references never read it as text or upload it.
 const TEXT_MAX = 200_000;
+// Long text files are not pasted into the conversation: a few lines are enough to show what they are.
+const TEXT_LINES = 5;
 const TEXTISH = new RegExp("\\.(txt|md|markdown|rst|log|csv|tsv|json|jsonl|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|"
   + "scss|less|js|mjs|cjs|jsx|ts|tsx|py|rb|go|rs|java|kt|kts|swift|c|h|cc|cpp|hpp|cs|m|mm|php|pl|lua|r|sql|sh|bash|"
   + "zsh|fish|ps1|bat|vue|svelte|tex|bib|diff|patch|proto|graphql|gradle|make|mk|cmake|dockerfile|gitignore|lock)$",
@@ -4242,6 +4247,29 @@ async function imageCopy(file, read, budget) {
                                 mime: blob.type, data, url: URL.createObjectURL(blob) };
 }
 
+function textLineCount(text) {
+  const body = text.replace(/\r?\n$/, "");
+  return body ? body.split(/\r?\n/).length : 0;
+}
+
+// A file that lives on disk goes to the model by its path; its thumbnail (when available) stays in the card.
+function addLocalReference(texts, file, path) {
+  if (texts.some((f) => f.path === path)) return;
+  const attached = { name: file.name, size: file.size, path };
+  texts.push(attached);
+  if (desktop?.thumbnailFor) {
+    // A slow/unavailable system preview must not block sending, move drafts, or resurrect a removed file.
+    const preview = Promise.resolve().then(() => desktop.thumbnailFor(file)).catch(() => "").then((url) => {
+      if (texts.includes(attached) && /^data:image\/png;base64,/.test(url || "")) {
+        attached.preview = url;
+        saveDrafts();
+      }
+      return url;
+    });
+    filePreviews.set(attached, preview);
+  }
+}
+
 function attach(files, asPaths = false) {
   const paths = [], key = draftKey(), texts = view.files, images = view.images;
   // Hold the original draft's arrays, not view: a slow file read must never land in another conversation.
@@ -4252,24 +4280,9 @@ function attach(files, asPaths = false) {
     if (path && asPaths) { paths.push(path); continue; }
     const image = /^image\/(png|jpeg|gif|webp)$/.test(file.type);
     const text = !/^image\//.test(file.type) && isText(file);
+    if (text && path && file.size > TEXT_MAX) { addLocalReference(texts, file, path); continue; }
     if (!text && !image) {
-      if (path) {
-        if (texts.some((f) => f.path === path)) continue;
-        const attached = { name: file.name, size: file.size, path };
-        texts.push(attached);
-        if (desktop?.thumbnailFor) {
-          // A slow/unavailable system preview must not block sending, move drafts, or resurrect a removed file.
-          const preview = Promise.resolve().then(() => desktop.thumbnailFor(file)).catch(() => "").then((url) => {
-            if (texts.includes(attached) && /^data:image\/png;base64,/.test(url || "")) {
-              attached.preview = url;
-              saveDrafts();
-            }
-            return url;
-          });
-          filePreviews.set(attached, preview);
-        }
-        continue;
-      }
+      if (path) { addLocalReference(texts, file, path); continue; }
       attachmentReads.push({ key, name: file.name, error: "Requires a local file path" });
       toast(`${file.name}: only images and text files go with a message here. Put it in the project and mention `
         + "it with @, or attach it as a local file in the desktop app");
@@ -4287,8 +4300,16 @@ function attach(files, asPaths = false) {
     promise.then((data) => {
       if (read.cancelled) return;
       if (text && data.includes("\u0000")) throw new Error("Not a text file");
-      if (text) texts.push({ name: file.name, size: file.size, text: data });
-      else images.push(data);
+      if (text) {
+        const lines = textLineCount(data);
+        if (lines > TEXT_LINES) {
+          // A real path lets the model read the whole file when it needs it; a browser copy is kept with the session.
+          if (path) addLocalReference(texts, file, path);
+          else texts.push({ name: file.name, size: file.size, text: data, lines, upload: true });
+        } else {
+          texts.push({ name: file.name, size: file.size, text: data });
+        }
+      } else images.push(data);
       draftFiles[key] = texts;
       draftImages[key] = images;
       attachmentReads.splice(attachmentReads.indexOf(read), 1);
@@ -4516,7 +4537,10 @@ async function send(mode = "steer") {
     if (!(await ensureSession())) { giveBack(); return; }
     log.querySelector(".welcome")?.remove();
     view.sentPics = images.length ? images.map((i) => i.url) : null;
-    const body = { mode, text: withFiles(text, files), images: images.map(({ name, data }) => ({ name, data })) };
+    const body = { mode, text: withFiles(text, files.filter((f) => !f.upload)),
+                   images: images.map(({ name, data }) => ({ name, data })) };
+    const uploads = files.filter((f) => f.upload);
+    if (uploads.length) body.files = uploads.map(({ name, text }) => ({ name, text }));
     const sentSession = view.session, sentState = view.state;
     const { result } = await api(at("message"), body);
     if (view.session !== sentSession) return;

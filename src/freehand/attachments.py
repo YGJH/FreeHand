@@ -1,6 +1,7 @@
 """Budgets for user-attached images, separate from file previews and model tool output."""
 from __future__ import annotations
 
+import re
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,27 @@ def budget(cfg: dict[str, Any]) -> int:
 def read(path: Path) -> bytes:
     with path.open("rb") as f:
         return f.read(INPUT_MAX + 1)
+
+
+def store_file(d: Path, name: str, text: str) -> Path:
+    """Keep a browser-attached text file with its session so the model receives a readable path, not its contents."""
+    safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", str(name)).strip()
+    if safe in ("", ".", ".."):
+        safe = "attachment"
+    safe = safe[:60].rstrip(" .") or "attachment"
+    folder = d / "attachments"
+    folder.mkdir(parents=True, exist_ok=True)
+    number = max((int(p.name) for p in folder.iterdir() if p.is_dir() and p.name.isdecimal()), default=0) + 1
+    while True:
+        target = folder / f"{number:04d}"
+        try:
+            target.mkdir()
+            break
+        except FileExistsError:
+            number += 1
+    path = target / safe
+    path.write_text(text, encoding="utf-8")
+    return path
 
 
 def prepare(data: bytes, limit: int) -> bytes:

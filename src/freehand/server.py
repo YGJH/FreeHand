@@ -76,6 +76,8 @@ FILES_MAX = 20000              # files looked through for an @ mention
 # what the page may change in config.json, and the values each takes (None: back to the default)
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
 PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
+FILE_TEXT_MAX = 200_000         # browser text files copied into a session for a path reference
+UPLOAD_FILES_MAX = 32
 DEFAULT_PORT = 8080                                   # the address a bookmark can keep; --port changes it
 # the page's own slash commands: a command file or skill of the same name does not take their place
 PAGE_COMMANDS = ("new", "model", "effort", "diff", "undo", "rewind", "context", "rename", "export", "copy", "mcp",
@@ -1302,6 +1304,14 @@ class Handler(BaseHTTPRequestHandler):
             if action == "goal":
                 return c.goal_command(str(data.get("text") or ""))
             if action == "message":
+                uploads = []
+                for item in (data.get("files") or [])[:UPLOAD_FILES_MAX]:
+                    if (not isinstance(item, dict) or not isinstance(item.get("name"), str)
+                            or not isinstance(item.get("text"), str)):
+                        raise ApiError(400, "A file attachment could not be read.")
+                    if len(item["text"]) > FILE_TEXT_MAX:
+                        raise ApiError(413, f"{item['name'] or 'A file'} is too large to attach.")
+                    uploads.append((item["name"], item["text"]))
                 images = []
                 for img in (data.get("images") or [])[:IMAGES_MAX]:
                     try:
@@ -1315,8 +1325,18 @@ class Handler(BaseHTTPRequestHandler):
                 mode = data.get("mode", "steer")
                 if mode not in ("steer", "queue"):
                     raise ApiError(400, "Message mode must be steer or queue.")
-                return {"result": c.send(hub.expand(c, str(data.get("text") or "")),
-                                         images[:IMAGES_MAX], mode=mode)}
+                text = hub.expand(c, str(data.get("text") or ""))
+                stored = [attachments.store_file(c.dir, name, body) for name, body in uploads]
+                if stored:
+                    quoted = [json.dumps(str(p), ensure_ascii=False) if re.search(r'\s|["\\]', str(p)) else str(p)
+                              for p in stored]
+                    text = "\n\n".join([part for part in [text, *quoted] if part])
+                try:
+                    return {"result": c.send(text, images[:IMAGES_MAX], mode=mode)}
+                except Exception:
+                    for p in stored:
+                        shutil.rmtree(p.parent, ignore_errors=True)
+                    raise
             if action == "shell":
                 return c.shell(str(data.get("command") or ""), share=data.get("share") is not False)
             if action == "revert-files":

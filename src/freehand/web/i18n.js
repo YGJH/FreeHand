@@ -261,6 +261,7 @@
   };
   // strings with a number or a name in them
   const patterns = [
+    [/^Contents · (.+)$/, "内容 · $1"], [/^Path only · (.+)$/, "仅路径 · $1"],
     [new RegExp("^(?:The files could not be restored: )?Cannot restore files: nested Git repository at "
       + "([\\s\\S]+)\\. The checkpoint does not contain its files or history\\. "
       + "No files were changed; checkpoints were kept\\. "

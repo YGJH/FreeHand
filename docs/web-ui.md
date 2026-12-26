@@ -124,9 +124,10 @@ add model tools, change messages, or introduce automatic agent workflows.
   cached per completed turn, including failures and cancellations;
   see [configuration](config.md#optional-next-question-suggestions-web-and-desktop).
 
-- Images and text files attach their contents. Other desktop files (including spreadsheets and PDFs) appear as
-  removable cards with a filename, type and size; macOS/Windows add a system thumbnail when available. They send
-  a local file reference, not the thumbnail or binary contents. The full path is in the card's tooltip, not the
+- Images attach their contents. Text files attach their contents up to five lines; longer text files are sent
+  by path only, and a browser copy is kept with the session so the model can read it. Other desktop files
+  (including spreadsheets and PDFs) appear as removable cards with a filename, type and size; macOS/Windows add
+  a system thumbnail when available. They send a local file reference, not the thumbnail or binary contents. The full path is in the card's tooltip, not the
   editable message; hold Shift while dropping to insert the path as text instead. Browser-only drops of binary
   files still require placing the file in the project and mentioning it with **@**.
 - Sent local-file references appear as filename/type pills above the message text, including older conversations

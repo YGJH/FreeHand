@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -205,9 +206,59 @@ def test_text_mime_types_still_attach_contents_without_a_text_extension(attachme
     assert page.eval("view.files.every(f => f.text === 'contents' && !f.path)")
 
 
+def test_five_line_text_file_still_attaches_its_contents(attachments):
+    page, model = attachments
+    body = "\n".join(f"line {i}" for i in range(1, 6))
+    page.eval(f"attach([new File([{json.dumps(body)}], 'five.txt', {{type:'text/plain'}})])")
+    page.wait_for("view.files.length === 1 && !pendingAttachments().length")
+    assert page.eval("view.files[0].text") == body
+    assert not page.eval("view.files[0].path || view.files[0].upload")
+    page.eval("send()")
+    page.wait_for("document.body.textContent.includes('Read the file reference.')")
+    sent = model.requests[0]["input"][0]["content"][0]["text"]
+    assert sent.endswith(f'five.txt:\n```txt\n{body}\n```')
+
+
+def test_longer_text_file_with_a_local_path_is_sent_as_the_path_only(attachments):
+    page, model = attachments
+    body = "\n".join(f"line {i}" for i in range(1, 7))
+    page.eval(f"attach([new File([{json.dumps(body)}], 'long.txt', {{type:'text/plain'}})])")
+    page.wait_for("view.files.length === 1 && !pendingAttachments().length")
+    assert page.eval("view.files[0].path") == PREFIX + "long.txt"
+    assert page.eval("view.files[0].text === undefined")
+    assert page.eval("Boolean(document.querySelector('#thumbs .file-card'))")
+    page.eval("send()")
+    page.wait_for("document.body.textContent.includes('Read the file reference.')")
+    sent = model.requests[0]["input"][0]["content"][0]["text"]
+    assert sent.endswith(PREFIX + "long.txt")
+    assert "line 6" not in sent
+
+
+def test_longer_text_file_without_a_path_is_copied_to_the_session_and_sent_by_path(attachments):
+    page, model = attachments
+    page.eval("desktop.pathFor = () => ''")
+    body = "\n".join(f"line {i}" for i in range(1, 9))
+    page.eval(f"attach([new File([{json.dumps(body)}], 'long.txt', {{type:'text/plain'}})])")
+    page.wait_for("view.files.length === 1 && !pendingAttachments().length")
+    assert page.eval("view.files[0].upload && view.files[0].lines === 8 && !view.files[0].path")
+    assert page.eval("view.files[0].text") == body
+    assert "Path only" in page.eval("$('thumbs').textContent")
+    page.eval("send()")
+    page.wait_for("document.body.textContent.includes('Read the file reference.')")
+    sent = model.requests[0]["input"][0]["content"][0]["text"]
+    assert "line 6" not in sent
+    path = sent.rsplit("\n\n", 1)[-1]
+    if path.startswith('"'): path = json.loads(path)
+    assert path.endswith("/attachments/0001/long.txt")
+    assert Path(path).read_text(encoding="utf-8") == body
+    assert page.eval("document.querySelector('.you .sent-file-name')?.textContent") == "long.txt"
+
+
 @pytest.mark.parametrize("failure", ["binary", "unreadable", "large"])
 def test_failed_attachment_blocks_click_enter_and_queue_without_losing_draft(attachments, failure):
     page, model = attachments
+    if failure == "large":                       # a path-less browser file has no path to fall back to
+        page.eval("desktop.pathFor = () => ''")
     bad = {
         "binary": "new File([new Uint8Array([0])], 'bad.txt', {type:'text/plain'})",
         "unreadable": "{name:'bad.txt',type:'text/plain',size:1,text:async () => {throw Error('Unreadable')}}",

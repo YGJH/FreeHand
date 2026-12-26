@@ -758,7 +758,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     for name in ("config.json", "prompt.md", "snapshots.json"):
         if (d / name).exists():
             shutil.copy2(d / name, new / name)
-    for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
+    for name in ("images", imagefiles.DIRECTORY, "snapshots.git", "attachments"):
         if (d / name).is_dir():
             shutil.copytree(d / name, new / name)
     (new / "log").mkdir(exist_ok=True)
