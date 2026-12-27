@@ -307,6 +307,69 @@ def test_sync_runner_maps_terminal_statuses(tmp_path, status_value, fields, acti
         assert state["achieved"] is False and state["stopped_reason"] == reason
 
 
+def test_sync_runner_achieved_runs_final_on_best_snapshot_once(tmp_path):
+    project = _project(tmp_path)
+    (project / "artifact.txt").write_text("5.0", encoding="utf-8")
+    eval_script = _write_script(project, "eval.py", (
+        "import json, os\nfrom pathlib import Path\n"
+        "print(json.dumps({'score': float(Path(os.environ['GOAL_ARTIFACT']).read_text())}))\n"
+    ))
+    final_marker = project / "final_count.txt"
+    final_script = _write_script(project, "final.py", (
+        "import json, os\nfrom pathlib import Path\n"
+        "p = Path(__file__).with_name('final_count.txt')\n"
+        "p.write_text(str(int(p.read_text()) + 1) if p.exists() else '1')\n"
+        "print(json.dumps({'score': float(Path(os.environ['GOAL_ARTIFACT']).read_text())}))\n"
+    ))
+    spec = _runner_spec("true", attach_only=True)
+    spec["success"].update({"evaluate": eval_script, "artifact": "artifact.txt", "target": 2.0})
+    spec["final"] = {"evaluate": final_script, "metric_key": "score", "direction": "max",
+                     "target": 2.0, "timeout_s": 5}
+    spec_path = _write_spec(project, spec, "runner-spec.json")
+    d = session.create(project, interactive=False)
+    goal.start_spec(d, spec_path, cwd=project)
+    # best snapshot is 3.0 while the live project artifact is 5.0; final must use the best snapshot.
+    best_dir = project / "research" / "best"
+    best_dir.mkdir(parents=True, exist_ok=True)
+    (best_dir / "artifact.txt").write_text("3.0", encoding="utf-8")
+    import hashlib
+    sha = hashlib.sha256(b"3.0").hexdigest()
+    state = goal.read(d)
+    state["best"] = {"attempt": "002", "round": 2, "metric": 3.0,
+                     "artifact": {"path": "artifact.txt", "sha256": sha, "size": 3,
+                                  "copy": "research/best/artifact.txt"}}
+    goal.write(d, state)
+    _status(project, status="achieved", achieved_by="runner", message="runner done",
+            best={"metric": 3.0, "round": 2, "attempt": "002"})
+    decision = goal.sync_runner(d, cost_usd=0.0)
+    assert decision["action"] == "achieved"
+    state = goal.status(d)
+    assert state["achieved_by"] == "final"
+    assert state["final"]["metric"] == 3.0 and state["final"]["passed"] is True
+    assert final_marker.read_text(encoding="utf-8") == "1"
+    assert _control(project)["stop"] is True and _control(project)["reason"] == "final_passed"
+    assert goal.sync_runner(d)["action"] == "none"
+
+    # A failing final target stops as final_failed and cannot rerun.
+    project2 = _project(tmp_path, "p2")
+    (project2 / "artifact.txt").write_text("1.0", encoding="utf-8")
+    eval2 = _write_script(project2, "eval.py", "import json\nprint(json.dumps({'score': 1}))\n")
+    final_bad = _write_script(project2, "final.py", "import json\nprint(json.dumps({'score': 0.5}))\n")
+    spec2 = _runner_spec("true", attach_only=True)
+    spec2["success"].update({"evaluate": eval2, "artifact": "artifact.txt", "target": 1.0})
+    spec2["final"] = {"evaluate": final_bad, "metric_key": "score", "direction": "max",
+                      "target": 1.0, "timeout_s": 5}
+    sp2 = _write_spec(project2, spec2, "runner-spec2.json")
+    d2 = session.create(project2, interactive=False)
+    goal.start_spec(d2, sp2, cwd=project2)
+    _status(project2, status="achieved")
+    decision = goal.sync_runner(d2, cost_usd=0.0)
+    assert decision["action"] == "stopped"
+    state2 = goal.status(d2)
+    assert state2["stopped_reason"] == "final_failed" and state2["achieved"] is False
+    assert (d2 / ".state" / "goal" / "final.started").exists()
+
+
 def test_sync_runner_stale_missing_and_warning(tmp_path):
     project = _project(tmp_path)
     d, _ = _runner_state(tmp_path, project)

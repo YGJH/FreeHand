@@ -202,7 +202,9 @@ on `achieved`, `paused`, `stopped`, `needs_human` or `error`. The configured goa
 progress on the spec's `review` schedule (`every` completed rounds or `stall_rounds` no-progress rounds); its
 advice is appended to the control file's `advice` list as `[round N] ...` (newest last, last 4 kept), and reviewer
 cost is included in goal spend. A reviewer `achieved` verdict counts only when `review.allow_achieved` is true and
-the verified best meets the target. In the terminal and browser interfaces `/goal`
+the verified best meets the target. When the spec has a `final` block, a runner-reported `achieved` runs that
+one-shot final evaluation against the protected best artifact snapshot before confirming the goal. In the
+terminal and browser interfaces `/goal`
 refreshes runner status when shown, and `/goal pause`, `/goal resume` and `/goal off` update the control file
 without sending a model turn.
 

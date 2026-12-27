@@ -1223,6 +1223,18 @@ def sync_runner(session_dir: Path, settings: dict[str, Any] | None = None,
             state["stops"] = int(completed)
         if "best" in status:
             best = status.get("best")
+            previous_best = state.get("best") if isinstance(state.get("best"), dict) else {}
+            if isinstance(best, dict) and previous_best:
+                best = dict(best)
+                for key in ("artifact", "fingerprint"):
+                    if key not in best and key in previous_best:
+                        same_metric = (_audit_number(best.get("metric")) is not None
+                                       and _audit_number(previous_best.get("metric")) is not None
+                                       and abs(float(best["metric"]) - float(previous_best["metric"])) <= 1e-9)
+                        same_attempt = (best.get("attempt") is None
+                                        or str(best.get("attempt")) == str(previous_best.get("attempt")))
+                        if same_metric and same_attempt:
+                            best[key] = previous_best[key]
             state["best"] = best if isinstance(best, dict) else None
         if "last_eval" in status:
             last_eval = status.get("last_eval")
@@ -1236,6 +1248,37 @@ def sync_runner(session_dir: Path, settings: dict[str, Any] | None = None,
     status_value = str(status.get("status") or "").lower()
     message = str(status.get("message") or "").strip()
     if status_value == "achieved":
+        spec = state.get("spec") or {}
+        if spec.get("final"):
+            cwd = _runner_cwd(state)
+            changed = _frozen_changed(state, cwd) if state.get("frozen") else []
+            if changed:
+                return _runner_finish(
+                    session_dir, state, "paused", "frozen_files_changed",
+                    "Goal paused: frozen files changed.", "Frozen files changed: " + ", ".join(changed),
+                    control={"pause": True, "stop": True, "reason": "frozen_files_changed"})
+            fin = _final_once(session_dir, state, cwd)
+            state["final"] = {k: fin.get(k) for k in ("ran_at", "valid", "metric", "error", "passed",
+                                                       "target", "direction", "artifact", "duration_s")}
+            if fin.get("passed"):
+                state.setdefault("runner", {})["achieved_by"] = "final"
+                return _runner_finish(
+                    session_dir, state, "achieved", None, message or ACHIEVED,
+                    f"Target reached and final evaluation passed: {fin.get('metric')}.",
+                    control={"stop": True, "reason": "final_passed"})
+            reason_text = str(fin.get("error") or "final target not reached")
+            state["active"] = False
+            state["achieved"] = False
+            state["achieved_by"] = None
+            state["stopped_reason"] = "final_failed"
+            state["runner"]["status"] = "stopped"
+            try:
+                _write_control(session_dir, state, stop=True, reason="final_failed")
+            except OSError:
+                pass
+            write(session_dir, state)
+            return {"action": "stopped", "message": f"Goal stopped: final evaluation failed ({reason_text}).",
+                    "detail": reason_text}
         return _runner_finish(session_dir, state, "achieved", None, message or ACHIEVED,
                               message or "Goal runner reported achievement.")
     if status_value == "needs_human":
@@ -1386,6 +1429,45 @@ def _budget_decision(state: dict[str, Any], cost_usd: float | None) -> tuple[str
     return None
 
 
+def _best_artifact_copy(session_dir: Path, state: dict[str, Any]) -> Path | None:
+    """The protected best artifact snapshot, when it exists and matches its recorded hash."""
+    best = state.get("best") if isinstance(state.get("best"), dict) else {}
+    artifact = best.get("artifact") if isinstance(best.get("artifact"), dict) else {}
+    copy = artifact.get("copy")
+    if not isinstance(copy, str) or not copy.strip():
+        return None
+    copy_path = Path(copy)
+    if copy_path.is_absolute():
+        return None
+    if state.get("mode") == "runner":
+        cwd = _runner_cwd(state).resolve()
+        candidates = [cwd / copy_path]
+        status_path = _runner_file(state, "status_file")
+        candidates.append(status_path.parent / copy_path)
+    else:
+        root = _run_root(session_dir).resolve()
+        candidates = [root / copy_path]
+        cwd = Path(str(state.get("cwd") or "")).resolve() if state.get("cwd") else None
+        if cwd is not None:
+            candidates.append(cwd / copy_path)
+    expected = artifact.get("sha256")
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if not resolved.is_file():
+            continue
+        if isinstance(expected, str) and expected:
+            try:
+                if _sha256_file(resolved) != expected:
+                    continue
+            except OSError:
+                continue
+        return resolved
+    return None
+
+
 def _final_once(session_dir: Path, state: dict[str, Any], cwd: Path) -> dict[str, Any]:
     marker = _final_marker(session_dir)
     result_path = _final_path(session_dir)
@@ -1408,7 +1490,9 @@ def _final_once(session_dir: Path, state: dict[str, Any], cwd: Path) -> dict[str
     final = spec.get("final") or {}
     success = spec.get("success") or {}
     artifact_rel = success.get("artifact")
-    abs_artifact = (cwd / artifact_rel).resolve() if artifact_rel else None
+    abs_artifact = _best_artifact_copy(session_dir, state)
+    if abs_artifact is None and artifact_rel:
+        abs_artifact = (cwd / artifact_rel).resolve()
     env = dict(os.environ)
     if abs_artifact is not None and abs_artifact.is_file():
         env["GOAL_ARTIFACT"] = str(abs_artifact)
@@ -1433,6 +1517,7 @@ def _final_once(session_dir: Path, state: dict[str, Any], cwd: Path) -> dict[str
     passed = bool(valid and (target is None or _reached(float(metric), float(target), direction)))
     record = {"ran_at": time.time(), "valid": valid, "metric": metric, "error": error,
               "passed": passed, "target": target, "direction": direction,
+              "artifact": str(abs_artifact) if abs_artifact is not None else None,
               "command": command, "exit_code": run.get("exit_code"),
               "timed_out": bool(run.get("timed_out")), "duration_s": run.get("duration_s"),
               "stdout": _tail((run.get("stdout") or "").strip(), 1000),

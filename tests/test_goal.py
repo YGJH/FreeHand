@@ -730,6 +730,36 @@ def test_target_achievement_by_check_and_final_one_shot(isolated_home, tmp_path)
     assert goal.run_final(session3)["action"] == "error"
 
 
+def test_run_final_uses_best_artifact_snapshot_not_later_worse_workspace(isolated_home, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    artifact = project / "artifact.txt"
+    artifact.write_text("1.0", encoding="utf-8")
+    evaluator = _write_script(project, "eval.py", (
+        "import json, os\nfrom pathlib import Path\n"
+        "print(json.dumps({'score': float(Path(os.environ['GOAL_ARTIFACT']).read_text())}))\n"
+    ))
+    final_eval = _write_script(project, "final.py", (
+        "import json, os\nfrom pathlib import Path\n"
+        "print(json.dumps({'score': float(Path(os.environ['GOAL_ARTIFACT']).read_text())}))\n"
+    ))
+    spec = _merge(_base_spec(evaluator), {
+        "final": {"evaluate": final_eval, "metric_key": "score", "direction": "max",
+                  "target": 2.0, "timeout_s": 5},
+    })
+    spec_path = _write_spec(project, spec)
+    session_dir = tmp_path / "session"
+    goal.start_spec(session_dir, spec_path, cwd=project)
+    artifact.write_text("3.0", encoding="utf-8")
+    goal.advance(session_dir)
+    artifact.write_text("0.5", encoding="utf-8")   # a later worse round overwrites the workspace
+    goal.advance(session_dir)
+    result = goal.run_final(session_dir)
+    assert result["action"] == "achieved"
+    assert result["final"]["metric"] == 3.0
+    assert goal.status(session_dir)["achieved_by"] == "final"
+
+
 def test_budgets_rounds_cost_wall_clock_deadline_and_no_progress(isolated_home, tmp_path):
     session_dir, project, _, _ = _start(tmp_path, artifact="2.0",
                                         changes={"budget": {"max_rounds": 1}})
