@@ -846,6 +846,30 @@ def cmd_goal(args: argparse.Namespace) -> int:
     from freehand.runtime import calltrace
     action = args.goal_action
     as_json = bool(getattr(args, "json", False))
+    if action == "score":
+        cwd = Path(getattr(args, "cwd", ".") or ".").resolve()
+        spec = Path(args.spec)
+        if not spec.is_absolute():
+            spec = cwd / spec
+        try:
+            loaded = goal.load_spec(spec, cwd)
+        except goal.GoalError as exc:
+            return startup_error(str(exc), "invalid_goal_spec", as_json)
+        attempt_dir = Path(args.attempt_dir)
+        if not attempt_dir.is_absolute():
+            attempt_dir = cwd / attempt_dir
+        try:
+            result = goal.evaluate_spec(loaded, cwd, attempt_dir)
+        except Exception as exc:  # noqa: BLE001 -- report a broken evaluator as a scoring failure
+            return startup_error(f"Could not evaluate {attempt_dir}: {exc}", "goal_score_error", as_json)
+        if as_json:
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+        else:
+            if result.get("valid"):
+                print(f"valid metric={result.get('metric')} fingerprint={result.get('fingerprint') or '-'}")
+            else:
+                print(f"invalid: {result.get('error') or 'unknown error'}")
+        return 0 if result.get("valid") else 1
     if action == "run":
         cwd = Path(getattr(args, "cwd", ".") or ".").resolve()
         spec = Path(args.spec)
@@ -1835,6 +1859,13 @@ def main(argv: list[str] | None = None) -> int:
             sp.add_argument(opt, **extra)
         sp.set_defaults(func=cmd_goal)
         return sp
+
+    sc = g.add_parser("score", help="evaluate one attempt directory with a goal spec's out-of-band evaluator")
+    sc.add_argument("--spec", required=True, metavar="PATH", help="goal spec JSON (relative to --cwd)")
+    sc.add_argument("--cwd", metavar="DIR", default=".", help="project directory to evaluate in")
+    sc.add_argument("--attempt-dir", required=True, metavar="DIR", help="directory for this attempt's record/artifact")
+    sc.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print JSON on stdout")
+    sc.set_defaults(func=cmd_goal)
 
     goal_leaf("run", "start a new headless session on a goal spec and run the loop", spec=True)
     goal_leaf("resume", "resume the goal of a session and keep running its loop")

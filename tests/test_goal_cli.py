@@ -151,6 +151,26 @@ def test_goal_run_max_rounds_stops_with_exit_3_and_readable_status(isolated_home
         main.close()
 
 
+def test_goal_score_evaluates_out_of_band(tmp_path, capsys):
+    project, spec_path = _project(tmp_path, artifact="2.5")
+    attempt = tmp_path / "attempt-001"
+    rc = cli.main(["goal", "score", "--spec", str(spec_path), "--cwd", str(project),
+                   "--attempt-dir", str(attempt), "--json"])
+    assert rc == 0
+    result = _json_lines(capsys.readouterr().out)[-1]
+    assert result["valid"] is True and result["metric"] == 2.5
+    assert result["fingerprint"] and result["artifact"]["path"] == "artifact.txt"
+    assert (attempt / "artifact.txt").read_text(encoding="utf-8") == "2.5"
+    assert cli.main(["goal", "score", "--spec", str(spec_path), "--cwd", str(project),
+                     "--attempt-dir", str(tmp_path / "attempt-002")]) == 0
+    assert "valid metric=2.5" in capsys.readouterr().out
+    bad = cli.main(["goal", "score", "--spec", "missing.json", "--cwd", str(project),
+                    "--attempt-dir", str(attempt), "--json"])
+    assert bad == 2
+    error = _json_lines(capsys.readouterr().out)[-1]
+    assert error["error_code"] == "invalid_goal_spec"
+
+
 def test_goal_run_invalid_or_missing_spec_exits_2_without_creating_a_session(isolated_home, tmp_path, capsys,
                                                                             monkeypatch):
     project = tmp_path / "project"

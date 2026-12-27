@@ -201,6 +201,7 @@ refreshes runner status when shown, and `/goal pause`, `/goal resume` and `/goal
 without sending a model turn.
 
 **Headless goal runs.** `freehand goal run --spec PATH [--cwd DIR] [--json]` creates a headless session and runs the same loop to achieved, paused or stopped. `freehand goal resume SESSION`, `status [SESSION]`, `pause [SESSION]`, `done [SESSION]`, `final [SESSION]` and `off [SESSION]` inspect or control an existing session's goal. With `SESSION` omitted they use the latest session in the current directory. `--json` prints machine-readable events, and exit codes are 0 for achieved or completed, 2 for errors, 3 for a budget or stopped goal, 4 for a paused goal, and 130 for an interrupt. Model and effort flags apply to `run` and `resume`.
+`freehand goal score --spec PATH --cwd DIR --attempt-dir DIR [--json]` runs the spec's out-of-band evaluator on one attempt directory and prints the verified result.
 
 Additional folders are saved in your local Freehand settings for the selected project. The `@` picker inserts
 absolute paths for their files. Other projects have their own lists; the working directory and file preview and
