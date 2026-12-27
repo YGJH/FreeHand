@@ -5283,7 +5283,7 @@ const runShell = async (text) => {
 
 // What typing "/" offers. Each does its thing here, in the page; nothing of it goes to the model.
 const COMMANDS = [
-  ["/goal", "set a persistent goal: keep working until achieved (/goal off clears)", () => {}],
+  ["/goal", "set a persistent goal (/goal TEXT, /goal --spec PATH, /goal pause|resume|done|final|off)", () => {}],
   ["/new", "start a new session in this folder", () => clearSession()],
   ["/model", "switch the model", () => pickModelAndEffort()],
   ["/effort", "reasoning effort", () => pickEffort($("model"))],
@@ -5312,11 +5312,19 @@ const COMMANDS = [
 
 const goalCommand = guard(async (text) => {
   const arg = text.trim().slice("/goal".length).trim();
-  if (arg.toLowerCase() === "off" || arg.toLowerCase() === "stop" || arg.toLowerCase() === "clear") {
+  const word = arg.toLowerCase();
+  if (word === "off" || word === "stop" || word === "clear" || word === "none") {
     if (!view.session) { toast("No goal is set."); return; }
     const result = await api(at("goal"), { text: arg });
     if (result.state) setState(result.state);
     toast("Goal cleared");
+    return;
+  }
+  if (["pause", "resume", "done", "achieved", "final"].includes(word)) {
+    if (!view.session) { toast("No goal is set."); return; }
+    const result = await api(at("goal"), { text: arg });
+    if (result.state) setState(result.state);
+    if (result.message) toast(result.message);
     return;
   }
   if (!arg) {

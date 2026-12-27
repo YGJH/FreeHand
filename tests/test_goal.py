@@ -210,3 +210,1201 @@ def test_goal_reviewer_is_chosen_in_settings_and_goal_is_disabled_when_unset(iso
         assert client.request("/api/settings")[1]["goal_cost_reminder_usd"] is None
     finally:
         client.close()
+
+
+# ---- spec-driven goal loops ------------------------------------------------------------------------------------
+
+import hashlib
+import sys
+import time
+
+import pytest
+
+
+def _write_script(project: Path, name: str, body: str) -> str:
+    path = project / name
+    path.write_text(body, encoding="utf-8")
+    return f'"{sys.executable}" "{path}"'
+
+
+def _metric_evaluator(project: Path, key: str = "score", name: str = "evaluator.py") -> str:
+    return _write_script(project, name, (
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "path = Path(os.environ['GOAL_ARTIFACT'])\n"
+        "text = path.read_text(encoding='utf-8').strip()\n"
+        "value = float(text)\n"
+        f"print(json.dumps({{{key!r}: value}}))\n"
+    ))
+
+
+def _base_spec(evaluate: str) -> dict:
+    return {
+        "version": 2,
+        "objective": "raise the score",
+        "success": {
+            "evaluate": evaluate,
+            "metric_key": "score",
+            "direction": "max",
+            "artifact": "artifact.txt",
+            "min_delta": 1e-9,
+            "repeats": 1,
+            "timeout_s": 10,
+            "frozen_files": [],
+        },
+        "budget": {},
+        "review": {"every": 3, "allow_achieved": False, "stall_rounds": None},
+    }
+
+
+def _merge(base: dict, changes: dict) -> dict:
+    out = json.loads(json.dumps(base))
+    for key, value in changes.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key].update(value)
+        else:
+            out[key] = value
+    return out
+
+
+def _write_spec(project: Path, spec: dict, name: str = "goal-spec.json") -> Path:
+    path = project / name
+    path.write_text(json.dumps(spec), encoding="utf-8")
+    return path
+
+
+def _start(tmp_path: Path, *, artifact: str = "1.0", changes: dict | None = None,
+           name: str = "project", cost_usd: float = 0.0) -> tuple[Path, Path, dict, Path]:
+    project = tmp_path / name
+    project.mkdir(parents=True, exist_ok=True)
+    (project / "artifact.txt").write_text(artifact, encoding="utf-8")
+    evaluate = _metric_evaluator(project)
+    spec = _merge(_base_spec(evaluate), changes or {})
+    spec_path = _write_spec(project, spec)
+    session_dir = tmp_path / (name + "-session")
+    (session_dir / ".state").mkdir(parents=True, exist_ok=True)
+    state = goal.start_spec(session_dir, spec_path, cwd=project, cost_usd=cost_usd)
+    return session_dir, project, state, spec_path
+
+
+def _set_artifact(project: Path, value: str) -> None:
+    (project / "artifact.txt").write_text(value, encoding="utf-8")
+
+
+def _records(session_dir: Path) -> list[dict]:
+    root = session_dir / ".state" / "goal" / "attempts"
+    return [json.loads(p.read_text()) for p in sorted(root.glob("*/record.json"))]
+
+
+def _ledger(session_dir: Path) -> list[dict]:
+    path = session_dir / ".state" / "goal" / "ledger.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def test_parse_command_cases_and_errors():
+    assert goal.parse_command("") == {"action": "show"}
+    assert goal.parse_command("   ") == {"action": "show"}
+    for word in ("off", "stop", "clear", "none", " OFF "):
+        assert goal.parse_command(word) == {"action": "off"}
+    assert goal.parse_command("pause") == {"action": "pause"}
+    assert goal.parse_command("resume") == {"action": "resume"}
+    assert goal.parse_command("done") == {"action": "done"}
+    assert goal.parse_command("achieved") == {"action": "done"}
+    assert goal.parse_command("final") == {"action": "final"}
+    assert goal.parse_command("--spec spec.json") == {"action": "spec", "path": "spec.json"}
+    assert goal.parse_command("--spec 'my goal.json'") == {"action": "spec", "path": "my goal.json"}
+    assert goal.parse_command("solve the task") == {"action": "text", "text": "solve the task"}
+    assert goal.parse_command("off now") == {"action": "text", "text": "off now"}
+    assert goal.parse_command("pause the simulation") == {"action": "text", "text": "pause the simulation"}
+    for bad in ("--spec", "--spec   ", "--spec a b", "--spec 'unterminated"):
+        with pytest.raises(goal.GoalError):
+            goal.parse_command(bad)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("version", 1),
+    ("version", True),
+    ("objective", ""),
+    ("objective", 3),
+    ("version", 2),
+])
+def test_spec_validation_rejects_bad_top_level_fields(isolated_home, tmp_path, field, value):
+    project = tmp_path / "project"
+    project.mkdir()
+    spec = _base_spec("echo '{}'")
+    spec[field] = value
+    if field == "version" and value == 2:
+        spec["objective"] = None
+    path = _write_spec(project, spec)
+    with pytest.raises(goal.GoalError):
+        goal.load_spec(path, project)
+    session_dir = tmp_path / "session"
+    with pytest.raises(goal.GoalError):
+        goal.start_spec(session_dir, path, cwd=project)
+    assert goal.status(session_dir) is None
+
+
+def test_spec_validation_rules_and_paths_are_checked_at_boundary(isolated_home, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "frozen.txt").write_text("keep", encoding="utf-8")
+    evaluate = _metric_evaluator(project)
+    base = _base_spec(evaluate)
+
+    def expect_error(changes, message_part=""):
+        spec = _merge(base, changes)
+        path = _write_spec(project, spec)
+        with pytest.raises(goal.GoalError) as caught:
+            goal.load_spec(path, project)
+        if message_part:
+            assert message_part in str(caught.value)
+
+    expect_error({"success": {"direction": "sideways"}}, "direction")
+    expect_error({"success": {"target": True}}, "target")
+    expect_error({"success": {"min_delta": -1}}, "min_delta")
+    expect_error({"success": {"repeats": 0}}, "repeats")
+    expect_error({"success": {"repeats": 21}}, "repeats")
+    expect_error({"success": {"repeats": True}}, "repeats")
+    expect_error({"success": {"timeout_s": 0}}, "timeout_s")
+    expect_error({"success": {"repeats": 1, "timeout_s": float("inf")}}, "finite")
+    expect_error({"success": {"artifact": "/etc/passwd"}}, "relative")
+    expect_error({"success": {"artifact": "../outside.txt"}}, "inside")
+    expect_error({"success": {"artifact": None, "evaluate": "echo {artifact}"}}, "{artifact}")
+    expect_error({"success": {"validator": "echo {artifact}", "artifact": None}}, "{artifact}")
+    expect_error({"brief": "missing.md"}, "does not exist")
+    expect_error({"brief": "../brief.md"}, "inside")
+    expect_error({"success": {"frozen_files": ["missing.txt"]}}, "does not exist")
+    expect_error({"success": {"frozen_files": ["../x"]}}, "inside")
+    expect_error({"budget": {"max_rounds": 0}}, "max_rounds")
+    expect_error({"budget": {"max_rounds": True}}, "max_rounds")
+    expect_error({"budget": {"max_cost_usd": -1}}, "max_cost_usd")
+    expect_error({"budget": {"max_wall_clock_s": 0}}, "max_wall_clock_s")
+    expect_error({"budget": {"deadline": "not-a-date"}}, "deadline")
+    expect_error({"budget": {"on_no_progress": "explode"}}, "on_no_progress")
+    expect_error({"review": {"allow_achieved": "yes"}}, "allow_achieved")
+    expect_error({"review": {"every": 0}}, "every")
+    expect_error({"directions": []}, "directions")
+    expect_error({"final": {"evaluate": "echo {}", "metric_key": "score", "direction": "up"}}, "direction")
+    expect_error({"success": {"artifact": None},
+                  "final": {"evaluate": "echo {artifact}", "metric_key": "score", "direction": "max"}},
+                 "{artifact}")
+    expect_error({"version": 2, "success": {"evaluate": ""}}, "evaluate")
+    expect_error({"version": 2, "success": {"metric_key": ""}}, "metric_key")
+
+    spec = _merge(base, {"success": {"frozen_files": ["frozen.txt"], "min_delta": 0},
+                         "budget": {"deadline": "2030-01-02T03:04:05Z", "on_no_progress": "pause"},
+                         "directions": ["one", "two"]})
+    path = _write_spec(project, spec)
+    loaded = goal.load_spec(path, project)
+    assert loaded["success"]["repeats"] == 1 and loaded["success"]["min_delta"] == 0
+    assert loaded["success"]["frozen_files"] == ["frozen.txt"]
+    assert loaded["budget"]["deadline"] > 1_800_000_000
+    assert loaded["directions"] == ["one", "two"]
+    assert len(goal.load_spec(_write_spec(project, base), project)["directions"]) == 4
+
+
+def test_start_spec_runs_baseline_records_artifact_ledger_and_frozen(isolated_home, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.25", encoding="utf-8")
+    (project / "frozen.txt").write_text("fixed", encoding="utf-8")
+    (project / "brief.md").write_text("Use the fast solver.\n", encoding="utf-8")
+    (project / "validated.txt").write_text("", encoding="utf-8")
+    validator = _write_script(project, "validate.py", (
+        "import os\n"
+        "from pathlib import Path\n"
+        "Path(__file__).with_name('validated.txt').write_text(os.environ['GOAL_ARTIFACT'])\n"
+    ))
+    evaluator = _write_script(project, "eval.py", (
+        "import json, os\n"
+        "from pathlib import Path\n"
+        "print('noise before json')\n"
+        "print(json.dumps({'score': float(Path(os.environ['GOAL_ARTIFACT']).read_text())}))\n"
+    ))
+    spec = _merge(_base_spec(evaluator), {
+        "objective": "raise the score",
+        "brief": "brief.md",
+        "success": {"validator": validator, "frozen_files": ["frozen.txt"], "repeats": 2},
+    })
+    spec_path = _write_spec(project, spec)
+    session_dir = tmp_path / "session"
+    state = goal.start_spec(session_dir, spec_path, cwd=project, cost_usd=2.0)
+
+    assert state["version"] == 2 and state["text"] == "raise the score"
+    assert state["active"] is True and state["achieved"] is False and state["stops"] == 0
+    assert state["brief"] == "Use the fast solver.\n"
+    assert state["frozen"] == {"frozen.txt": hashlib.sha256(b"fixed").hexdigest()}
+    assert len(state["spec_hash"]) == 64
+    assert state["baseline"]["valid"] is True and state["baseline"]["metric"] == 1.25
+    assert state["best"]["metric"] == 1.25 and state["best"]["round"] == 0
+    assert state["best"]["validated"] is True
+    assert state["review_history"] == [] and state["reviewer_cost_usd"] == 0
+    assert state["last_review_round"] == 0 and state["no_progress_rounds"] == 0
+
+    record = json.loads((session_dir / ".state" / "goal" / "attempts" / "000" / "record.json").read_text())
+    assert record["attempt"] == "000" and record["round"] == 0 and record["decision"] == "baseline"
+    assert record["valid"] is True and record["metric"] == 1.25 and record["parent"] is None
+    assert record["artifact"]["sha256"] == hashlib.sha256(b"1.25").hexdigest()
+    assert record["artifact"]["size"] == 4 and record["artifact"]["copy"] == "attempts/000/artifact.txt"
+    assert (session_dir / ".state" / "goal" / record["artifact"]["copy"]).read_text() == "1.25"
+    assert record["validator"]["exit_code"] == 0
+    assert record["evaluation"]["values"] == [1.25, 1.25] and record["evaluation"]["mean"] == 1.25
+    assert record["frozen_ok"] is True and record["best_improved"] is True
+    assert (project / "validated.txt").read_text() == str((project / "artifact.txt").resolve())
+    ledger = _ledger(session_dir)
+    assert len(ledger) == 1 and ledger[0] == record
+
+    # A missing artifact still records an invalid baseline; the goal may create the artifact later.
+    project2 = tmp_path / "project2"
+    project2.mkdir()
+    evaluate2 = _metric_evaluator(project2)
+    spec2_path = _write_spec(project2, _base_spec(evaluate2), "spec2.json")
+    session2 = tmp_path / "session2"
+    state2 = goal.start_spec(session2, spec2_path, cwd=project2)
+    assert state2["baseline"]["valid"] is False and "Artifact not found" in state2["baseline"]["error"]
+    assert state2["best"] is None and state2["active"] is True
+    records2 = _records(session2)
+    assert records2[0]["decision"] == "invalid" and records2[0]["artifact"]["exists"] is False
+    assert len(_ledger(session2)) == 1
+
+
+def test_round_selection_keep_discard_invalid_and_parent_chain(isolated_home, tmp_path):
+    session_dir, project, state, _ = _start(tmp_path, artifact="5.0",
+                                            changes={"success": {"min_delta": 0.001}})
+    assert state["best"]["metric"] == 5.0
+    _set_artifact(project, "5.0005")
+    first = goal.advance(session_dir)
+    assert first["action"] == "continue"
+    state = goal.status(session_dir)
+    assert state["stops"] == 1 and state["no_progress_rounds"] == 1
+    assert state["best"]["metric"] == 5.0 and state["best"]["round"] == 0
+    records = _records(session_dir)
+    assert records[1]["decision"] == "discard" and records[1]["parent"] == 0
+    assert records[1]["metric"] == 5.0005 and records[1]["best_improved"] is False
+    assert abs(records[1]["delta"] - 0.0005) < 1e-9
+
+    _set_artifact(project, "6.0")
+    second = goal.advance(session_dir)
+    state = goal.status(session_dir)
+    assert state["stops"] == 2 and state["no_progress_rounds"] == 0
+    assert state["best"]["metric"] == 6.0 and state["best"]["round"] == 2
+    records = _records(session_dir)
+    assert records[2]["decision"] == "keep" and records[2]["best_improved"] is True
+    assert records[2]["parent"] == 0 and abs(records[2]["delta"] - 1.0) < 1e-9
+    assert records[2]["fingerprint"] == records[2]["artifact"]["sha256"]
+    assert len(second["message"]) > 0
+
+    _set_artifact(project, "5.5")
+    goal.advance(session_dir)
+    records = _records(session_dir)
+    assert records[3]["decision"] == "discard" and records[3]["parent"] == 2
+    assert records[3]["duplicate_of"] is None
+
+    _set_artifact(project, "6.0")       # same bytes as attempt 002: generic sha duplicate
+    goal.advance(session_dir)
+    records = _records(session_dir)
+    assert records[4]["decision"] == "discard" and records[4]["duplicate_of"] == "002"
+
+    # A deterministic validator failure marks the round invalid and counts as no progress.
+    validator = _write_script(project, "reject.py", (
+        "import os, sys\nfrom pathlib import Path\n"
+        "sys.exit(1 if Path(os.environ['GOAL_ARTIFACT']).read_text().strip() == 'bad' else 0)\n"
+    ))
+    # Swap in a validator through a new goal so the spec snapshot stays frozen.
+    session2, project2, _, _ = _start(tmp_path, artifact="1.0", name="second",
+                                      changes={"success": {"validator": validator}})
+    _set_artifact(project2, "bad")
+    result = goal.advance(session2)
+    assert result["action"] == "continue"
+    rec = _records(session2)[1]
+    assert rec["decision"] == "invalid" and rec["valid"] is False
+    assert "Validator failed" in rec["error"] and rec["validator"]["exit_code"] == 1
+    assert goal.status(session2)["no_progress_rounds"] == 1
+
+
+def test_round_selection_min_direction_min_delta(isolated_home, tmp_path):
+    session_dir, project, state, _ = _start(tmp_path, artifact="10.0",
+                                            changes={"success": {"direction": "min", "min_delta": 0.5}})
+    _set_artifact(project, "9.6")
+    goal.advance(session_dir)
+    rec = _records(session_dir)[1]
+    assert rec["decision"] == "discard" and rec["metric"] == 9.6
+    assert goal.status(session_dir)["best"]["metric"] == 10.0
+    _set_artifact(project, "9.4")
+    goal.advance(session_dir)
+    rec = _records(session_dir)[2]
+    assert rec["decision"] == "keep" and rec["metric"] == 9.4
+    state = goal.status(session_dir)
+    assert state["best"]["metric"] == 9.4 and state["best"]["round"] == 2
+    assert rec["direction"] == "min"
+
+
+def test_structural_dedup_py_ignores_comments_and_docstrings(isolated_home, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    artifact = project / "solver.py"
+    artifact.write_text('def solve():\n    """first doc"""\n    return 1\n# one comment\n', encoding="utf-8")
+    evaluator = _write_script(project, "eval.py", "import json\nprint(json.dumps({'score': 1}))\n")
+    spec = _merge(_base_spec(evaluator), {"success": {"artifact": "solver.py"}})
+    spec_path = _write_spec(project, spec)
+    session_dir = tmp_path / "session"
+    state = goal.start_spec(session_dir, spec_path, cwd=project)
+    baseline_fp = state["best"]["fingerprint"]
+    assert baseline_fp and len(baseline_fp) == 64
+
+    artifact.write_text('# another comment\ndef solve():\n    """second doc"""\n    return 1\n', encoding="utf-8")
+    goal.advance(session_dir)
+    rec = _records(session_dir)[1]
+    assert rec["fingerprint"] == baseline_fp and rec["duplicate_of"] == "000"
+    assert rec["artifact"]["sha256"] != rec["fingerprint"]
+
+    artifact.write_text('# comment\ndef solve():\n    """doc"""\n    return 2\n', encoding="utf-8")
+    goal.advance(session_dir)
+    rec2 = _records(session_dir)[2]
+    assert rec2["fingerprint"] != baseline_fp and rec2["duplicate_of"] is None
+
+
+def test_frozen_file_change_records_invalid_and_pauses(isolated_home, tmp_path):
+    project2 = tmp_path / "frozen-project"
+    project2.mkdir()
+    (project2 / "artifact.txt").write_text("1.0", encoding="utf-8")
+    (project2 / "frozen.txt").write_text("original", encoding="utf-8")
+    evaluate = _metric_evaluator(project2)
+    spec = _merge(_base_spec(evaluate), {"success": {"frozen_files": ["frozen.txt"]}})
+    spec_path = _write_spec(project2, spec)
+    session2 = tmp_path / "frozen-session"
+    goal.start_spec(session2, spec_path, cwd=project2)
+    (project2 / "frozen.txt").write_text("tampered", encoding="utf-8")
+    decision = goal.advance(session2)
+    assert decision["action"] == "paused"
+    state = goal.status(session2)
+    assert state["active"] is False and state["paused_reason"] == "frozen_files_changed"
+    record = _records(session2)[1]
+    assert record["valid"] is False and record["decision"] == "invalid"
+    assert record["frozen_ok"] is False and "frozen.txt" in record["error"]
+    assert record["frozen_changed"] == ["frozen.txt"]
+    assert record["evaluation"] is None
+    assert goal.advance(session2)["action"] == "none"
+    shown = goal.present(state)
+    assert shown["paused_reason"] == "frozen_files_changed"
+    assert "reason frozen_files_changed" in goal.describe(shown)
+
+
+def test_validator_and_evaluator_failures_timeout_nonjson_and_repeats(isolated_home, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+
+    def start_with(body: str, changes: dict | None = None, name: str = "session"):
+        evaluator = _write_script(project, "eval.py", body)
+        spec = _merge(_base_spec(evaluator), changes or {})
+        path = _write_spec(project, spec)
+        session_dir = tmp_path / name
+        goal.start_spec(session_dir, path, cwd=project)
+        return session_dir
+
+    bad = start_with("import sys\nsys.exit(3)\n", name="nonzero")
+    goal.advance(bad)
+    rec = _records(bad)[1]
+    assert rec["decision"] == "invalid" and "Evaluator failed (exit 3)" in rec["error"]
+    assert rec["evaluation"]["runs"][0]["exit_code"] == 3
+
+    timed = start_with("import time\ntime.sleep(5)\n", {"success": {"timeout_s": 0.2}}, name="timeout")
+    started = time.monotonic()
+    goal.advance(timed)
+    assert time.monotonic() - started < 4
+    rec = _records(timed)[1]
+    assert rec["decision"] == "invalid" and "timed out" in rec["error"]
+    assert rec["evaluation"]["runs"][0]["timed_out"] is True
+
+    not_json = start_with("print('hello')\n", name="notjson")
+    goal.advance(not_json)
+    assert "did not include JSON metric" in _records(not_json)[1]["error"]
+
+    bool_metric = start_with("import json\nprint(json.dumps({'score': True}))\n", name="boolmetric")
+    goal.advance(bool_metric)
+    assert "not a number" in _records(bool_metric)[1]["error"]
+
+    string_metric = start_with("import json\nprint(json.dumps({'score': '1.0'}))\n", name="stringmetric")
+    goal.advance(string_metric)
+    assert "not a number" in _records(string_metric)[1]["error"]
+
+    nan_metric = start_with("print('{\"score\": NaN}')\n", name="nanmetric")
+    goal.advance(nan_metric)
+    assert "not finite" in _records(nan_metric)[1]["error"]
+
+    validator = _write_script(project, "bad_validator.py", "import sys\nsys.exit(2)\n")
+    val = start_with("import json\nprint(json.dumps({'score': 1}))\n",
+                     {"success": {"validator": validator}}, name="validator")
+    result = goal.advance(val)
+    assert result["action"] == "continue"
+    rec = _records(val)[1]
+    assert rec["decision"] == "invalid" and "Validator failed (exit 2)" in rec["error"]
+    assert rec["validator"]["exit_code"] == 2
+
+    seq = _write_script(project, "seq_eval.py", (
+        "import json\nfrom pathlib import Path\n"
+        "p = Path(__file__).with_name('seq.txt')\n"
+        "n = int(p.read_text()) if p.exists() else 0\n"
+        "p.write_text(str(n + 1))\n"
+        "values = [1.0, 2.0, 3.0]\n"
+        "print('log line')\n"
+        "print(json.dumps({'score': values[n % 3]}))\n"
+    ))
+    repeated = start_with("unused", {"success": {"evaluate": seq, "repeats": 3, "min_delta": 0}}, name="repeats")
+    rec = _records(repeated)[0]
+    assert rec["valid"] is True and rec["metric"] == 2.0
+    assert rec["evaluation"]["values"] == [1.0, 2.0, 3.0]
+    assert abs(rec["evaluation"]["std"] - (2 / 3) ** 0.5) < 1e-9
+    assert len(rec["evaluation"]["runs"]) == 3
+
+    changed = _write_script(project, "mutate_eval.py", (
+        "import json, os\nfrom pathlib import Path\n"
+        "p = Path(os.environ['GOAL_ARTIFACT'])\n"
+        "p.write_text(p.read_text() + 'x')\n"
+        "print(json.dumps({'score': 9.0}))\n"
+    ))
+    mutated = start_with("unused", {"success": {"evaluate": changed}}, name="mutated")
+    goal.advance(mutated)
+    rec = _records(mutated)[1]
+    assert rec["decision"] == "invalid" and rec["metric"] is None
+    assert "Artifact changed during evaluation" in rec["error"]
+
+
+def test_target_achievement_by_check_and_final_one_shot(isolated_home, tmp_path):
+    session_dir, project, _, _ = _start(tmp_path, artifact="1.0",
+                                        changes={"success": {"target": 2.0}})
+    _set_artifact(project, "2.0")
+    result = goal.advance(session_dir)
+    assert result["action"] == "achieved" and result["message"] == goal.ACHIEVED
+    state = goal.status(session_dir)
+    assert state["achieved_by"] == "check" and state["active"] is False and state["achieved"] is True
+    assert goal.advance(session_dir)["action"] == "none"
+
+    # Final gate passes: achieved by final, marker and final.json written, cannot rerun.
+    project2 = tmp_path / "final"
+    project2.mkdir()
+    (project2 / "artifact.txt").write_text("1.0", encoding="utf-8")
+    eval2 = _metric_evaluator(project2)
+    final_eval = _write_script(project2, "final_eval.py", (
+        "import json\nprint(json.dumps({'final_score': 3.0}))\n"
+    ))
+    spec = _merge(_base_spec(eval2), {
+        "success": {"target": 2.0},
+        "final": {"evaluate": final_eval, "metric_key": "final_score", "direction": "max",
+                  "target": 2.5, "timeout_s": 5},
+    })
+    path2 = _write_spec(project2, spec, "spec2.json")
+    session2 = tmp_path / "final-session"
+    goal.start_spec(session2, path2, cwd=project2)
+    (project2 / "artifact.txt").write_text("2.0", encoding="utf-8")
+    result = goal.advance(session2)
+    assert result["action"] == "achieved"
+    state2 = goal.status(session2)
+    assert state2["achieved_by"] == "final" and state2["achieved"] is True
+    assert (session2 / ".state" / "goal" / "final.started").exists()
+    final_json = json.loads((session2 / ".state" / "goal" / "final.json").read_text())
+    assert final_json["passed"] is True and final_json["metric"] == 3.0
+    assert goal.run_final(session2)["action"] == "error"
+    assert goal.advance(session2)["action"] == "none"
+
+    # Final fails its target: stopped final_failed, marker still one-shot.
+    project3 = tmp_path / "final-fail"
+    project3.mkdir()
+    (project3 / "artifact.txt").write_text("1.0", encoding="utf-8")
+    eval3 = _metric_evaluator(project3)
+    final3 = _write_script(project3, "final_eval.py", "import json\nprint(json.dumps({'final_score': 1.0}))\n")
+    spec3 = _merge(_base_spec(eval3), {
+        "success": {"target": 2.0},
+        "final": {"evaluate": final3, "metric_key": "final_score", "direction": "max",
+                  "target": 2.5, "timeout_s": 5},
+    })
+    path3 = _write_spec(project3, spec3, "spec3.json")
+    session3 = tmp_path / "final-fail-session"
+    goal.start_spec(session3, path3, cwd=project3)
+    (project3 / "artifact.txt").write_text("2.0", encoding="utf-8")
+    result = goal.advance(session3)
+    assert result["action"] == "stopped"
+    state3 = goal.status(session3)
+    assert state3["stopped_reason"] == "final_failed" and state3["achieved"] is False
+    assert goal.run_final(session3)["action"] == "error"
+
+
+def test_budgets_rounds_cost_wall_clock_deadline_and_no_progress(isolated_home, tmp_path):
+    session_dir, project, _, _ = _start(tmp_path, artifact="2.0",
+                                        changes={"budget": {"max_rounds": 1}})
+    _set_artifact(project, "3.0")
+    result = goal.advance(session_dir)
+    assert result["action"] == "stopped"
+    state = goal.status(session_dir)
+    assert state["stopped_reason"] == "max_rounds" and state["active"] is False
+    assert len(_records(session_dir)) == 2
+
+    cost_dir, cost_project, _, _ = _start(tmp_path, artifact="1.0", name="cost",
+                                          changes={"budget": {"max_cost_usd": 2.0}})
+    _set_artifact(cost_project, "2.0")
+    assert goal.advance(cost_dir, cost_usd=1.5)["action"] == "continue"
+    assert goal.advance(cost_dir, cost_usd=2.5)["action"] == "stopped"
+    assert goal.status(cost_dir)["stopped_reason"] == "max_cost_usd"
+
+    skip_dir, skip_project, _, _ = _start(tmp_path, artifact="1.0", name="skipcost",
+                                          changes={"budget": {"max_cost_usd": 0.01}})
+    _set_artifact(skip_project, "2.0")
+    assert goal.advance(skip_dir, cost_usd=None)["action"] == "continue"
+
+    wall_dir, wall_project, _, _ = _start(tmp_path, artifact="1.0", name="wall",
+                                           changes={"budget": {"max_wall_clock_s": 30}})
+    state = goal.status(wall_dir)
+    state["created"] = time.time() - 100
+    goal.write(wall_dir, state)
+    _set_artifact(wall_project, "2.0")
+    assert goal.advance(wall_dir)["action"] == "stopped"
+    assert goal.status(wall_dir)["stopped_reason"] == "max_wall_clock_s"
+
+    deadline_dir, deadline_project, _, _ = _start(tmp_path, artifact="1.0", name="deadline",
+                                                   changes={"budget": {"deadline": time.time() - 5}})
+    _set_artifact(deadline_project, "2.0")
+    assert goal.advance(deadline_dir)["action"] == "stopped"
+    assert goal.status(deadline_dir)["stopped_reason"] == "deadline"
+
+    for policy, expected_action, expected_reason in (
+            ("notify", "continue", None),
+            ("pause", "paused", "no_progress"),
+            ("stop", "stopped", "no_progress")):
+        name = "npr-" + policy
+        npr_dir, npr_project, _, _ = _start(tmp_path, artifact="1.0", name=name, changes={
+            "budget": {"max_no_progress_rounds": 2, "on_no_progress": policy},
+            "review": {"every": None},
+        })
+        _set_artifact(npr_project, "1.0")
+        first = goal.advance(npr_dir)
+        assert first["action"] == "continue"
+        second = goal.advance(npr_dir)
+        assert second["action"] == expected_action
+        state = goal.status(npr_dir)
+        assert state["no_progress_rounds"] == 2
+        if policy == "notify":
+            assert "No progress" in second.get("detail", "")
+            assert state["active"] is True and state["paused_reason"] is None
+        elif policy == "pause":
+            assert state["paused_reason"] == expected_reason and state["active"] is False
+        else:
+            assert state["stopped_reason"] == expected_reason and state["active"] is False
+
+
+def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isolated_home, tmp_path):
+    legacy = ("Goal: finish kaggle\n\n"
+              "Work toward this goal until it is achieved. Research, run experiments, summarize the results, and "
+              "start the next experiment; do not stop early.")
+    assert goal.initial_message("finish kaggle") == legacy
+    assert goal.initial_message("finish kaggle", {"text": "finish kaggle", "active": True}) == legacy
+    assert goal.continuation(None) == goal.KEEP_GOING
+    assert goal.continuation({"text": "x", "active": True, "stops": 2}) == goal.KEEP_GOING
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    (project / "brief.md").write_text("Try small steps.\n", encoding="utf-8")
+    validator = _write_script(project, "validate.py", "pass\n")
+    evaluator = _metric_evaluator(project)
+    spec = _merge(_base_spec(evaluator), {
+        "brief": "brief.md",
+        "success": {"validator": validator, "target": 3.0, "frozen_files": ["frozen.txt"]},
+        "budget": {"max_rounds": 5, "max_wall_clock_s": 45, "max_no_progress_rounds": 2},
+        "directions": ["Direction A", "Direction B"],
+    })
+    (project / "frozen.txt").write_text("frozen", encoding="utf-8")
+    spec_path = _write_spec(project, spec)
+    session_dir = tmp_path / "session"
+    state = goal.start_spec(session_dir, spec_path, cwd=project)
+    message = goal.initial_message(state["text"], state)
+    for part in ("raise the score", "Try small steps.", "artifact.txt", validator,
+                 "evaluator.py", "score", "max", "target 3.0", "frozen.txt",
+                 "Baseline: metric 1.0", "5 rounds", "45s", "2 no-progress rounds",
+                 "Work toward this goal until it is achieved."):
+        assert part in message
+
+    cont = goal.continuation(state)
+    assert "Goal round 1" in cont and "Rounds completed: 0" in cont
+    assert "Verified best: score=1.0 (max)" in cont and "Direction A" in cont
+    assert "5 of 5 rounds left" in cont and "self-reported scores are ignored" in cont
+    state["stops"] = 1
+    state["best"]["metric"] = 2.5
+    state["last_eval"] = {"decision": "keep", "metric": 2.5, "delta": 1.5, "error": None}
+    state["no_progress_rounds"] = 0
+    state["advice"] = {"round": 1, "text": "Vectorize the inner loop."}
+    cont = goal.continuation(state)
+    assert "Goal round 2" in cont and "Verified best: score=2.5 (max) (delta +1.5)" in cont
+    assert "Last round: keep, metric 2.5" in cont and "Direction B" in cont
+    assert "Reviewer advice: Vectorize the inner loop." in cont
+    assert "4 of 5 rounds left" in cont
+    state["stops"] = 2
+    cont = goal.continuation(state)
+    assert "Reviewer advice" not in cont and "Direction A" in cont
+    assert "3 of 5 rounds left" in cont
+
+
+def test_reviewer_v2_structured_verdicts_triggers_and_cost(isolated_home, tmp_path):
+    script = [
+        {"content": '```json\n{"verdict":"steer","reason":"try faster","advice":"use a vector"}\n```'},
+        {"content": '{"verdict":"stalled","reason":"no movement","advice":"change approach"}'},
+        {"content": '{"verdict":"needs_human","reason":"need an API key","advice":""}'},
+    ]
+    reviewer = FakeChat(script, usage={"prompt_tokens": 1000, "completion_tokens": 50, "cost": 0.25})
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, project, state, _ = _start(tmp_path, artifact="1.0", changes={
+            "review": {"every": 2, "allow_achieved": False, "stall_rounds": None},
+        })
+        assert state["reviewer_cost_usd"] == 0.0
+        # Round 1: no review yet.
+        first = goal.advance(session_dir)
+        assert first["action"] == "continue" and len(reviewer.requests) == 0
+        # Round 2: periodic review steers, stores advice shown once in the continuation.
+        second = goal.advance(session_dir)
+        assert second["action"] == "continue"
+        assert "use a vector" in second["message"]
+        state = goal.status(session_dir)
+        assert state["reviews"] == 1 and state["last_review"] == "steer"
+        assert state["last_review_round"] == 2 and state["advice"] == {"round": 2, "text": "use a vector"}
+        assert state["reviewer_cost_usd"] == 0.25 and state["reviewer_failures"] == 0
+        assert state["review_history"][0]["verdict"] == "steer"
+        assert state["review_history"][0]["round"] == 2
+        shown = goal.present(state, cost_usd=1.0)
+        assert shown["cost_usd"] == 1.25
+        assert len(reviewer.requests) == 1
+        sent = json.dumps(reviewer.requests[0])
+        assert "Supervisor state summary" in sent and "UNTRUSTED_DATA" in sent
+        assert "artifact.txt" in sent or "Files:" in sent
+
+        # Round 3: no periodic review, and the old advice is not repeated.
+        third = goal.advance(session_dir)
+        assert "Reviewer advice" not in third["message"]
+        assert len(reviewer.requests) == 1
+
+        # Round 4: stalled under notify continues with a warning and stores advice.
+        fourth = goal.advance(session_dir)
+        assert fourth["action"] == "continue" and "stall" in fourth.get("detail", "").lower()
+        state = goal.status(session_dir)
+        assert state["last_review"] == "stalled"
+        assert state["advice"] == {"round": 4, "text": "change approach"}
+        assert state["reviewer_cost_usd"] == 0.5
+
+        # Round 6: needs_human pauses the goal.
+        fifth = goal.advance(session_dir)
+        assert fifth["action"] == "continue" and len(reviewer.requests) == 2
+        sixth = goal.advance(session_dir)
+        assert sixth["action"] == "paused"
+        state = goal.status(session_dir)
+        assert state["active"] is False and state["paused_reason"].startswith("needs_human:")
+        assert "API key" in state["paused_reason"]
+        assert len(reviewer.requests) == 3
+        assert state["reviewer_cost_usd"] == 0.75
+    finally:
+        reviewer.close()
+
+
+def test_reviewer_v2_achieved_override_malformed_unavailable_and_stall_trigger(isolated_home, tmp_path):
+    # allow_achieved false: reviewer says achieved, it is overridden because the target is unmet.
+    reviewer = FakeChat([
+        {"content": '{"verdict":"achieved","reason":"looks done","advice":""}'},
+        {"content": "not json at all"},
+        {"content": '{"verdict":"bogus","reason":"x","advice":""}'},
+    ])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, project, _, _ = _start(tmp_path, artifact="1.0", name="override", changes={
+            "success": {"target": 5.0},
+            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None},
+        })
+        result = goal.advance(session_dir)
+        assert result["action"] == "continue" and "overridden" in result.get("detail", "")
+        state = goal.status(session_dir)
+        assert state["achieved"] is False and state["active"] is True
+        entry = state["review_history"][-1]
+        assert entry["verdict"] == "achieved" and entry["override"] == "achieved"
+        assert entry["applied"] == "continue" and state["last_review"] == "continue"
+
+        # Malformed reviewer output counts a failure and keeps the deterministic loop running.
+        second = goal.advance(session_dir)
+        assert second["action"] == "continue" and "invalid response" in second.get("detail", "")
+        state = goal.status(session_dir)
+        assert state["reviewer_failures"] == 1 and state["active"] is True
+        third = goal.advance(session_dir)
+        assert third["action"] == "continue" and state["reviewer_failures"] == 1
+        assert goal.status(session_dir)["reviewer_failures"] == 2
+        assert len(reviewer.requests) == 3
+    finally:
+        reviewer.close()
+
+    # allow_achieved true with no target: reviewer achieved is honored.
+    reviewer2 = FakeChat([{"content": '{"verdict":"achieved","reason":"done","advice":""}'}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer2.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session2, _, _, _ = _start(tmp_path, artifact="1.0", name="allow", changes={
+            "review": {"every": 1, "allow_achieved": True, "stall_rounds": None},
+        })
+        result = goal.advance(session2)
+        assert result["action"] == "achieved"
+        state = goal.status(session2)
+        assert state["achieved"] is True and state["achieved_by"] == "reviewer"
+        assert state["active"] is False
+    finally:
+        reviewer2.close()
+
+    # allow_achieved true but target unmet: still overridden.
+    reviewer3 = FakeChat([{"content": '{"verdict":"achieved","reason":"done","advice":""}'}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer3.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session3, _, _, _ = _start(tmp_path, artifact="1.0", name="unmet", changes={
+            "success": {"target": 5.0},
+            "review": {"every": 1, "allow_achieved": True, "stall_rounds": None},
+        })
+        result = goal.advance(session3)
+        assert result["action"] == "continue" and "deterministic target" in result.get("detail", "")
+        assert goal.status(session3)["achieved"] is False
+    finally:
+        reviewer3.close()
+
+    # No reviewer configured: failure is counted, warning shown, loop continues.
+    session.write_settings({})
+    session4, _, _, _ = _start(tmp_path, artifact="1.0", name="unavailable", changes={
+        "review": {"every": 1, "allow_achieved": False, "stall_rounds": None},
+    })
+    result = goal.advance(session4)
+    assert result["action"] == "continue" and "Goal mode is off" in result.get("detail", "")
+    state = goal.status(session4)
+    assert state["reviewer_failures"] == 1 and state["active"] is True
+    assert state["reviewer_cost_usd"] == 0.0
+
+    # stall_rounds triggers a review even when the periodic every is disabled.
+    reviewer4 = FakeChat([{"content": '{"verdict":"steer","reason":"stuck","advice":"try B"}'}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer4.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session5, _, _, _ = _start(tmp_path, artifact="1.0", name="stalltrigger", changes={
+            "review": {"every": None, "allow_achieved": False, "stall_rounds": 2},
+        })
+        goal.advance(session5)
+        assert len(reviewer4.requests) == 0
+        second = goal.advance(session5)
+        assert "try B" in second["message"] and len(reviewer4.requests) == 1
+        state = goal.status(session5)
+        assert state["last_review_round"] == 2 and state["last_review"] == "steer"
+    finally:
+        reviewer4.close()
+
+    # stalled under pause policy pauses the goal.
+    reviewer5 = FakeChat([{"content": '{"verdict":"stalled","reason":"no progress","advice":"x"}'}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer5.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session6, _, _, _ = _start(tmp_path, artifact="1.0", name="stallpause", changes={
+            "budget": {"on_no_progress": "pause"},
+            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None},
+        })
+        result = goal.advance(session6)
+        assert result["action"] == "paused"
+        state = goal.status(session6)
+        assert state["paused_reason"].startswith("stalled:") and state["active"] is False
+    finally:
+        reviewer5.close()
+
+
+def test_lifecycle_pause_resume_done_final_off_and_ledger_continuation(isolated_home, tmp_path):
+    session_dir, project, _, _ = _start(tmp_path, artifact="1.0",
+                                        changes={"success": {"target": 10.0},
+                                                 "budget": {"max_rounds": 10}})
+    _set_artifact(project, "2.0")
+    goal.advance(session_dir)
+    assert goal.status(session_dir)["stops"] == 1
+
+    paused = goal.pause(session_dir)
+    assert paused["active"] is False and paused["paused_reason"] == "user_paused"
+    assert goal.advance(session_dir)["action"] == "none"
+    assert goal.pause(tmp_path / "missing") is None
+
+    resumed = goal.resume(session_dir)
+    assert resumed["active"] is True and resumed["paused_reason"] is None
+    assert resumed["stops"] == 1 and resumed["best"]["metric"] == 2.0
+    _set_artifact(project, "3.0")
+    goal.advance(session_dir)
+    state = goal.status(session_dir)
+    assert state["stops"] == 2 and state["best"]["metric"] == 3.0 and state["best"]["round"] == 2
+    records = _records(session_dir)
+    assert [r["attempt"] for r in records] == ["000", "001", "002"]
+    assert records[2]["parent"] == 1 and records[2]["duplicate_of"] is None
+
+    done = goal.mark_done(session_dir)
+    assert done["achieved"] is True and done["achieved_by"] == "human" and done["active"] is False
+    assert goal.mark_done(tmp_path / "missing") is None
+    resumed_done = goal.resume(session_dir)
+    assert resumed_done["active"] is False and resumed_done["achieved"] is True
+
+    off_dir, _, _, _ = _start(tmp_path, artifact="1.0", name="off")
+    goal.stop(off_dir)
+    assert goal.status(off_dir) is None
+    assert goal.resume(off_dir) is None
+
+    # mark_done runs the final gate when present.
+    project2 = tmp_path / "done-final"
+    project2.mkdir()
+    (project2 / "artifact.txt").write_text("1.0", encoding="utf-8")
+    eval2 = _metric_evaluator(project2)
+    final_eval = _write_script(project2, "final.py", "import json\nprint(json.dumps({'score': 2.0}))\n")
+    spec = _merge(_base_spec(eval2), {
+        "final": {"evaluate": final_eval, "metric_key": "score", "direction": "max",
+                  "target": 2.0, "timeout_s": 5},
+    })
+    spec_path = _write_spec(project2, spec, "spec2.json")
+    session2 = tmp_path / "done-session"
+    goal.start_spec(session2, spec_path, cwd=project2)
+    done2 = goal.mark_done(session2)
+    assert done2["achieved"] is True and done2["achieved_by"] == "final"
+    assert (session2 / ".state" / "goal" / "final.json").exists()
+
+    # mark_done with a failing final records final_failed.
+    project3 = tmp_path / "done-fail"
+    project3.mkdir()
+    (project3 / "artifact.txt").write_text("1.0", encoding="utf-8")
+    eval3 = _metric_evaluator(project3)
+    final_bad = _write_script(project3, "final.py", "import sys\nsys.exit(4)\n")
+    spec3 = _merge(_base_spec(eval3), {
+        "final": {"evaluate": final_bad, "metric_key": "score", "direction": "max", "timeout_s": 5},
+    })
+    spec3_path = _write_spec(project3, spec3, "spec3.json")
+    session3 = tmp_path / "done-fail-session"
+    goal.start_spec(session3, spec3_path, cwd=project3)
+    done3 = goal.mark_done(session3)
+    assert done3["achieved"] is False and done3["stopped_reason"] == "final_failed"
+
+    # /goal final: error when absent, continue when valid but under target, stopped when invalid.
+    no_final_dir, _, _, _ = _start(tmp_path, artifact="1.0", name="nofinal")
+    assert goal.run_final(no_final_dir)["action"] == "error"
+    assert goal.run_final(off_dir)["action"] == "error"
+
+    project4 = tmp_path / "run-final"
+    project4.mkdir()
+    (project4 / "artifact.txt").write_text("1.0", encoding="utf-8")
+    eval4 = _metric_evaluator(project4)
+    final4 = _write_script(project4, "final.py", "import json\nprint(json.dumps({'score': 4.0}))\n")
+    spec4 = _merge(_base_spec(eval4), {
+        "final": {"evaluate": final4, "metric_key": "score", "direction": "max",
+                  "target": 5.0, "timeout_s": 5},
+    })
+    path4 = _write_spec(project4, spec4, "spec4.json")
+    session4 = tmp_path / "run-final-session"
+    goal.start_spec(session4, path4, cwd=project4)
+    result = goal.run_final(session4)
+    assert result["action"] == "continue" and result["final"]["metric"] == 4.0
+    state4 = goal.status(session4)
+    assert state4["active"] is True and state4["achieved"] is False
+    assert goal.run_final(session4)["action"] == "error"
+
+    project5 = tmp_path / "run-final-bad"
+    project5.mkdir()
+    (project5 / "artifact.txt").write_text("1.0", encoding="utf-8")
+    eval5 = _metric_evaluator(project5)
+    final5 = _write_script(project5, "final.py", "import sys\nsys.exit(5)\n")
+    spec5 = _merge(_base_spec(eval5), {
+        "final": {"evaluate": final5, "metric_key": "score", "direction": "max", "timeout_s": 5},
+    })
+    path5 = _write_spec(project5, spec5, "spec5.json")
+    session5 = tmp_path / "run-final-bad-session"
+    goal.start_spec(session5, path5, cwd=project5)
+    result = goal.run_final(session5)
+    assert result["action"] == "stopped"
+    state5 = goal.status(session5)
+    assert state5["stopped_reason"] == "final_failed" and state5["active"] is False
+
+
+def test_budget_counts_reviewer_cost(isolated_home, tmp_path):
+    reviewer = FakeChat([
+        {"content": '{"verdict":"continue","reason":"ok","advice":""}'},
+        {"content": '{"verdict":"continue","reason":"ok","advice":""}'},
+    ], usage={"prompt_tokens": 100, "completion_tokens": 10, "cost": 0.25})
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, project, _, _ = _start(tmp_path, artifact="1.0", name="revcost", changes={
+            "budget": {"max_cost_usd": 0.5},
+            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None},
+        })
+        assert goal.advance(session_dir, cost_usd=0.1)["action"] == "continue"
+        assert goal.status(session_dir)["reviewer_cost_usd"] == 0.25
+        assert goal.advance(session_dir, cost_usd=0.1)["action"] == "continue"
+        assert goal.status(session_dir)["reviewer_cost_usd"] == 0.5
+        stopped = goal.advance(session_dir, cost_usd=0.1)
+        assert stopped["action"] == "stopped"
+        state = goal.status(session_dir)
+        assert state["stopped_reason"] == "max_cost_usd"
+        assert goal.present(state, cost_usd=0.1)["cost_usd"] == 0.6
+    finally:
+        reviewer.close()
+
+
+def test_terminal_goal_spec_end_to_end_baseline_rounds_target_and_invalid_spec(isolated_home, tmp_path):
+    import io
+    from prompt_toolkit.output import DummyOutput
+    from rich.console import Console
+    from freehand import ui
+
+    project = tmp_path / "project"
+    project.mkdir()
+    artifact = project / "artifact.txt"
+    artifact.write_text("1.0", encoding="utf-8")
+    counter = project / "eval_count.txt"
+    evaluator = _write_script(project, "eval.py", (
+        "import json, os\nfrom pathlib import Path\n"
+        "c = Path(__file__).with_name('eval_count.txt')\n"
+        "n = int(c.read_text()) if c.exists() else 0\n"
+        "c.write_text(str(n + 1))\n"
+        "print(json.dumps({'score': float(Path(os.environ['GOAL_ARTIFACT']).read_text())}))\n"
+    ))
+    spec = _merge(_base_spec(evaluator), {"objective": "reach five", "success": {"target": 5.0}})
+    _write_spec(project, spec)
+
+    def reply(value: str, text: str):
+        def respond(body):
+            artifact.write_text(value, encoding="utf-8")
+            return [say(text)]
+        return respond
+
+    main = FakeResponses([reply("2.0", "round one"), reply("5.0", "round two")])
+    try:
+        session.save_setting("api_base", main.url)
+        d = session.create(project, interactive=True)
+        console = Console(file=io.StringIO(), width=120)
+        app = ui.Interactive(d, project, pt_output=DummyOutput(), console=console)
+        assert app.handle("/goal --spec goal-spec.json") is None
+        wait_until(lambda: (goal.status(d) or {}).get("achieved") is True and not app.busy,
+                   what="terminal spec goal achieved")
+        state = goal.status(d)
+        assert state["achieved_by"] == "check" and state["best"]["metric"] == 5.0
+        assert state["stops"] == 2 and int(counter.read_text()) == 3
+        assert len(main.requests) == 2
+        users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
+                 if i.get("role") == "user"]
+        assert "reach five" in users[0] and "Baseline: metric 1.0" in users[0]
+        assert users[1] != goal.KEEP_GOING
+        assert "Goal round 2" in users[1] and "Verified best: score=2.0" in users[1]
+        assert len(_ledger(d)) == 3
+        before = len(main.requests)
+        app.handle("/goal --spec missing.json")
+        assert len(main.requests) == before
+        assert "Cannot read goal spec" in console.file.getvalue()
+        assert goal.status(d)["achieved"] is True
+    finally:
+        main.close()
+
+
+def test_terminal_goal_pause_resume_off_lifecycle(isolated_home, tmp_path):
+    import io
+    from prompt_toolkit.output import DummyOutput
+    from rich.console import Console
+    from freehand import ui
+
+    project = tmp_path / "project"
+    project.mkdir()
+    artifact = project / "artifact.txt"
+    artifact.write_text("1.0", encoding="utf-8")
+    evaluator = _metric_evaluator(project)
+    spec = _merge(_base_spec(evaluator), {
+        "objective": "iterate", "budget": {"max_rounds": 2},
+        "review": {"every": None, "allow_achieved": False, "stall_rounds": None},
+    })
+    _write_spec(project, spec)
+    main = FakeResponses([[say(f"step {i}")] for i in range(10)])
+    try:
+        session.save_setting("api_base", main.url)
+        d = session.create(project, interactive=True)
+        app = ui.Interactive(d, project, pt_output=DummyOutput(),
+                             console=Console(file=io.StringIO(), width=120))
+        assert app.handle("/goal --spec goal-spec.json") is None
+        wait_until(lambda: (goal.status(d) or {}).get("stopped_reason") == "max_rounds" and not app.busy,
+                   what="terminal spec goal stops at max rounds")
+        state = goal.status(d)
+        assert state["stops"] == 2 and state["active"] is False
+
+        assert app.handle("/goal pause") is None
+        assert goal.status(d)["paused_reason"] == "user_paused"
+        assert goal.status(d)["active"] is False
+
+        assert app.handle("/goal resume") is None
+        wait_until(lambda: (goal.status(d) or {}).get("stopped_reason") == "max_rounds"
+                   and (goal.status(d) or {}).get("stops") == 3 and not app.busy,
+                   what="terminal resumed goal runs another round")
+        users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
+                 if i.get("role") == "user"]
+        assert "Goal round 3" in users[-1]
+
+        assert app.handle("/goal off") is None
+        assert goal.status(d) is None
+        assert "Goal cleared" in app.c.file.getvalue()
+    finally:
+        main.close()
+
+
+def test_web_goal_spec_end_to_end_target_pause_resume_off(isolated_home, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    artifact = project / "artifact.txt"
+    artifact.write_text("1.0", encoding="utf-8")
+    counter = project / "eval_count.txt"
+    evaluator = _write_script(project, "eval.py", (
+        "import json, os\nfrom pathlib import Path\n"
+        "c = Path(__file__).with_name('eval_count.txt')\n"
+        "n = int(c.read_text()) if c.exists() else 0\n"
+        "c.write_text(str(n + 1))\n"
+        "print(json.dumps({'score': float(Path(os.environ['GOAL_ARTIFACT']).read_text())}))\n"
+    ))
+    _write_spec(project, _merge(_base_spec(evaluator), {
+        "objective": "reach five", "success": {"target": 5.0},
+    }), "target-spec.json")
+    _write_spec(project, _merge(_base_spec(evaluator), {
+        "objective": "keep iterating", "success": {"target": 99.0},
+        "budget": {"max_rounds": 100},
+        "review": {"every": None, "allow_achieved": False, "stall_rounds": None},
+    }), "loop-spec.json")
+
+    def reply(value: str, text: str):
+        def respond(body):
+            artifact.write_text(value, encoding="utf-8")
+            return [say(text)]
+        return respond
+
+    main = FakeResponses([reply("2.0", "round one"), reply("5.0", "round two")]
+                         + [[say(f"step {i}")] for i in range(100)])
+    client = Client(project)
+    try:
+        session.set_trust(client.hub.cwd, True)
+        session.save_setting("api_base", main.url)
+        sid = client.request("/api/sessions", {})[1]["id"]
+        at = f"/api/sessions/{sid}"
+        status, result = client.request(at + "/goal", {"text": "--spec target-spec.json"})
+        assert status == 200 and result["result"] == "started"
+        wait_until(lambda: (client.request(at)[1]["state"]["goal"] or {}).get("achieved") is True,
+                   what="web spec goal achieved")
+        state = client.request(at)[1]["state"]
+        assert state["goal"]["achieved_by"] == "check" and state["goal"]["rounds"] == 2
+        assert state["goal"]["best_metric"] == 5.0 and state["goal"]["last_metric"] == 5.0
+        assert int(counter.read_text()) == 3 and len(main.requests) == 2
+        history = json.dumps(client.request(at)[1]["history"])
+        assert "Goal round 2" in history and "Verified best: score=2.0" in history
+        # Invalid specs fail cleanly before any model call.
+        before = len(main.requests)
+        status, error = client.request(at + "/goal", {"text": "--spec missing.json"})
+        assert status == 409 and "Cannot read goal spec" in error["error"]
+        assert len(main.requests) == before
+
+        # A second session exercises pause, resume via steer, and off.
+        sid2 = client.request("/api/sessions", {})[1]["id"]
+        at2 = f"/api/sessions/{sid2}"
+        status, result = client.request(at2 + "/goal", {"text": "--spec loop-spec.json"})
+        assert status == 200 and result["result"] == "started"
+        wait_until(lambda: (client.request(at2)[1]["state"]["goal"] or {}).get("rounds", 0) >= 1,
+                   what="second spec goal runs a round")
+        status, paused = client.request(at2 + "/goal", {"text": "pause"})
+        assert status == 200 and paused["message"] == "Goal paused."
+        wait_until(lambda: not client.request(at2)[1]["state"]["busy"], what="paused goal turn ends")
+        goal_state = client.request(at2)[1]["state"]["goal"]
+        assert goal_state["active"] is False and goal_state["paused_reason"] == "user_paused"
+        paused_rounds = goal_state["rounds"]
+        status, resumed = client.request(at2 + "/goal", {"text": "resume"})
+        assert status == 200 and resumed["message"] == "Goal resumed."
+        wait_until(lambda: (client.request(at2)[1]["state"]["goal"] or {}).get("rounds", 0) > paused_rounds,
+                   what="resumed goal continues from the ledger")
+        status, cleared = client.request(at2 + "/goal", {"text": "off"})
+        assert status == 200 and cleared["goal"] is None
+        wait_until(lambda: not client.request(at2)[1]["state"]["busy"], what="cleared goal turn ends")
+        assert client.request(at2)[1]["state"]["goal"] is None
+    finally:
+        main.close()
+        client.close()
+
+
+def test_interrupt_or_send_failure_pauses_spec_goal_instead_of_clearing(isolated_home, tmp_path):
+    import io
+    from prompt_toolkit.output import DummyOutput
+    from rich.console import Console
+    from freehand import ui
+
+    for stopping, reason in ((True, "interrupted"), (False, "turn_failed")):
+        sub = tmp_path / ("stop" if stopping else "fail")
+        sub.mkdir()
+        project = sub / "project"
+        project.mkdir()
+        (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+        evaluator = _metric_evaluator(project)
+        spec = _merge(_base_spec(evaluator), {"budget": {"max_rounds": 5}})
+        _write_spec(project, spec)
+        session.save_setting("api_base", "http://127.0.0.1:9/v1")
+        d = session.create(project, interactive=True)
+        app = ui.Interactive(d, project, pt_output=DummyOutput(),
+                             console=Console(file=io.StringIO(), width=120))
+
+        def fail_send(text, images=None, stop=stopping):
+            if stop:
+                app.stopping = True
+            return False
+
+        app.send = fail_send
+        assert app.handle("/goal --spec goal-spec.json") is None
+        wait_until(lambda: (goal.status(d) or {}).get("paused_reason") == reason and not app.busy,
+                   what=f"goal paused with reason {reason}")
+        state = goal.status(d)
+        assert state is not None and state["active"] is False and state["paused_reason"] == reason
+        assert "Goal paused" in app.c.file.getvalue()
+
+
+def test_artifact_placeholder_is_substituted_with_quoted_absolute_path(isolated_home, tmp_path):
+    import os
+
+    project = tmp_path / ("project with space" if os.name != "nt" else "project")
+    project.mkdir()
+    artifact = project / "artifact.txt"
+    artifact.write_text("3.0", encoding="utf-8")
+    eval_path = project / "arg_eval.py"
+    eval_path.write_text((
+        "import json, sys\nfrom pathlib import Path\n"
+        "p = Path(sys.argv[1])\n"
+        "assert p.is_absolute() and p.is_file()\n"
+        "print(json.dumps({'score': float(p.read_text())}))\n"
+    ), encoding="utf-8")
+    validator_path = project / "arg_validator.py"
+    validator_path.write_text((
+        "import sys\nfrom pathlib import Path\n"
+        "p = Path(sys.argv[1])\n"
+        "assert p.is_absolute() and p.is_file()\n"
+    ), encoding="utf-8")
+    final_path = project / "arg_final.py"
+    final_path.write_text((
+        "import json, sys\nfrom pathlib import Path\n"
+        "print(json.dumps({'score': float(Path(sys.argv[1]).read_text())}))\n"
+    ), encoding="utf-8")
+    spec = _merge(_base_spec(f'"{sys.executable}" "{eval_path}" {{artifact}}'), {
+        "success": {
+            "validator": f'"{sys.executable}" "{validator_path}" {{artifact}}',
+            "target": 2.0,
+        },
+        "final": {
+            "evaluate": f'"{sys.executable}" "{final_path}" {{artifact}}',
+            "metric_key": "score", "direction": "max", "target": 2.5, "timeout_s": 10,
+        },
+    })
+    spec_path = _write_spec(project, spec)
+    session_dir = tmp_path / "session"
+    state = goal.start_spec(session_dir, spec_path, cwd=project)
+    assert state["baseline"]["valid"] is True and state["baseline"]["metric"] == 3.0
+    record = _records(session_dir)[0]
+    assert record["validator"]["exit_code"] == 0
+    assert record["evaluation"]["mean"] == 3.0
+    result = goal.advance(session_dir)
+    assert result["action"] == "achieved"
+    state = goal.status(session_dir)
+    assert state["achieved_by"] == "final" and state["final"]["metric"] == 3.0
+    assert goal.continuation(state)

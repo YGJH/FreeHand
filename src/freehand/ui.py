@@ -53,7 +53,7 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")      # offered for a model w
 # the commands as /help groups them; the `/` menu lists them in this order
 COMMAND_GROUPS = [
     ("Conversation", {
-        "/goal": "set a goal to keep working toward until achieved (/goal TEXT, /goal off)",
+        "/goal": "set a goal to keep working toward until achieved (/goal TEXT, /goal --spec PATH, /goal off)",
         "/diff": "file changes since your last message (/diff all: since the first; /diff PATH: one file)",
         "/undo": "put the files back as they were before your last message",
         "/copy": "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)",
@@ -2044,9 +2044,11 @@ class Interactive:
                 attached = images or []
                 while message:
                     if not self.send(message, attached):
-                        if self.stopping and goal.status(self.dir):
-                            goal.stop(self.dir)
-                            self.renderer.notice("Goal cleared because you interrupted the turn.", "warn")
+                        state = goal.status(self.dir)
+                        if state and state.get("active"):
+                            reason = "interrupted" if self.stopping else "turn_failed"
+                            goal.pause(self.dir, reason=reason)
+                            self.renderer.notice("Goal paused: the turn did not finish.", "warn")
                         break
                     cost = self.agent.meta.get("cost_usd") if self.agent.meta.get("cost_known", True) else None
                     reminder = goal.cost_reminder(self.dir, cost)
@@ -2062,10 +2064,15 @@ class Interactive:
                         self.renderer.user(message)
                         continue
                     decision = goal.advance(
-                        self.dir, on_review=lambda: self.renderer.notice(
-                            "Every third stop: DeepSeek is reviewing the goal…"))
+                        self.dir, on_review=lambda: self.renderer.notice(goal.reviewing_message()),
+                        cost_usd=cost)
                     if decision["action"] == "achieved":
                         self.renderer.notice(decision["message"], "ok")
+                        break
+                    if decision["action"] in ("paused", "stopped"):
+                        self.renderer.notice(decision.get("message") or f"Goal {decision['action']}.", "warn")
+                        if decision.get("detail") and decision.get("detail") != decision.get("message"):
+                            self.renderer.notice(decision["detail"], "warn")
                         break
                     if decision["action"] == "continue":
                         if decision.get("detail"):
@@ -2764,12 +2771,71 @@ class Interactive:
         elif cmd == "/fork":
             self.fork()
         elif cmd == "/goal":
-            if arg.lower() in ("off", "stop", "clear", "none"):
+            try:
+                command = goal.parse_command(arg)
+            except goal.GoalError as exc:
+                self.say(str(exc), "err")
+                return None
+            action = command["action"]
+            cost = self.agent.meta.get("cost_usd") if self.agent.meta.get("cost_known", True) else None
+            if action == "off":
                 goal.stop(self.dir)
                 self.say("Goal cleared.", "dim")
-            elif not arg:
-                cost = self.agent.meta.get("cost_usd") if self.agent.meta.get("cost_known", True) else None
+            elif action == "show":
                 self.say(goal.describe(goal.present(goal.status(self.dir), cost_usd=cost)))
+            elif action == "pause":
+                state = goal.pause(self.dir)
+                if state is None:
+                    self.say("No goal is set.", "err")
+                else:
+                    self.say("Goal paused.", "dim")
+                    self.refresh()
+            elif action == "resume":
+                state = goal.resume(self.dir)
+                if state is None:
+                    self.say("No goal is set.", "err")
+                elif state.get("achieved"):
+                    self.say("The goal is already achieved.", "dim")
+                else:
+                    message = goal.continuation(state)
+                    self.say("Goal resumed.")
+                    self.renderer.user(message)
+                    self.start_turn(message)
+            elif action == "done":
+                state = goal.mark_done(self.dir)
+                if state is None:
+                    self.say("No goal is set.", "err")
+                else:
+                    if state.get("achieved"):
+                        self.say(f"Goal marked done ({state.get('achieved_by') or 'human'}).", "ok")
+                    else:
+                        self.say("Goal marked done, but the final evaluation failed.", "warn")
+                    self.refresh()
+            elif action == "final":
+                result = goal.run_final(self.dir)
+                if result.get("action") == "error":
+                    self.say(str(result.get("message") or "Final evaluation failed."), "err")
+                else:
+                    self.say(str(result.get("message") or result["action"]),
+                             "ok" if result["action"] == "achieved" else "warn")
+                    if result.get("detail") and result.get("detail") != result.get("message"):
+                        self.say(str(result["detail"]), "dim")
+                    self.refresh()
+            elif action == "spec":
+                problem = session.credentials_problem(self.agent.cfg)
+                if problem:
+                    self.say(problem, "err")
+                    return None
+                try:
+                    state = goal.start_spec(self.dir, command["path"], cwd=self.cwd,
+                                            cost_usd=self.agent.meta.get("cost_usd") or 0.0)
+                except goal.GoalError as exc:
+                    self.say(str(exc), "err")
+                    return None
+                message = goal.initial_message(str(state.get("text") or ""), state)
+                self.say(f"Goal set: {state.get('text')}")
+                self.renderer.user(message)
+                self.start_turn(message)
             else:
                 _, problem = goal.reviewer_config()
                 if problem:
@@ -2779,9 +2845,10 @@ class Interactive:
                 if problem:
                     self.say(problem, "err")
                     return None
-                goal.start(self.dir, arg, cost_usd=self.agent.meta.get("cost_usd") or 0.0)
-                message = goal.initial_message(arg)
-                self.say(f"Goal set: {arg}")
+                text = command["text"]
+                goal.start(self.dir, text, cost_usd=self.agent.meta.get("cost_usd") or 0.0)
+                message = goal.initial_message(text)
+                self.say(f"Goal set: {text}")
                 self.renderer.user(message)
                 self.start_turn(message)
         elif cmd == "/status":

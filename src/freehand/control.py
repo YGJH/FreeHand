@@ -830,29 +830,96 @@ class Controller:
         return [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
 
     def goal_command(self, text: str) -> dict[str, Any]:
-        """The web `/goal` command: set, show or clear the persistent goal."""
-        stripped = text.strip()
-        if stripped.lower() in ("off", "stop", "clear", "none"):
+        """The web `/goal` command: set, show, clear, pause, resume, done, final or spec-driven start."""
+        try:
+            command = goal.parse_command(text)
+        except goal.GoalError as exc:
+            raise ControlError(str(exc)) from None
+        action = command["action"]
+        cost = self.agent.meta.get("cost_usd") if self.agent.meta.get("cost_known", True) else None
+        if action == "off":
             goal.stop(self.dir)
             state = self.state()
             self.emit({"type": "goal", "status": "cleared", "message": "Goal cleared", "state": state})
             return {"ok": True, "goal": None, "state": state}
-        if not stripped:
-            cost = self.agent.meta.get("cost_usd") if self.agent.meta.get("cost_known", True) else None
+        if action == "show":
             return {"goal": goal.present(goal.status(self.dir), cost_usd=cost), "state": self.state()}
+        if action == "pause":
+            state_raw = goal.pause(self.dir)
+            if state_raw is None:
+                raise ControlError("No goal is set.")
+            self.emit({"type": "goal", "status": "paused", "message": "Goal paused.",
+                       "state": self.state()})
+            return {"ok": True, "goal": self.state().get("goal"), "state": self.state(),
+                    "message": "Goal paused."}
+        if action == "resume":
+            if self.busy:
+                raise ControlError("Wait for the current turn to finish before resuming the goal.")
+            state_raw = goal.resume(self.dir)
+            if state_raw is None:
+                raise ControlError("No goal is set.")
+            if state_raw.get("achieved"):
+                return {"ok": True, "goal": self.state().get("goal"), "state": self.state(),
+                        "message": "The goal is already achieved."}
+            try:
+                result = self.send(goal.continuation(state_raw), [], mode="steer")
+            except Exception:
+                goal.pause(self.dir, reason="turn_failed")
+                raise
+            self.emit({"type": "goal", "status": "resumed", "message": "Goal resumed.",
+                       "state": self.state()})
+            return {"result": result, "goal": self.state().get("goal"), "state": self.state(),
+                    "message": "Goal resumed."}
+        if action == "done":
+            state_raw = goal.mark_done(self.dir)
+            if state_raw is None:
+                raise ControlError("No goal is set.")
+            status = "achieved" if state_raw.get("achieved") else "stopped"
+            message = (f"Goal marked done ({state_raw.get('achieved_by') or 'human'})."
+                       if state_raw.get("achieved") else "Goal marked done, but the final evaluation failed.")
+            self.emit({"type": "goal", "status": status, "message": message, "state": self.state()})
+            return {"ok": True, "result": status, "message": message, "goal": self.state().get("goal"),
+                    "state": self.state()}
+        if action == "final":
+            if self.busy:
+                raise ControlError("Wait for the current turn to finish before running the final evaluation.")
+            result = goal.run_final(self.dir)
+            if result.get("action") == "error":
+                raise ControlError(str(result.get("message") or "Final evaluation failed."))
+            status = str(result["action"])
+            message = str(result.get("message") or status)
+            self.emit({"type": "goal", "status": status, "message": message, "state": self.state()})
+            return {"ok": True, "result": status, "message": message, "detail": result.get("detail"),
+                    "final": result.get("final"), "goal": self.state().get("goal"), "state": self.state()}
         if self.busy:
             raise ControlError("Wait for the current turn to finish before setting a new goal.")
-        _, problem = goal.reviewer_config()
-        if problem:
-            raise ControlError(problem)
         problem = session.credentials_problem(self.agent.cfg)
         if problem:
             raise ControlError(problem)
+        if action == "spec":
+            try:
+                state_raw = goal.start_spec(self.dir, command["path"], cwd=self.cwd,
+                                            cost_usd=self.agent.meta.get("cost_usd") or 0.0)
+            except goal.GoalError as exc:
+                raise ControlError(str(exc)) from None
+            objective = str(state_raw.get("text") or "")
+            try:
+                result = self.send(goal.initial_message(objective, state_raw), [], mode="steer")
+            except Exception:
+                goal.pause(self.dir, reason="turn_failed")
+                raise
+            state = self.state()
+            self.emit({"type": "goal", "status": "set", "message": f"Goal set: {objective}", "state": state})
+            return {"result": result, "goal": state.get("goal"), "state": state}
+        _, problem = goal.reviewer_config()
+        if problem:
+            raise ControlError(problem)
+        stripped = command["text"]
         goal.start(self.dir, stripped, cost_usd=self.agent.meta.get("cost_usd") or 0.0)
         try:
             result = self.send(goal.initial_message(stripped), [], mode="steer")
         except Exception:
-            goal.stop(self.dir)
+            goal.pause(self.dir, reason="turn_failed")
             raise
         state = self.state()
         self.emit({"type": "goal", "status": "set", "message": f"Goal set: {stripped}", "state": state})
@@ -867,10 +934,12 @@ class Controller:
             message: str | None = text
             while message:
                 if not self.turn(message, images):
-                    if self.stopping and goal.status(self.dir):
-                        goal.stop(self.dir)
-                        self.emit({"type": "goal", "status": "cleared",
-                                   "message": "Goal cleared because you interrupted the turn.",
+                    state_raw = goal.status(self.dir)
+                    if state_raw and state_raw.get("active"):
+                        reason = "interrupted" if self.stopping else "turn_failed"
+                        goal.pause(self.dir, reason=reason)
+                        self.emit({"type": "goal", "status": "paused",
+                                   "message": "Goal paused: the turn did not finish.",
                                    "state": self.state()})
                     break
                 cost = self.agent.meta.get("cost_usd") if self.agent.meta.get("cost_known", True) else None
@@ -908,10 +977,15 @@ class Controller:
                 decision = goal.advance(
                     self.dir, on_review=lambda: self.emit(
                         {"type": "goal", "status": "reviewing",
-                         "message": "Every third stop: DeepSeek is reviewing the goal…",
-                         "state": self.state()}))
+                         "message": goal.reviewing_message(), "state": self.state()}),
+                    cost_usd=cost)
                 if decision["action"] == "achieved":
                     self.emit({"type": "goal", "status": "achieved", "message": decision["message"],
+                               "state": self.state()})
+                    break
+                if decision["action"] in ("paused", "stopped"):
+                    self.emit({"type": "goal", "status": decision["action"],
+                               "message": decision.get("message") or f"Goal {decision['action']}.",
                                "state": self.state()})
                     break
                 if decision["action"] == "continue":

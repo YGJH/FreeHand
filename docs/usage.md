@@ -94,7 +94,7 @@ sharing.
 | `/theme auto` | follow terminal appearance where supported; run again to recheck the background |
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
-| `/goal` | set a persistent goal; keeps working until the configured goal reviewer says achieved (`/goal off` clears) |
+| `/goal` | set a persistent goal (`TEXT` or `--spec PATH`; `/goal pause\|resume\|done\|final\|off`) |
 | `/context` | open the model's editable transcript in `$EDITOR` |
 | `/skills` | the skills this folder's sessions are told about |
 | `/add-dir` | add a folder to this project's `@` file completion (optional path argument) |
@@ -123,6 +123,55 @@ the browser interface. The browser shows the goal's round, next review countdown
 terminal shows them with `/goal`. A `goal_cost_reminder_usd` setting gives a one-time notice when the goal's cost
 passes that amount, without stopping the goal. The reviewer also receives read-only workspace evidence: file list,
 git status/diff summary, and recent command exit codes and output.
+
+**Spec-driven goal loops.** `/goal --spec PATH` starts a round-based loop from a JSON spec (version 2); it does not
+need a configured goal reviewer because an out-of-band evaluator decides every round. The spec contains the
+objective, an optional brief file, the evaluator contract, budgets, review settings, directions and an optional
+final gate:
+
+```json
+{
+  "version": 2,
+  "objective": "improve the solver accuracy",
+  "brief": "brief.md",
+  "success": {
+    "artifact": "solver.py",
+    "validator": "python -m py_compile {artifact}",
+    "evaluate": "python eval.py --artifact {artifact}",
+    "metric_key": "accuracy",
+    "direction": "max",
+    "target": 0.95,
+    "min_delta": 0.001,
+    "repeats": 3,
+    "timeout_s": 60,
+    "frozen_files": ["eval.py"]
+  },
+  "budget": {
+    "max_rounds": 40,
+    "max_cost_usd": 10,
+    "max_wall_clock_s": 3600,
+    "deadline": "2026-12-31T00:00:00Z",
+    "max_no_progress_rounds": 5,
+    "on_no_progress": "pause"
+  },
+  "review": {"every": 3, "allow_achieved": false, "stall_rounds": 4},
+  "directions": ["try a new feature", "tune hyperparameters"],
+  "final": {"evaluate": "python eval.py --final {artifact}", "metric_key": "accuracy", "direction": "max",
+            "target": 0.95, "timeout_s": 300}
+}
+```
+
+`evaluate` must print a JSON object containing `metric_key` (whole stdout or a line). `{artifact}` is replaced with
+the shell-quoted absolute artifact path; `artifact`, `brief` and `frozen_files` must stay inside the working
+directory, and frozen files are hashed at start (changing one pauses the goal). The baseline runs at attempt `000`
+and each round records `attempts/NNN/record.json`, an artifact copy when small enough, and an append-only
+`ledger.jsonl` under `.state/goal/`. A round is kept only when it strictly beats the verified best by `min_delta`;
+otherwise it is discarded, and invalid runs are counted as no progress. When `target` is reached the optional
+`final` gate runs once; otherwise the goal is achieved by the deterministic check. Budget limits stop or pause the
+loop, and the reviewer (if configured) returns structured JSON advice (`continue`, `steer`, `stalled`,
+`needs_human`, `achieved`) on its schedule. `/goal` shows the verified best and last metric, `/goal pause` and
+`/goal resume` pause and continue from the ledger, `/goal done` marks the goal achieved, `/goal final` runs the
+final gate once, and `/goal off` clears the goal. Interrupting a turn pauses the goal instead of clearing it.
 
 Additional folders are saved in your local Freehand settings for the selected project. The `@` picker inserts
 absolute paths for their files. Other projects have their own lists; the working directory and file preview and

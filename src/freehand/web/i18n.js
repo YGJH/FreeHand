@@ -102,8 +102,8 @@
     "This folder is empty.": "此文件夹为空。", "No folders here.": "这里没有子文件夹。",
     "Showing the first 2000 entries.": "只显示前 2000 个项目。",
     "Showing the first 2000 folders.": "只显示前 2000 个文件夹。",
-    "set a persistent goal: keep working until achieved (/goal off clears)":
-      "设置持续目标：一直做到达成为止（/goal off 清除）",
+    "set a persistent goal (/goal TEXT, /goal --spec PATH, /goal pause|resume|done|final|off)":
+      "设置持续目标（/goal TEXT、/goal --spec PATH、/goal pause|resume|done|final|off）",
     "No goal is set.": "当前没有设置目标。", "Use /goal TEXT to set a goal.": "使用 /goal TEXT 设置目标。",
     "Goal cleared": "目标已清除", "Goal cleared because you interrupted the turn.": "已中断当前回合，目标已清除。",
     "Goal cost reminder": "目标成本提醒", "Goal cost reminder (USD)": "目标成本提醒（美元）",
