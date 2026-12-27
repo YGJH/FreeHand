@@ -2591,3 +2591,721 @@ def advance(session_dir: Path, on_review: Callable[[], None] | None = None,
     if state.get("version") != 2:
         return _advance_legacy(session_dir, on_review, settings)
     return _advance_v2(session_dir, state, on_review=on_review, settings=settings, cost_usd=cost_usd)
+
+
+# ---- offline audit verification and reporting ------------------------------------------------------------------
+
+_AUDIT_FIELDS = ("attempt", "decision", "valid", "metric", "parent", "fingerprint", "duplicate_of",
+                 "best_improved", "delta", "error")
+
+
+def _audit_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _audit_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _audit_approx(left: Any, right: Any, tolerance: float = 1e-9) -> bool:
+    a = _audit_number(left)
+    b = _audit_number(right)
+    return a is not None and b is not None and abs(a - b) <= tolerance
+
+
+def _audit_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool) and left == right
+    if _audit_number(left) is not None and _audit_number(right) is not None:
+        return _audit_approx(left, right)
+    if isinstance(left, dict) and isinstance(right, dict):
+        return set(left) == set(right) and all(_audit_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(_audit_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+def _audit_cwd(state: dict[str, Any], session_dir: Path) -> Path:
+    raw = state.get("cwd")
+    if not isinstance(raw, str) or not raw.strip():
+        try:
+            info = session.info(Path(session_dir))
+            raw = info.get("cwd") if isinstance(info, dict) else None
+        except Exception:  # noqa: BLE001 -- an unreadable session must not abort the audit
+            raw = None
+    if isinstance(raw, str) and raw.strip():
+        return Path(raw).resolve()
+    return Path.cwd().resolve()
+
+
+def _audit_runner_setting(state: dict[str, Any], key: str, default: Any) -> Any:
+    spec = state.get("spec") if isinstance(state.get("spec"), dict) else {}
+    for cfg in (state.get("runner"), spec.get("runner")):
+        if isinstance(cfg, dict) and cfg.get(key) not in (None, ""):
+            return cfg[key]
+    return default
+
+
+def _audit_runner_path(state: dict[str, Any], cwd: Path, key: str, default: str) -> Path:
+    path = Path(str(_audit_runner_setting(state, key, default)))
+    return path if path.is_absolute() else cwd / path
+
+
+def _audit_runner_ledger_path(state: dict[str, Any], status: dict[str, Any], cwd: Path) -> Path:
+    spec = state.get("spec") if isinstance(state.get("spec"), dict) else {}
+    runner_spec = spec.get("runner") if isinstance(spec.get("runner"), dict) else {}
+    state_runner = state.get("runner") if isinstance(state.get("runner"), dict) else {}
+    candidates: list[Any] = []
+    if isinstance(status, dict):
+        candidates.append(status.get("ledger_file"))
+    candidates.append(runner_spec.get("ledger_file"))
+    candidates.append(state_runner.get("ledger_file"))
+    candidates.append("research/ledger.jsonl")
+    for candidate in candidates:
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        path = Path(candidate.strip())
+        if path.is_absolute():
+            continue
+        resolved = (cwd / path).resolve()
+        if _inside(resolved, cwd):
+            return resolved
+    return (cwd / "research" / "ledger.jsonl").resolve()
+
+
+def _audit_read_ledger(path: Path, add_issue: Callable[[str], None]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return rows
+    except (OSError, ValueError) as exc:
+        add_issue(f"cannot read ledger: {exc}")
+        return rows
+    for lineno, line in enumerate(raw.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError as exc:
+            add_issue(f"invalid ledger line: line {lineno}: {exc}")
+            continue
+        if not isinstance(data, dict):
+            add_issue(f"invalid ledger line: line {lineno}: expected a JSON object")
+            continue
+        rows.append(data)
+    return rows
+
+
+def _audit_round_of(row: dict[str, Any], attempt: str) -> int:
+    if attempt == "000":
+        return 0
+    value = _audit_int(row.get("round"))
+    if value is not None:
+        return value
+    if attempt.isdigit():
+        return int(attempt)
+    return 0
+
+
+def _audit_parent_matches(parent: Any, best: dict[str, Any], mode: str) -> bool:
+    prior_round = best["round"]
+    prior_attempt = best["attempt"]
+    if mode == "session":
+        return _audit_int(parent) == prior_round
+    if isinstance(parent, dict):
+        p_attempt = parent.get("attempt")
+        if p_attempt is not None and str(p_attempt) == prior_attempt:
+            return True
+        p_round = _audit_int(parent.get("round"))
+        return p_round is not None and p_round == prior_round
+    if parent is None:
+        return False
+    p_round = _audit_int(parent)
+    if p_round is not None and p_round == prior_round:
+        return True
+    p_attempt = _audit_int(parent)
+    return p_attempt is not None and str(p_attempt) == prior_attempt
+
+
+def _audit_duplicate_equal(left: Any, right: Any) -> bool:
+    if left is None and right is None:
+        return True
+    if left is None or right is None:
+        return False
+    return str(left) == str(right)
+
+
+def verify(session_dir: Path) -> dict[str, Any]:
+    """Audit a goal's state, ledger, records, artifacts, frozen files and gate offline."""
+    session_dir = Path(session_dir)
+    state = read(session_dir)
+    text = state.get("text") if isinstance(state, dict) else None
+    if not state or not isinstance(text, str) or not text.strip():
+        return {"ok": False, "mode": None, "attempts": 0, "rounds": 0, "best": None,
+                "issues": ["No goal is set."]}
+    if state.get("version") != 2:
+        rounds = _audit_int(state.get("stops")) or 0
+        return {"ok": True, "legacy": True, "mode": "legacy", "attempts": 0, "rounds": rounds,
+                "best": None, "issues": []}
+
+    issues: list[str] = []
+
+    def add_issue(message: str) -> None:
+        if message not in issues:
+            issues.append(message)
+
+    mode = "runner" if state.get("mode") == "runner" else "session"
+    spec = state.get("spec") if isinstance(state.get("spec"), dict) else {}
+    success = spec.get("success") if isinstance(spec.get("success"), dict) else {}
+    spec_hash = state.get("spec_hash")
+    if isinstance(state.get("spec"), dict) and isinstance(spec_hash, str) and spec_hash:
+        try:
+            actual_hash = _spec_hash(spec)
+        except Exception:  # noqa: BLE001 -- malformed snapshot is an audit issue, not a crash
+            actual_hash = None
+        if actual_hash != spec_hash:
+            add_issue("spec snapshot hash mismatch")
+    elif not isinstance(state.get("spec"), dict):
+        add_issue("goal state has no spec snapshot")
+
+    status: dict[str, Any] = {}
+    cwd = _audit_cwd(state, session_dir)
+    if mode == "runner":
+        status_path = _audit_runner_path(state, cwd, "status_file", "research/status.json")
+        run_dir = status_path.parent
+        if status_path.is_file():
+            try:
+                parsed = json.loads(status_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                add_issue(f"invalid status file: {exc}")
+            else:
+                if isinstance(parsed, dict):
+                    status = parsed
+                else:
+                    add_issue("invalid status file: expected a JSON object")
+        ledger_path = _audit_runner_ledger_path(state, status, cwd)
+        attempts_dir = run_dir / "attempts"
+    else:
+        ledger_path = _ledger_path(session_dir)
+        attempts_dir = _run_root(session_dir) / "attempts"
+
+    rows = _audit_read_ledger(ledger_path, add_issue)
+
+    records: list[tuple[str, dict[str, Any]]] = []
+    if attempts_dir.is_dir():
+        try:
+            dirs = sorted((p for p in attempts_dir.iterdir() if p.is_dir()), key=lambda p: p.name)
+        except OSError as exc:
+            add_issue(f"cannot read attempts directory: {exc}")
+            dirs = []
+        for child in dirs:
+            record_path = child / "record.json"
+            if not record_path.is_file():
+                add_issue(f"attempt record missing: {child.name}/record.json")
+                continue
+            try:
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                add_issue(f"invalid attempt record {child.name}: {exc}")
+                continue
+            if not isinstance(record, dict):
+                add_issue(f"invalid attempt record {child.name}: expected a JSON object")
+                continue
+            raw_id = record.get("attempt")
+            record_id = str(raw_id) if raw_id is not None else child.name
+            if raw_id is not None and str(raw_id) != child.name:
+                add_issue(f"attempt directory mismatch: {child.name} != record attempt {raw_id}")
+            records.append((record_id, record))
+
+    row_ids: list[str] = []
+    for index, row in enumerate(rows):
+        raw_id = row.get("attempt")
+        if raw_id is None or not str(raw_id).strip():
+            add_issue(f"ledger row {index + 1} has no attempt id")
+            row_ids.append(f"?{index + 1}")
+        else:
+            row_ids.append(str(raw_id))
+    record_ids = [rid for rid, _ in records]
+
+    def check_sequence(ids: list[str], label: str) -> None:
+        if not ids:
+            return
+        numbers: list[int] = []
+        for attempt_id in ids:
+            if not str(attempt_id).isdigit():
+                add_issue(f"{label} attempt ids are not numeric: {ids}")
+                return
+            numbers.append(int(str(attempt_id)))
+        if numbers != list(range(len(numbers))):
+            add_issue(f"{label} attempt ids are not sequential from 000: {ids}")
+
+    check_sequence(record_ids, "records")
+    check_sequence(row_ids, "ledger")
+    if len(rows) != len(records):
+        add_issue(f"ledger/record attempt count mismatch: ledger {len(rows)}, records {len(records)}")
+    if row_ids != record_ids:
+        add_issue(f"ledger/record attempt ids mismatch: ledger {row_ids}, records {record_ids}")
+
+    records_by_id: dict[str, dict[str, Any]] = {}
+    for rid, record in records:
+        records_by_id.setdefault(rid, record)
+    for row in rows:
+        rid = str(row.get("attempt"))
+        record = records_by_id.get(rid)
+        if record is None:
+            continue
+        for key in _AUDIT_FIELDS:
+            in_row = key in row
+            in_record = key in record
+            if in_row != in_record:
+                add_issue(f"ledger/record mismatch at attempt {rid}: field {key} missing on one side")
+                continue
+            if not in_row:
+                continue
+            if not _audit_equal(row.get(key), record.get(key)):
+                add_issue(f"ledger/record mismatch at attempt {rid}: {key} differs "
+                          f"(ledger {row.get(key)!r}, record {record.get(key)!r})")
+
+    direction = str(success.get("direction") or "max")
+    min_delta_value = _audit_number(success.get("min_delta", 1e-9))
+    min_delta = min_delta_value if min_delta_value is not None and min_delta_value >= 0 else 1e-9
+    best: dict[str, Any] | None = None
+    seen_fingerprints: list[tuple[str, Any]] = []
+    recomputed_no_progress = 0
+    non_baseline_count = 0
+    for row in rows:
+        raw_id = row.get("attempt")
+        attempt = str(raw_id) if raw_id is not None else "?"
+        round_no = _audit_round_of(row, attempt)
+        metric = _audit_number(row.get("metric"))
+        valid = row.get("valid") is True and metric is not None
+        best_before = best
+        fingerprint = row.get("fingerprint")
+        expected_duplicate: str | None = None
+        if fingerprint is not None and fingerprint != "":
+            for earlier_attempt, earlier_fp in seen_fingerprints:
+                if earlier_fp == fingerprint:
+                    expected_duplicate = earlier_attempt
+                    break
+            seen_fingerprints.append((attempt, fingerprint))
+        if not _audit_duplicate_equal(row.get("duplicate_of"), expected_duplicate):
+            add_issue(f"duplicate_of mismatch at attempt {attempt}: expected {expected_duplicate!r}, "
+                      f"got {row.get('duplicate_of')!r}")
+
+        parent = row.get("parent")
+        if attempt == "000" or best_before is None:
+            if parent is not None:
+                add_issue(f"parent mismatch at attempt {attempt}: expected None, got {parent!r}")
+        elif not _audit_parent_matches(parent, best_before, mode):
+            add_issue(f"parent mismatch at attempt {attempt}: expected parent of best "
+                      f"{best_before['attempt']!r} (round {best_before['round']}), got {parent!r}")
+
+        expected_decision = "invalid"
+        if attempt == "000":
+            expected_decision = "baseline" if valid else "invalid"
+        elif valid:
+            if best_before is None:
+                expected_decision = "keep"
+            else:
+                if direction == "max":
+                    beats = metric is not None and metric > best_before["metric"] + min_delta
+                else:
+                    beats = metric is not None and metric < best_before["metric"] - min_delta
+                expected_decision = "keep" if beats else "discard"
+        if row.get("decision") != expected_decision:
+            add_issue(f"decision mismatch at attempt {attempt}: expected {expected_decision}, "
+                      f"got {row.get('decision')!r}")
+
+        expected_improved = valid if attempt == "000" else expected_decision == "keep"
+        raw_improved = row.get("best_improved")
+        if not isinstance(raw_improved, bool) or raw_improved != expected_improved:
+            add_issue(f"best_improved mismatch at attempt {attempt}: expected {expected_improved}, "
+                      f"got {raw_improved!r}")
+
+        if valid and attempt != "000" and best_before is not None:
+            expected_delta = metric - best_before["metric"]
+            row_delta = _audit_number(row.get("delta"))
+            if row_delta is not None and abs(row_delta - expected_delta) > 1e-9:
+                add_issue(f"delta mismatch at attempt {attempt}: expected {expected_delta}, "
+                          f"got {row_delta}")
+
+        if attempt == "000":
+            recomputed_no_progress = 0
+            if valid:
+                best = {"attempt": attempt, "round": 0, "metric": metric,
+                        "fingerprint": fingerprint}
+        else:
+            non_baseline_count += 1
+            if expected_decision == "keep":
+                recomputed_no_progress = 0
+                best = {"attempt": attempt, "round": round_no, "metric": metric,
+                        "fingerprint": fingerprint}
+            else:
+                recomputed_no_progress += 1
+
+    state_best = state.get("best")
+    if best is not None:
+        if not isinstance(state_best, dict) or not state_best:
+            add_issue("state best is missing but the ledger has a best attempt")
+        else:
+            state_metric = _audit_number(state_best.get("metric"))
+            if state_metric is None or abs(state_metric - best["metric"]) > 1e-9:
+                add_issue(f"state best mismatch: expected metric {best['metric']}, "
+                          f"got {state_best.get('metric')!r}")
+            if state_best.get("attempt") is not None and str(state_best.get("attempt")) != best["attempt"]:
+                add_issue(f"state best mismatch: expected attempt {best['attempt']}, "
+                          f"got {state_best.get('attempt')!r}")
+            if state_best.get("round") is not None:
+                state_round = _audit_int(state_best.get("round"))
+                if state_round is None or state_round != best["round"]:
+                    add_issue(f"state best mismatch: expected round {best['round']}, "
+                              f"got {state_best.get('round')!r}")
+    elif state_best:
+        add_issue(f"state best mismatch: no valid best exists in ledger, got {state_best!r}")
+
+    state_stops_raw = state.get("stops")
+    state_stops = _audit_int(state_stops_raw)
+    if state_stops is None:
+        if state_stops_raw is not None:
+            add_issue(f"state stops is not an integer: {state_stops_raw!r}")
+        state_stops = 0
+    if mode == "session":
+        if state_stops != non_baseline_count:
+            add_issue(f"stops mismatch: state {state_stops} != ledger rows {non_baseline_count}")
+    else:
+        if state_stops > non_baseline_count:
+            add_issue(f"stops mismatch: state stops {state_stops} exceeds ledger rows {non_baseline_count}")
+        rounds = status.get("rounds") if isinstance(status, dict) else None
+        if isinstance(rounds, dict) and "attempts_completed" in rounds:
+            completed = _audit_int(rounds.get("attempts_completed"))
+            if completed is None or completed < 0:
+                add_issue(f"invalid status rounds.attempts_completed: {rounds.get('attempts_completed')!r}")
+            elif state_stops != completed:
+                add_issue(f"stops mismatch: state stops {state_stops} != status "
+                          f"rounds.attempts_completed {completed}")
+
+    state_npr_raw = state.get("no_progress_rounds")
+    state_npr = _audit_int(state_npr_raw)
+    if state_npr is None:
+        if state_npr_raw is not None:
+            add_issue(f"state no_progress_rounds is not an integer: {state_npr_raw!r}")
+        state_npr = 0
+    if mode == "session":
+        if state_npr != recomputed_no_progress:
+            add_issue(f"no_progress_rounds mismatch: state {state_npr} != ledger {recomputed_no_progress}")
+    else:
+        if isinstance(status, dict) and "no_progress_rounds" in status:
+            status_npr = _audit_int(status.get("no_progress_rounds"))
+            if status_npr is None or status_npr < 0:
+                add_issue(f"invalid status no_progress_rounds: {status.get('no_progress_rounds')!r}")
+            elif state_npr != status_npr:
+                add_issue(f"no_progress_rounds mismatch: state {state_npr} != status {status_npr}")
+
+    checked_artifacts: set[tuple[str, str]] = set()
+
+    def check_artifact(artifact: Any, label: str) -> None:
+        if not isinstance(artifact, dict):
+            return
+        sha = artifact.get("sha256")
+        copy_rel = artifact.get("copy")
+        if not isinstance(sha, str) or not sha or not isinstance(copy_rel, str) or not copy_rel.strip():
+            return
+        key = (copy_rel, sha)
+        if key in checked_artifacts:
+            return
+        checked_artifacts.add(key)
+        copy_path = Path(copy_rel)
+        if mode == "runner" and copy_path.is_absolute():
+            candidates = [copy_path]
+        elif mode == "runner":
+            status_parent = _audit_runner_path(state, cwd, "status_file",
+                                               "research/status.json").parent
+            candidates = [status_parent / copy_rel, cwd / copy_rel]
+        else:
+            candidates = [_run_root(session_dir) / copy_rel]
+        found = next((path for path in candidates if path.is_file()), None)
+        if found is None:
+            add_issue(f"artifact copy missing: {copy_rel} ({label})")
+            return
+        try:
+            actual = _sha256_file(found)
+        except OSError as exc:
+            add_issue(f"artifact copy missing: {copy_rel} ({label}: {exc})")
+            return
+        if actual != sha:
+            add_issue(f"artifact copy sha256 mismatch: {copy_rel} ({label})")
+
+    for row in rows:
+        check_artifact(row.get("artifact"), f"ledger attempt {row.get('attempt')}")
+    for rid, record in records:
+        check_artifact(record.get("artifact"), f"record attempt {rid}")
+    if isinstance(state_best, dict):
+        check_artifact(state_best.get("artifact"), "state best")
+
+    frozen_changed: list[str] = []
+    frozen = state.get("frozen")
+    if isinstance(frozen, dict) and frozen and cwd.is_dir():
+        frozen_changed = _frozen_changed(state, cwd)
+        for rel in frozen_changed:
+            add_issue(f"frozen file changed: {rel}")
+
+    marker = _final_marker(session_dir)
+    final_file = _final_path(session_dir)
+    final_data: dict[str, Any] | None = None
+    if marker.exists() and not final_file.is_file():
+        add_issue("final marker exists but final.json is missing")
+    if final_file.is_file():
+        try:
+            parsed_final = json.loads(final_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            add_issue(f"invalid final.json: {exc}")
+        else:
+            if isinstance(parsed_final, dict):
+                final_data = parsed_final
+            else:
+                add_issue("invalid final.json: expected a JSON object")
+    achieved_by = state.get("achieved_by")
+    if achieved_by == "final":
+        if not isinstance(final_data, dict) or final_data.get("passed") is not True:
+            add_issue("achieved_by final but final evaluation did not pass")
+    if achieved_by == "check":
+        target = _audit_number(success.get("target"))
+        if target is not None:
+            best_metric = best["metric"] if best is not None else None
+            if best_metric is None or not _reached(best_metric, target, direction):
+                add_issue(f"achieved_by check but best metric {best_metric} does not meet "
+                          f"target {target} ({direction})")
+    if achieved_by == "reviewer":
+        review_spec = spec.get("review") if isinstance(spec.get("review"), dict) else {}
+        if review_spec.get("allow_achieved") is not True:
+            add_issue("achieved_by reviewer but review.allow_achieved is false")
+    if state.get("achieved") is True and state.get("active") is True:
+        add_issue("goal is marked achieved while still active")
+
+    reviewer_cost_raw = state.get("reviewer_cost_usd")
+    if reviewer_cost_raw is not None:
+        reviewer_cost = _audit_number(reviewer_cost_raw)
+        if reviewer_cost is None or reviewer_cost < 0:
+            add_issue(f"reviewer_cost_usd must be a non-negative number, got {reviewer_cost_raw!r}")
+    reviews_raw = state.get("reviews")
+    if reviews_raw is not None:
+        reviews = _audit_int(reviews_raw)
+        if reviews is None or reviews < 0:
+            add_issue(f"reviews must be a non-negative integer, got {reviews_raw!r}")
+
+    result_best = ({"attempt": best["attempt"], "round": best["round"], "metric": best["metric"]}
+                   if best is not None else None)
+    result: dict[str, Any] = {
+        "ok": not issues, "mode": mode, "attempts": len(rows), "rounds": state_stops,
+        "best": result_best, "issues": issues, "frozen_changed": frozen_changed,
+        "ledger": str(ledger_path), "attempts_dir": str(attempts_dir),
+    }
+    if mode == "runner" and status:
+        result["status"] = {
+            "status": status.get("status"), "phase": status.get("phase"),
+            "message": status.get("message"),
+            "rounds": status.get("rounds") if isinstance(status.get("rounds"), dict) else None,
+            "no_progress_rounds": status.get("no_progress_rounds"),
+        }
+    return result
+
+
+def _report_path(state: dict[str, Any], session_dir: Path) -> Path:
+    if isinstance(state, dict) and state.get("version") == 2 and state.get("mode") == "runner":
+        cwd = _audit_cwd(state, Path(session_dir))
+        status_path = _audit_runner_path(state, cwd, "status_file", "research/status.json")
+        return status_path.parent / "report.md"
+    return _run_root(Path(session_dir)) / "report.md"
+
+
+def report_path(session_dir: Path) -> Path:
+    """Where report(write=True) writes the markdown report."""
+    return _report_path(read(Path(session_dir)), Path(session_dir))
+
+
+def _report_inline(value: Any, cap: int = 200) -> str:
+    if value is None:
+        return "-"
+    text = re.sub(r"\s+", " ", str(value)).strip()
+    if not text:
+        return "-"
+    if len(text) > cap:
+        text = text[:max(0, cap - 1)] + "…"
+    return text.replace("|", "\\|")
+
+
+def _report_status(state: dict[str, Any], mode: Any) -> str:
+    if state.get("achieved"):
+        label = "achieved"
+    elif state.get("active"):
+        label = "active"
+    elif mode == "legacy":
+        label = "paused"
+    elif state.get("stopped_reason"):
+        label = "stopped"
+    else:
+        label = "paused"
+    detail = None
+    if label == "achieved":
+        detail = state.get("achieved_by")
+    elif label == "stopped":
+        detail = state.get("stopped_reason")
+    elif label == "paused":
+        detail = state.get("paused_reason")
+    return label + (f" ({_report_inline(detail)})" if detail else "")
+
+
+def _report_spend(session_dir: Path, state: dict[str, Any], mode: Any) -> str:
+    reviewer = _audit_number(state.get("reviewer_cost_usd")) or 0.0
+    runner = state.get("runner") if isinstance(state.get("runner"), dict) else {}
+    spend = _spend_entry(runner.get("spend"))
+    runner_total = spend["delegates_usd"] + spend["orchestrator_usd"] + spend["reserved_usd"]
+    total = reviewer + runner_total
+    parts: list[str] = []
+    if mode == "runner":
+        parts.append(f"runner ${runner_total:.2f} (delegates ${spend['delegates_usd']:.2f}, "
+                     f"orchestrator ${spend['orchestrator_usd']:.2f}, "
+                     f"reserved ${spend['reserved_usd']:.2f})")
+    else:
+        model_cost = 0.0
+        try:
+            meta = session.info(Path(session_dir)).get("meta") or {}
+            if meta.get("cost_known", True):
+                cost = _audit_number(meta.get("cost_usd"))
+                if cost is not None:
+                    model_cost = max(0.0, cost - float(state.get("cost_start") or 0.0))
+        except Exception:  # noqa: BLE001 -- reporting must stay readable without session metadata
+            model_cost = 0.0
+        if model_cost > 0:
+            total += model_cost
+            parts.append(f"model ${model_cost:.2f}")
+    parts.append(f"reviewer ${reviewer:.2f}")
+    return f"${total:.2f} (" + "; ".join(parts) + ")"
+
+
+def _report_reviews(state: dict[str, Any]) -> str:
+    count = _audit_int(state.get("reviews"))
+    failures = _audit_int(state.get("reviewer_failures"))
+    history = state.get("review_history") if isinstance(state.get("review_history"), list) else []
+    last: dict[str, Any] | None = None
+    if history and isinstance(history[-1], dict):
+        last = history[-1]
+    if last is not None:
+        verdict = last.get("verdict") or last.get("applied") or "-"
+        reason = last.get("reason") or last.get("error") or ""
+        last_text = f"last {_report_inline(verdict)}" + (f": {_report_inline(reason)}" if reason else "")
+    elif state.get("last_review") or state.get("last_review_text"):
+        last_text = f"last {_report_inline(state.get('last_review') or '-')}"
+        if state.get("last_review_text"):
+            last_text += f": {_report_inline(state['last_review_text'])}"
+    else:
+        last_text = "no reviews"
+    created = _audit_number(state.get("created"))
+    elapsed = max(0.0, time.time() - created) if created is not None else 0.0
+    return (f"{count if count is not None else 0}, "
+            f"failures {failures if failures is not None else 0}, {last_text}; "
+            f"elapsed {_duration(elapsed)}")
+
+
+def report(session_dir: Path, *, write: bool = False) -> str:
+    """Render a markdown audit report for a goal session, optionally writing report.md."""
+    session_dir = Path(session_dir)
+    state = read(session_dir)
+    text = state.get("text") if isinstance(state, dict) else None
+    if not state or not isinstance(text, str) or not text.strip():
+        markdown = "# Goal report\n\nNo goal is set.\n"
+        if write:
+            _write_report_text(_report_path(state if isinstance(state, dict) else {}, session_dir), markdown)
+        return markdown
+
+    verification = verify(session_dir)
+    mode = verification.get("mode")
+    lines = [
+        "# Goal report",
+        "",
+        f"- **Objective:** {_report_inline(text)}",
+        f"- **Mode:** {_report_inline(mode)}",
+        f"- **Status:** {_report_status(state, mode)}",
+        f"- **Rounds:** {verification.get('rounds', 0)}",
+    ]
+    best = verification.get("best")
+    if not isinstance(best, dict):
+        state_best = state.get("best")
+        best = state_best if isinstance(state_best, dict) else None
+    if isinstance(best, dict):
+        lines.append(f"- **Best:** {_report_inline(best.get('metric'))} at round "
+                     f"{_report_inline(best.get('round'))} (attempt {_report_inline(best.get('attempt'))})")
+    else:
+        lines.append("- **Best:** none")
+    lines.append(f"- **Spend:** {_report_spend(session_dir, state, mode)}")
+    lines.append(f"- **Reviews:** {_report_reviews(state)}")
+    issues = verification.get("issues") if isinstance(verification.get("issues"), list) else []
+    if verification.get("ok"):
+        lines.append("- **Verification:** OK")
+    else:
+        lines.append(f"- **Verification:** {len(issues)} issue(s)")
+        for issue in issues:
+            lines.append(f"  - {_report_inline(issue)}")
+
+    rows: list[dict[str, Any]] = []
+    ledger_value = verification.get("ledger")
+    if mode in ("session", "runner") and isinstance(ledger_value, str) and ledger_value:
+        rows = _audit_read_ledger(Path(ledger_value), lambda _message: None)
+
+    lines.extend([
+        "",
+        "## Attempts",
+        "",
+        "| Attempt | Round | Decision | Valid | Metric | Delta | Duplicate of | Direction |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ])
+    limit = 200
+    for row in rows[:limit]:
+        valid_value = row.get("valid")
+        valid_text = ("true" if valid_value is True else
+                      "false" if valid_value is False else _report_inline(valid_value))
+        lines.append("| " + " | ".join([
+            _report_inline(row.get("attempt")),
+            _report_inline(row.get("round")),
+            _report_inline(row.get("decision")),
+            valid_text,
+            _report_inline(row.get("metric")),
+            _report_inline(row.get("delta")),
+            _report_inline(row.get("duplicate_of")),
+            _report_inline(row.get("direction")),
+        ]) + " |")
+    if len(rows) > limit:
+        lines.extend(["", f"_Truncated: showing the first {limit} of {len(rows)} attempts._"])
+    elif not rows:
+        lines.extend(["", "_No attempts recorded._"])
+    markdown = "\n".join(lines) + "\n"
+    if write:
+        _write_report_text(_report_path(state, session_dir), markdown)
+    return markdown
+
+
+def _write_report_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise

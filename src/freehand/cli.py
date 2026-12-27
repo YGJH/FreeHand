@@ -917,6 +917,29 @@ def cmd_goal(args: argparse.Namespace) -> int:
     d, problem, code = _goal_session(getattr(args, "session", None))
     if d is None:
         return startup_error(problem or "No session found.", code, as_json)
+    if action == "verify":
+        result = goal.verify(d)
+        if as_json:
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+        elif result.get("ok"):
+            print(f"OK (mode={result.get('mode')}, attempts={result.get('attempts')}, "
+                  f"rounds={result.get('rounds')})")
+        else:
+            for issue in result.get("issues") or ["Verification failed."]:
+                print(f"FAIL: {issue}")
+        return 0 if result.get("ok") else 1
+    if action == "report":
+        write = bool(getattr(args, "write", False))
+        text = goal.report(d, write=write)
+        path = goal.report_path(d)
+        if as_json:
+            print(json.dumps({"report": text, "verification": goal.verify(d),
+                              "path": str(path) if write else None}, ensure_ascii=False), flush=True)
+        else:
+            print(text, end="")
+            if write:
+                print(f"Wrote {path}", file=sys.stderr)
+        return 0
     if action == "resume":
         state = goal.status(d)
         if not state or not state.get("text"):
@@ -1884,6 +1907,9 @@ def main(argv: list[str] | None = None) -> int:
     goal_leaf("done", "mark the goal of a session done")
     goal_leaf("final", "run the final evaluation of a session's goal")
     goal_leaf("off", "clear the goal of a session")
+    goal_leaf("verify", "audit a goal's ledger, records, artifacts and gates offline")
+    rp = goal_leaf("report", "render a markdown audit report for a goal session")
+    rp.add_argument("--write", action="store_true", help="write report.md under the goal's run directory")
     commands = set(sub.choices)
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
     args = parse(parser, rest)
