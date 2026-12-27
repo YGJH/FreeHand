@@ -40,7 +40,7 @@ list back at any time.
 |---|---|---|
 | OpenAI Responses (default) | none | `freehand login` (ChatGPT plan), `freehand login openai` or `OPENAI_API_KEY` |
 | Anthropic Messages | `--provider anthropic` | `freehand login anthropic` or `ANTHROPIC_API_KEY` |
-| OpenAI-compatible Chat Completions | `--provider openai-chat --api-base <url> --api-key-env <VAR>` | the variable you name, or `freehand login --key-env <VAR>` |
+| OpenAI-compatible Chat Completions | `--provider openai-chat --api-base <url> --model <id> --api-key-env <VAR>` | the variable you name, or `freehand login --key-env <VAR>` |
 
 Claude subscriptions cannot be used; Claude models need an API key.
 
@@ -66,6 +66,7 @@ input and a footer with the model, context use and cost.
 | Enter | send; while the model works, the message is delivered at its next step |
 | ↑, ↓ | go through what you sent; past the newest, back to what you were typing |
 | ↑ on an empty input, while the model works | take back the last queued message before the model reads it |
+| F2 | answer a pending question without losing your draft; ↑/↓ select or type, Enter confirms, F3 skips, Esc returns |
 | Ctrl-R | search what you sent (also while the model works); the pick goes in the input |
 | Ctrl-F | find words in the conversation: Enter or `n` older, `N` newer, Esc closes |
 | Alt-↑, Alt-↓ (Ctrl-↑, Ctrl-↓) | go to your previous or next message in the conversation |
@@ -96,6 +97,8 @@ sharing.
 | `/goal` | set a persistent goal; keeps working until the configured goal reviewer says achieved (`/goal off` clears) |
 | `/context` | open the model's editable transcript in `$EDITOR` |
 | `/skills` | the skills this folder's sessions are told about |
+| `/add-dir` | add a folder to this project's `@` file completion (optional path argument) |
+| `/remove-dir` | remove an additional folder from this project's `@` file completion (optional path argument) |
 | `/diff` | what the files changed since your last message (`/diff all`: the whole session; `/diff PATH` for one) |
 | `/undo` | restore the files to before one of your messages, one turn at a time |
 | `/copy` | copy the model's last reply as Markdown; `/copy N` the Nth from the end, `/copy code` a code block |
@@ -120,6 +123,11 @@ the browser interface. The browser shows the goal's round, next review countdown
 terminal shows them with `/goal`. A `goal_cost_reminder_usd` setting gives a one-time notice when the goal's cost
 passes that amount, without stopping the goal. The reviewer also receives read-only workspace evidence: file list,
 git status/diff summary, and recent command exit codes and output.
+
+Additional folders are saved in your local Freehand settings for the selected project. The `@` picker inserts
+absolute paths for their files. Other projects have their own lists; the working directory and file preview and
+undo boundaries stay the same. In web and desktop, the project picker's **Additional folders…** menu also manages
+these folders.
 
 With `auto`, supported terminals notify Freehand when their appearance changes. Other terminals are detected at
 startup; run `/theme auto` again to request a fresh background reading. Explicit `light` and `dark` selections stay
@@ -150,11 +158,15 @@ description: Cut a release: bump the version, tag, build, publish.
 1. ...
 ```
 
-Freehand looks in `~/.freehand/skills/`, and in a folder you trust also in `.agents/skills/` and
-`.freehand/skills/` of the repository and of the current directory. The model is told each skill's name,
-description and path, and reads the file itself when a task matches; nothing of a skill is in the context until
-then. `freehand skills` (or `/skills`) lists what a session is told about. Without skills the first message is what
-it was. `/NAME` (a skill's name) asks the model to use that skill.
+The default profile looks in `~/.agents/skills/` (shared, read-only in Settings), then `~/.freehand/skills/`.
+If you set `FREEHAND_HOME` to a different directory, only `$FREEHAND_HOME/skills/` supplies personal skills.
+In a trusted folder Freehand also checks `.agents/skills/` and `.freehand/skills/` in the repository root and
+then the current directory. A later skill with the same name wins. Your home directory is not a project override.
+
+`freehand skills` (or `/skills`) lists available skills. `/NAME` asks the model to use one. Normally the model
+sees the name, description and path and reads the file when a task matches. Set `disable-model-invocation: true`
+in the header to keep a skill manual-only. If a header starts with `---` but does not close within 64 KiB,
+Freehand also keeps the skill manual-only.
 
 ### Your own commands
 
@@ -178,6 +190,26 @@ freehand mcp call files read_file '{"path": "todo.md"}'
 
 Servers are kept under `mcp_servers` in `~/.freehand/config.json`. `${NAME}` in `--env` and `--header` values is
 read from the environment at each call, so a token does not have to be in the file.
+
+A server that asks for OAuth (it answers `401` with a `WWW-Authenticate: Bearer resource_metadata=...` header) needs no
+header and no setup. Add it by its URL; the first call that gets the `401` opens your browser to sign in, and from then
+on Freehand keeps the sign-in going by itself:
+
+```bash
+freehand mcp add docs --url https://example.com/mcp
+freehand mcp tools docs           # first call: the browser opens (the link is printed too), then the tools are listed
+freehand mcp login docs           # the same sign-in on request, e.g. to switch accounts; `logout` forgets it
+```
+
+Freehand finds the server's authorization server (RFC 9728 and RFC 8414), registers a client there (RFC 7591), and
+signs in with the authorization code flow and PKCE through a loopback address. The tokens are kept in
+`~/.freehand/mcp-oauth.json` (readable by your account only) and the access token is sent as `Authorization: Bearer`.
+It is renewed from the refresh token before it expires, or once after a `401`, and calls that run at the same time
+share one renewal. If the server refuses the refresh token, the next call signs in again. The sign-in link is printed
+on standard error, so a command run by the model, or over SSH, shows it. `FREEHAND_MCP_AUTOLOGIN=0` turns the
+automatic sign-in off, leaving it to `freehand mcp login`. A server that does not allow registering a client takes
+`"oauth": {"client_id": "...", "client_secret": "${NAME}", "scope": "..."}` in its `mcp_servers` entry. An
+`Authorization` header of your own, as above, is used instead of a sign-in.
 
 A session whose first message is sent while servers are set up is told their names and the `tools` and `call`
 commands, nothing more. The model lists a server's tools when it wants them, so no tool description is in the
@@ -204,9 +236,9 @@ See also the [interface controls guide](web-ui.md) for previews, code wrapping a
 
 - **Conversations.** Use `+` beside **Conversations** to start without a project, or choose **No project** from
   **Work in** on the welcome page. The desktop app starts here when it has no saved selection; `freehand web` starts
-  a new conversation in the folder you launched it from (a new server launch does not restore an earlier browser
-  selection). No directory is created until you start a session. Each new session gets
-  `~/.freehand/workspaces/<session-id>/` as its working directory (`$FREEHAND_HOME/workspaces/` with a custom home).
+  a new conversation in the folder you launched it from instead of an earlier browser folder selection (the last
+  conversation is reopened when it still exists). No directory is created until you start a session. Each new
+  session gets `~/.freehand/workspaces/<session-id>/` as its working directory (`$FREEHAND_HOME/workspaces/` with a custom home).
   Its files persist across restarts. These sessions appear directly in **Conversations**, separate from
   **Projects**. The session menu's **Copy working directory** gives you the path. Forks share that directory, just as
   project sessions share a folder; deleting a conversation or running `freehand gc` does not delete these files.
@@ -261,8 +293,9 @@ See also the [interface controls guide](web-ui.md) for previews, code wrapping a
   from model configuration.
 - **Finding things.** ⌘K opens a switcher for sessions (including their contents), projects and existing interface
   actions; the shortcut button beside Settings opens it too. In the desktop app ⌘F finds
-  words in the conversation, opening folded work where they are (⌘G for the next). ⇧⌘O starts a new session in a
-  browser, which keeps ⌘N for itself.
+  your messages and final replies (⌘G for the next match). Choose **Include agent work** in the search scope
+  menu to also find intermediate updates, commands and output. If only the work matches, **Search agent work →**
+  switches scopes without retyping. ⇧⌘O starts a new session in a browser, which keeps ⌘N for itself.
 - **Settings.** General (how the model's thinking shows, the editor files open in, a notification when a reply is
   ready while you are elsewhere), Appearance (light or dark, type, density, language), Shortcuts, Models (sign in
   with ChatGPT or save an API key), Context, MCP servers (add, check, remove), Skills, Usage, Workspaces, Trash,
@@ -321,6 +354,12 @@ With `--json`, stdout carries one JSON object per line instead:
 | `compaction_start`, `compaction`, `compaction_failed` | token estimates, archive path or error | optional auto-compaction |
 | `retry` | `reason`, `status`, `wait_s`, `attempt` | a failed model call is tried again (its streamed text is sent again) |
 | `result` | `status`, `summary`, `session`, `model`, `usage` | last |
+
+An interrupted run ends with `status: interrupted` and exit code 130. For a startup failure after argument
+parsing, `result` has `status: error`, `summary` and `error_code` instead of model and usage fields. It includes
+`session` only if the stream started with a `session` event. Otherwise `result` is the only event. For example,
+`session_not_found` means no session matched, `session_not_unique` means several did, and `session_busy` means
+another process is using the session.
 
 `schema` is 1. It goes up when an event changes its meaning or loses a field; new events and new fields do not
 change it, so ignore what you do not know.
@@ -413,10 +452,23 @@ is off when the working directory is your home directory.
 | `~/.freehand/auth.json` | credentials (mode 0600): the ChatGPT sign-in and saved API keys |
 | `~/.freehand/config.json` | your settings: every key is in [config.md](config.md) |
 | `~/.freehand/AGENTS.md` | your own instructions for every session |
-| `~/.freehand/skills/` | your skills |
+| `~/.agents/skills/`, `~/.freehand/skills/` | your skills |
 | `~/.freehand/sessions/` | one directory per session: transcript, journal, call trace, its list of snapshots |
 | `~/.freehand/snapshots/` | one repository per folder worked in, holding the snapshots of all its sessions |
 | `~/.freehand/models.json` | cached model list and context windows |
+
+## Updates
+
+At the start of an interactive terminal session, at most once a day, Freehand asks PyPI in the background for the
+latest release. When there is a newer one, the next session opens with a line that says so:
+
+```
+Freehand 0.2.1 is available: freehand update
+```
+
+Nothing is installed until you run `freehand update`. `"update_check": false` in `~/.freehand/config.json`, or
+`FREEHAND_NO_UPDATE_CHECK=1`, turns the check and the line off. Headless runs (`freehand -p`) and source checkouts never
+check, and a repository cannot change the setting.
 
 ## Long commands and the prompt cache
 
@@ -454,6 +506,18 @@ real result is delivered back into the same turn and session and the model carri
 finishes before the handoff returns normally, with your message after its output. `"mid_tool_steering": false` in
 `config.json` turns this off; headless runs never use it. `"mid_turn_steering": false` turns off the live
 response steering above (`true` turns it on for a gateway that supports it); headless runs never use it.
+
+### Questions from the model
+
+In the terminal, browser and desktop app the model can call `request_user_input` with up to three questions.
+By default the tool returns immediately so independent work can continue. Answer above the message input, or
+press F2 in the terminal. Choose an option or type your own answer. The reply goes to the model like a steering
+message, or starts a new turn if it has already finished. With `wait: true` the tool instead waits for your answer
+or an explicit skip. A regular message never counts as an answer. No option is selected on your behalf.
+
+Pending questions survive switching conversations or reloading the browser while the same service is running.
+Stopping the turn dismisses them. Questions are not permission checks: commands still run without approval.
+Headless runs and ACP clients do not receive this tool.
 
 ### Local images in an edited transcript
 

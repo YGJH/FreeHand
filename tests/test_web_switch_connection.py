@@ -27,13 +27,17 @@ def services(client, monkeypatch):
 
 def open_groups(page):
     page.eval("closeMenus(); pickModelAndEffort()")
-    page.wait_for("!view.modelsLoading && document.querySelectorAll('.model-groups button').length >= 1")
+    page.wait_for("!view.modelsLoading && Boolean(document.querySelector('.picker-switch:not([hidden])'))")
 
 
 def choose_other(page, connection, model):
-    page.eval(f"[...document.querySelectorAll('.model-groups button')]"
-              f".find((b) => b.dataset.connection === {json.dumps(connection)} && b.title === {json.dumps(model)})"
-              f".click()")
+    page.eval("document.querySelector('.picker-switch').click()")
+    page.eval(f"[...document.querySelectorAll('.picker-item')]"
+              f".find((b) => b.dataset.connection === {json.dumps(connection)}).click()")
+    option = (f"[...document.querySelectorAll('.model-list button')].find((b) => "
+              f"b.dataset.connection === {json.dumps(connection)} && b.title === {json.dumps(model)})")
+    page.wait_for(f"Boolean({option})")
+    page.eval(f"{option}.click()")
     page.wait_for("Boolean(document.querySelector('dialog.switch-dialog[open]'))")
 
 

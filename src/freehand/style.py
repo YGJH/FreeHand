@@ -1,7 +1,8 @@
 """Colours for the terminal, shared by the scrollback (rich) and the input area (prompt_toolkit).
 
 Two palettes: dark (the default) and light. `"theme": "light"` in ~/.freehand/config.json (or /theme) picks one;
-without a setting the terminal is asked for its background colour (OSC 11), and COLORFGBG is the fallback.
+In auto mode the interactive prompt asks the terminal for its background colour (OSC 11), and COLORFGBG is
+the fallback until a report arrives.
 
 The roles follow the logo (logo/script-f-sunset), sparingly: its sunset spectrum is drawn once, on the f in the
 welcome; what a person acts on, the context bar and the working dot are violet; the shell's `$` and `!` are pink;
@@ -11,8 +12,6 @@ from __future__ import annotations
 
 import os
 import re
-import sys
-import time
 
 import rich._wrap
 from rich.style import Style
@@ -60,41 +59,11 @@ PALETTES: dict[str, dict[str, str]] = {
 }
 
 
-_asked: list[str | None] = []
-
-
-def ask_background(timeout: float = 0.2) -> str | None:
-    """Ask the terminal for its background colour (OSC 11): "dark", "light", or None when it does not answer."""
-    if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        return None
-    try:
-        import select
-        import termios
-        import tty
-        fd = sys.stdin.fileno()
-        old = termios.tcgetattr(fd)
-    except Exception:  # noqa: BLE001
-        return None
-    reply = b""
-    try:
-        tty.setcbreak(fd)
-        sys.stdout.write("\x1b]11;?\x1b\\")
-        sys.stdout.flush()
-        end = time.monotonic() + timeout
-        while time.monotonic() < end and not (reply.endswith(b"\x07") or reply.endswith(b"\x1b\\")):
-            if not select.select([fd], [], [], max(0.0, end - time.monotonic()))[0]:
-                break
-            reply += os.read(fd, 64)
-    except Exception:  # noqa: BLE001
-        return None
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
-    m = re.search(rb"rgb:[0-9a-fA-F]+/[0-9a-fA-F]+/[0-9a-fA-F]+", reply)
-    return background_theme(m.group().decode("ascii")) if m else None
+terminal_background: str | None = None
 
 
 def background_theme(reply: str) -> str | None:
-    """Decode an OSC 11 RGB reply, whether read at startup or through the interactive input parser."""
+    """Decode an OSC 11 RGB reply."""
     m = re.fullmatch(r"(?:\x1b\]11;)?rgb:([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})/([0-9a-fA-F]{1,4})"
                      r"(?:\x07|\x1b\\)?", reply)
     if not m:
@@ -107,13 +76,11 @@ THEMES = ("auto", *PALETTES)
 
 
 def detect(setting: str | None = None) -> str:
-    """The palette for *setting*: dark or light as named, else ("auto", or none) by the terminal's background."""
+    """Choose a palette without taking input away from a picker or prompt."""
     if setting in PALETTES:
         return str(setting)
-    if not _asked:
-        _asked.append(ask_background())
-    if _asked[0]:
-        return str(_asked[0])
+    if terminal_background is not None:
+        return terminal_background
     fgbg = os.environ.get("COLORFGBG", "")
     try:
         background = int(fgbg.split(";")[-1])

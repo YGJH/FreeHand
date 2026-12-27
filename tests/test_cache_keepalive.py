@@ -58,7 +58,10 @@ def test_a_long_command_keeps_the_cache_warm_with_the_last_request_and_no_reply(
 
 
 def test_no_keepalive_for_a_short_command_or_when_turned_off(tmp_path, monkeypatch):
-    srv, h = run(tmp_path, monkeypatch, [[tool_use("bash", 1, command="echo quick")], [text("done")]])
+    # Use the normal cache interval: shell startup alone can exceed the long-command fixture's 300 ms on CI.
+    srv, h = run(tmp_path, monkeypatch, [[tool_use("bash", 1, command="echo quick")], [text("done")]],
+                 cache_keepalive_s=240)
+    assert "quick" in json.dumps(transcript(h))
     assert srv.keepalives == [] and "cache_keepalives" not in meta(h)
     srv, h = run(tmp_path / "off", monkeypatch, [[tool_use("bash", 1, command="sleep 0.8")], [text("done")]],
                  cache_keepalive_s=0)
@@ -165,7 +168,7 @@ def test_default_interval_counts_generation_time(tmp_path, monkeypatch, age, exp
 
         def age_request(kind, data):
             if kind == "tool_start":
-                a._cache_t0 -= age
+                a._cache_t0 = time.monotonic() - age
 
         a.observer = age_request
         assert a.run() == 0
@@ -191,7 +194,9 @@ def test_stop_refreshing_as_soon_as_cost_limit_reached(tmp_path, monkeypatch):
 @pytest.mark.parametrize("end", ["timeout", "cancel", "exit"])
 def test_stalled_refresh_does_not_hold_up_command(tmp_path, monkeypatch, end):
     cmd = "sleep 0.7" if end == "exit" else "sleep 1.5; echo late"
-    srv = FakeAnthropic([[tool_use("bash", 1, command=cmd, timeout_s=1)], [text("done")]])
+    # Allow for cold Git Bash startup in the normal-exit case; a stuck refresh still fails the 3s bound.
+    timeout = 3 if end == "exit" else 1
+    srv = FakeAnthropic([[tool_use("bash", 1, command=cmd, timeout_s=timeout)], [text("done")]])
     h = claude(tmp_path, srv.url, monkeypatch, cache_keepalive_s=0.15)
     mod = load_runtime(h)
     agent = mod.Agent(h)

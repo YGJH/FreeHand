@@ -31,9 +31,11 @@ boundary around Freehand, and inside it every decision is the model's.
 - **Undo is a convenience, not a backup.** `/undo` restores files in the working directory from per-turn snapshots.
   Files your `.gitignore` excludes, files over 1 MB, dependency and cache folders (`node_modules`, `.venv`, ...),
   anything outside the working directory and anything sent over the network are not covered.
-- **Local files.** `~/.freehand` is private to you (mode 0700). Credentials (the sign-in and saved API keys) are
-  stored in `~/.freehand/auth.json` (mode 0600). Commands run as you, so they can read it too. Sessions in `~/.freehand/sessions/` are plain text and contain
-  everything the model saw, including any secret a command printed.
+- **Local files.** On macOS and Linux, Freehand uses mode `0700` for `~/.freehand` and `0600` for `auth.json`
+  (sign-in data and saved API keys). On [Windows](windows.md), access depends on the folder's permissions. If you
+  set `FREEHAND_HOME`, choose a private folder, not a shared location. Commands run as you and can read these files.
+  Sessions in `~/.freehand/sessions/` are plain text and contain everything the model saw, including any secret a
+  command printed.
 - **The browser interface is local.** `freehand web` listens on 127.0.0.1 and answers only requests that carry the
   token in the address it prints. For a fixed port that token is kept in `~/.freehand` (mode 0600) so the address
   keeps working after a restart. Whoever has that address while it runs can run commands as you.
@@ -49,8 +51,12 @@ boundary around Freehand, and inside it every decision is the model's.
   - in the web and desktop interfaces, public web links in replies load site favicons from Google's favicon service
     (`https://www.google.com/s2/favicons`, sent with `no-referrer`; private/internal hosts, IP addresses and major code
     hosts are never sent, and model brand icons are bundled locally);
-  - `freehand models --sync`, when you run it, reads `model_catalog_url` (default `https://models.dev/api.json`; set it
-    to `null` in `config.json` to disable);
+  - at most once a day when it starts, and when you run `freehand models --sync`, Freehand reads `model_catalog_url`
+    (default `https://models.dev/api.json`) for model prices and limits: a plain GET that carries nothing about you
+    or your sessions beyond the `freehand/<version>` user agent (set it to `null` in `config.json` to disable);
+  - an interactive terminal session asks PyPI (`https://pypi.org/pypi/freehand-ai/json`) for the latest release, at most
+    once a day (`"update_check": false` or `FREEHAND_NO_UPDATE_CHECK=1` turns it off; headless runs and source checkouts
+    never ask);
   - installed desktop releases check GitHub Releases for updates (disabled in development builds).
 - **Safety refusals stop the turn.** When a provider's safety classifier stops a response, nothing from that response
   is kept or run, and the request is not retried on another model.
