@@ -173,6 +173,33 @@ loop, and the reviewer (if configured) returns structured JSON advice (`continue
 `/goal resume` pause and continue from the ledger, `/goal done` marks the goal achieved, `/goal final` runs the
 final gate once, and `/goal off` clears the goal. Interrupting a turn pauses the goal instead of clearing it.
 
+**External runner supervision.** A spec may include a `runner` block so an external, detached process drives the
+rounds instead of the model:
+
+```json
+"runner": {
+  "command": "python research/runner.py",
+  "attach_only": false,
+  "status_file": "research/status.json",
+  "control_file": "research/control.json",
+  "pid_file": "research/runner.pid",
+  "log_file": "research/runner.log",
+  "poll_s": 10,
+  "stale_s": 300
+}
+```
+
+`command` is required and the paths are relative to the working directory, defaulting as shown. Freehand creates
+the control file (`{"version": 1, "revision": 0, "pause": false, "stop": false, "reason": null, "advice": []}`)
+and, unless `attach_only` is true, starts `command` detached with its output appended to `log_file` and writes its
+PID (and process group on POSIX) to `pid_file`. The runner writes progress to `status.json` (`status`, `phase`,
+`heartbeat_at`, `rounds`, `best`, `last_eval`, `no_progress_rounds`, `spend`, `message`, `achieved_by`, ...) and
+reads `pause` and `stop` from the control file. Headless `freehand goal run` and `resume` supervise the runner,
+polling every `poll_s` seconds, pausing when the heartbeat is older than `stale_s`, applying budgets, and ending
+on `achieved`, `paused`, `stopped`, `needs_human` or `error`. In the terminal and browser interfaces `/goal`
+refreshes runner status when shown, and `/goal pause`, `/goal resume` and `/goal off` update the control file
+without sending a model turn.
+
 **Headless goal runs.** `freehand goal run --spec PATH [--cwd DIR] [--json]` creates a headless session and runs the same loop to achieved, paused or stopped. `freehand goal resume SESSION`, `status [SESSION]`, `pause [SESSION]`, `done [SESSION]`, `final [SESSION]` and `off [SESSION]` inspect or control an existing session's goal. With `SESSION` omitted they use the latest session in the current directory. `--json` prints machine-readable events, and exit codes are 0 for achieved or completed, 2 for errors, 3 for a budget or stopped goal, 4 for a paused goal, and 130 for an interrupt. Model and effort flags apply to `run` and `resume`.
 
 Additional folders are saved in your local Freehand settings for the selected project. The `@` picker inserts

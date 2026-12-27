@@ -776,6 +776,68 @@ def _goal_session(wanted: str | None) -> tuple[Path | None, str | None, str]:
     return None, "No session in this directory.", "session_not_found"
 
 
+def _run_runner_supervisor(d: Path, as_json: bool, *, resumed: bool = False) -> int:
+    """Supervise an external runner for a headless runner-mode goal without making model calls."""
+    from freehand import __version__, goal, session, ui
+    last_key: list[Any] = [None]
+
+    def emit_goal(decision: dict[str, Any], state: dict[str, Any]) -> None:
+        action = str(decision.get("action") or "none")
+        message = str(decision.get("message") or "")
+        detail = str(decision.get("detail") or "")
+        shown = goal.present(goal.status(d), cost_usd=_goal_cost(d))
+        key = (action, message, detail, (shown or {}).get("rounds"), (shown or {}).get("runner_status"),
+               (shown or {}).get("paused_reason"), (shown or {}).get("stopped_reason"),
+               (shown or {}).get("achieved"))
+        if key == last_key[0]:
+            return
+        last_key[0] = key
+        if as_json:
+            print(json.dumps({"type": "goal", "status": action, "message": message, "detail": detail,
+                              "state": shown}, ensure_ascii=False), flush=True)
+        elif action != "continue":
+            if message:
+                print(message, file=sys.stderr)
+            if detail and detail != message:
+                print(detail, file=sys.stderr)
+        elif detail:
+            print(detail, file=sys.stderr)
+
+    if as_json:
+        print(json.dumps({"type": "session", "schema": ui.JSON_SCHEMA, "id": d.name, "path": str(d),
+                          "version": __version__, "resumed": resumed}, ensure_ascii=False), flush=True)
+    try:
+        decision = goal.supervise_runner(d, cost_usd=_goal_cost(d), on_tick=emit_goal)
+    except KeyboardInterrupt:
+        state = goal.status(d)
+        if state and state.get("active") and state.get("mode") == "runner":
+            goal.pause(d, reason="interrupted")
+        decision = {"action": "paused", "message": "Goal paused: interrupted.", "detail": "interrupted"}
+    action = str(decision.get("action") or "none")
+    if action == "achieved":
+        rc, status = 0, "achieved"
+    elif action == "paused":
+        rc, status = 4, "paused"
+    elif action == "stopped":
+        rc, status = 3, "stopped"
+    else:
+        rc, status = 0, "none"
+    summary = str(decision.get("message") or "")
+    shown = goal.present(goal.status(d), cost_usd=_goal_cost(d))
+    if not summary:
+        summary = goal.describe(shown).replace("\n", " · ") if shown else ""
+    meta = session.info(d).get("meta") or {}
+    usage = {k: int(meta.get(k) or 0) for k in ("model_calls", "tool_calls", "input_tokens",
+                                                "cached_tokens", "cache_write_tokens", "output_tokens")}
+    usage["cost_usd"] = float(meta.get("cost_usd") or 0.0)
+    if as_json:
+        print(json.dumps({"type": "result", "status": status, "summary": summary, "session": str(d),
+                          "goal": shown, "usage": usage}, ensure_ascii=False), flush=True)
+    elif summary:
+        print(summary, file=sys.stdout if rc == 0 else sys.stderr)
+    return rc
+
+
 def cmd_goal(args: argparse.Namespace) -> int:
     """Headless `freehand goal`: run, resume, inspect and control the spec-driven /goal loop."""
     from rich.console import Console
@@ -807,6 +869,8 @@ def cmd_goal(args: argparse.Namespace) -> int:
             shutil.rmtree(d, ignore_errors=True)
             shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
             return startup_error(str(exc), "invalid_goal_spec", as_json)
+        if state.get("mode") == "runner":
+            return _run_runner_supervisor(d, as_json, resumed=False)
         first = session.context_block(cwd, project=trusted) + goal.initial_message(state["text"], state) + "\n"
         (d / "task.md").write_text(first, encoding="utf-8")
         console = Console(stderr=True, highlight=False)
@@ -831,6 +895,13 @@ def cmd_goal(args: argparse.Namespace) -> int:
             else:
                 print(goal.describe(shown))
             return 0
+        if state.get("mode") == "runner":
+            if not state.get("active"):
+                resumed = goal.resume(d)
+                if resumed is None:
+                    return startup_error("No goal is set.", "no_goal", as_json)
+                state = resumed
+            return _run_runner_supervisor(d, as_json, resumed=True)
         if not state.get("active"):
             resumed = goal.resume(d)
             if resumed is None:
@@ -854,6 +925,9 @@ def cmd_goal(args: argparse.Namespace) -> int:
         state = goal.status(d)
         if not state or not state.get("text"):
             return startup_error("No goal is set.", "no_goal", as_json)
+        if state.get("mode") == "runner":
+            goal.sync_runner(d, cost_usd=_goal_cost(d))
+            state = goal.status(d) or state
         shown = goal.present(state, cost_usd=_goal_cost(d))
         if as_json:
             print(json.dumps(shown), flush=True)

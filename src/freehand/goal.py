@@ -35,6 +35,7 @@ BRIEF_MAX = 12000
 ARTIFACT_COPY_LIMIT = 20 * 1024 * 1024
 OUTPUT_TAIL = 2000
 REVIEW_HISTORY_MAX = 5
+DEFAULT_CONTROL = {"version": 1, "revision": 0, "pause": False, "stop": False, "reason": None, "advice": []}
 DEFAULT_DIRECTIONS = [
     "Measure or analyze the current best to find the main bottleneck.",
     "Change one meaningful component of the artifact to address that bottleneck.",
@@ -131,6 +132,12 @@ def start(session_dir: Path, text: str, *, cost_usd: float = 0.0) -> dict[str, A
 
 
 def stop(session_dir: Path) -> None:
+    state = read(session_dir)
+    if state and state.get("mode") == "runner":
+        try:
+            _write_control(session_dir, state, stop=True, reason="off")
+        except OSError:
+            pass
     try:
         state_path(session_dir).unlink()
     except FileNotFoundError:
@@ -384,8 +391,35 @@ def load_spec(path: str | Path, cwd: Path) -> dict[str, Any]:
         final = {"evaluate": f_eval, "metric_key": f_key, "direction": f_dir, "target": f_target,
                  "timeout_s": f_timeout}
 
+    runner_raw = raw.get("runner")
+    runner: dict[str, Any] | None = None
+    if runner_raw is not None:
+        if not isinstance(runner_raw, dict):
+            raise GoalError("runner must be an object.")
+        r_command = _string(runner_raw.get("command"), "runner.command")
+        assert r_command is not None
+        attach_only = runner_raw.get("attach_only", False)
+        if not isinstance(attach_only, bool):
+            raise GoalError("runner.attach_only must be true or false.")
+        status_file = _relative_path(runner_raw.get("status_file", "research/status.json"), cwd,
+                                     "runner.status_file")
+        control_file = _relative_path(runner_raw.get("control_file", "research/control.json"), cwd,
+                                      "runner.control_file")
+        pid_file = _relative_path(runner_raw.get("pid_file", "research/runner.pid"), cwd, "runner.pid_file")
+        log_file = _relative_path(runner_raw.get("log_file", "research/runner.log"), cwd, "runner.log_file")
+        poll_s = _number(runner_raw.get("poll_s", 10), "runner.poll_s")
+        stale_s = _number(runner_raw.get("stale_s", 300), "runner.stale_s")
+        if poll_s <= 0:
+            raise GoalError("runner.poll_s must be > 0.")
+        if stale_s <= 0:
+            raise GoalError("runner.stale_s must be > 0.")
+        runner = {"command": r_command, "attach_only": attach_only, "status_file": status_file,
+                  "control_file": control_file, "pid_file": pid_file, "log_file": log_file,
+                  "poll_s": poll_s, "stale_s": stale_s}
+
     return {"version": 2, "objective": objective, "brief": brief, "success": success,
-            "budget": budget, "review": review, "directions": directions, "final": final}
+            "budget": budget, "review": review, "directions": directions, "final": final,
+            "runner": runner}
 
 
 def _sha256_file(path: Path) -> str:
@@ -664,6 +698,11 @@ def _evaluate(state: dict[str, Any], cwd: Path, attempt_dir: Path, *,
     return finish()
 
 
+def evaluate_spec(spec: dict[str, Any], cwd: Path | str, attempt_dir: Path | str) -> dict[str, Any]:
+    """Evaluate one attempt with a normalized spec snapshot, for external orchestrators."""
+    return _evaluate({"spec": spec}, Path(cwd).resolve(), Path(attempt_dir))
+
+
 # ---- attempts, ledger, selection -------------------------------------------------------------------------------
 
 def _record_ledger(session_dir: Path, record: dict[str, Any]) -> None:
@@ -790,6 +829,8 @@ def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
         except OSError as exc:
             raise GoalError(f"Cannot read frozen file {rel}: {exc}") from None
     now = time.time()
+    if spec.get("runner"):
+        return _start_runner(session_dir, spec, spec_path, cwd, brief, frozen, now, cost_usd)
     state: dict[str, Any] = {
         "version": 2, "text": spec["objective"], "spec": spec, "spec_hash": _spec_hash(spec),
         "spec_path": str(spec_path), "brief": brief, "frozen": frozen, "cwd": str(cwd),
@@ -818,13 +859,346 @@ def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
     return state
 
 
+# ---- external runner supervision -------------------------------------------------------------------------------
+
+def _default_control() -> dict[str, Any]:
+    return {"version": 1, "revision": 0, "pause": False, "stop": False, "reason": None, "advice": []}
+
+
+def _runner_cwd(state: dict[str, Any]) -> Path:
+    return Path(str(state.get("cwd") or "."))
+
+
+def _runner_file(state: dict[str, Any], key: str) -> Path:
+    runner = state.get("runner") or {}
+    return _runner_cwd(state) / str(runner.get(key) or "")
+
+
+def _spend_entry(raw: Any) -> dict[str, Any]:
+    data = raw if isinstance(raw, dict) else {}
+
+    def amount(key: str) -> float:
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0.0
+        number = float(value)
+        return number if math.isfinite(number) and number >= 0 else 0.0
+
+    return {"delegates_usd": amount("delegates_usd"), "orchestrator_usd": amount("orchestrator_usd"),
+            "reserved_usd": amount("reserved_usd"), "unknown_cost": data.get("unknown_cost") is True}
+
+
+def _runner_cost(state: dict[str, Any]) -> float:
+    spend = _spend_entry((state.get("runner") or {}).get("spend"))
+    return spend["delegates_usd"] + spend["orchestrator_usd"] + spend["reserved_usd"]
+
+
+def _read_control(state: dict[str, Any]) -> dict[str, Any]:
+    control = _default_control()
+    try:
+        data = json.loads(_runner_file(state, "control_file").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return control
+    if isinstance(data, dict):
+        control.update(data)
+    return control
+
+
+def _ensure_control(state: dict[str, Any]) -> None:
+    path = _runner_file(state, "control_file")
+    if not path.exists():
+        session._atomic_write_json(path, _default_control())
+
+
+def _write_control(session_dir: Path, state: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    """Atomically update the runner control file, bumping its revision and keeping its fields."""
+    control = _read_control(state)
+    control.update(changes)
+    try:
+        control["revision"] = int(control.get("revision") or 0) + 1
+    except (TypeError, ValueError):
+        control["revision"] = 1
+    control.setdefault("version", 1)
+    session._atomic_write_json(_runner_file(state, "control_file"), control)
+    return control
+
+
+def _start_runner(session_dir: Path, spec: dict[str, Any], spec_path: str | Path, cwd: Path,
+                  brief: str, frozen: dict[str, str], now: float, cost_usd: float) -> dict[str, Any]:
+    runner_spec = spec["runner"]
+    runner: dict[str, Any] = dict(runner_spec)
+    runner.update({"pid": None, "pgid": None, "started_at": now, "heartbeat_at": None,
+                   "status": "starting", "phase": None, "spend": _spend_entry(None),
+                   "message": None, "last_error": None, "rounds": None})
+    state: dict[str, Any] = {
+        "version": 2, "mode": "runner", "text": spec["objective"], "spec": spec,
+        "spec_hash": _spec_hash(spec), "spec_path": str(spec_path), "brief": brief, "frozen": frozen,
+        "cwd": str(cwd), "active": True, "achieved": False, "created": now,
+        "cost_start": float(cost_usd or 0.0), "reviewer_cost_usd": 0.0, "stops": 0, "reviews": 0,
+        "paused_reason": None, "stopped_reason": None, "achieved_by": None, "best": None,
+        "baseline": None, "last_eval": None, "no_progress_rounds": 0, "last_review_round": 0,
+        "review_history": [], "reviewer_failures": 0, "advice": None, "final": None, "runner": runner,
+    }
+    _reset_run_dir(session_dir)
+    if runner_spec.get("attach_only"):
+        _ensure_control(state)
+        runner["status"] = "attached"
+        try:
+            recorded = json.loads(_runner_file(state, "pid_file").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            recorded = None
+        if isinstance(recorded, dict):
+            pid = recorded.get("pid")
+            if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                runner["pid"] = pid
+            pgid = recorded.get("pgid")
+            if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 0:
+                runner["pgid"] = pgid
+    else:
+        session._atomic_write_json(_runner_file(state, "control_file"), _default_control())
+        log_path = _runner_file(state, "log_file")
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        kwargs: dict[str, Any] = {"shell": True, "cwd": str(cwd), "stdin": subprocess.DEVNULL,
+                                  "stderr": subprocess.STDOUT}
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
+        try:
+            with open(log_path, "ab") as log:
+                kwargs["stdout"] = log
+                proc = subprocess.Popen(str(runner_spec["command"]), **kwargs)
+        except OSError as exc:
+            raise GoalError(f"Cannot start runner: {exc}") from None
+        started_at = time.time()
+        pgid = None
+        if os.name != "nt":
+            try:
+                pgid = os.getpgid(proc.pid)
+            except OSError:
+                pgid = proc.pid
+        runner["pid"] = proc.pid
+        runner["pgid"] = pgid
+        runner["started_at"] = started_at
+        record: dict[str, Any] = {"pid": proc.pid, "started_at": started_at}
+        if pgid is not None:
+            record["pgid"] = pgid
+        session._atomic_write_json(_runner_file(state, "pid_file"), record)
+    write(session_dir, state)
+    return state
+
+
+def _status_heartbeat(status: dict[str, Any], path: Path, now: float) -> float:
+    for key in ("heartbeat_at", "updated_at"):
+        value = status.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+            return float(value)
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return now
+
+
+def _runner_finish(session_dir: Path, state: dict[str, Any], action: str, reason: str | None,
+                   message: str, detail: str, *, control: dict[str, Any] | None = None) -> dict[str, Any]:
+    state["active"] = False
+    if action == "achieved":
+        state["achieved"] = True
+        state["achieved_by"] = str((state.get("runner") or {}).get("achieved_by") or "runner")
+    elif action == "paused":
+        state["achieved"] = False
+        state["paused_reason"] = reason
+    else:
+        state["achieved"] = False
+        state["stopped_reason"] = reason
+    if control:
+        try:
+            _write_control(session_dir, state, **control)
+        except OSError:
+            pass
+    write(session_dir, state)
+    return {"action": action, "message": message, "detail": detail}
+
+
+def _inactive_decision(state: dict[str, Any], action: str) -> dict[str, Any]:
+    if action == "achieved":
+        return {"action": "achieved", "message": ACHIEVED}
+    if action == "paused":
+        reason = str(state.get("paused_reason") or "paused")
+        return {"action": "paused", "message": f"Goal paused: {reason}", "detail": reason}
+    if action == "stopped":
+        reason = str(state.get("stopped_reason") or "stopped")
+        return {"action": "stopped", "message": f"Goal stopped: {reason}", "detail": reason}
+    return {"action": "none"}
+
+
+def sync_runner(session_dir: Path, settings: dict[str, Any] | None = None,
+                cost_usd: float | None = None) -> dict[str, Any]:
+    """Apply a runner's status file to the goal state and enforce heartbeat and budget rules."""
+    state = read(session_dir)
+    if not state or not state.get("active") or state.get("mode") != "runner":
+        return {"action": "none"}
+    runner = state.setdefault("runner", {})
+    status_path = _runner_file(state, "status_file")
+    now = time.time()
+    started_at = float(runner.get("started_at") or state.get("created") or now)
+    stale_s = float(runner.get("stale_s") or 300)
+    detail = ""
+    status: dict[str, Any] = {}
+    try:
+        parsed = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict):
+        status = parsed
+    if not status:
+        if now - started_at > stale_s:
+            return _runner_finish(
+                session_dir, state, "paused", "runner_stale", "Goal paused: runner is stale.",
+                "runner status missing or invalid",
+                control={"pause": True, "stop": True, "reason": "runner_stale"})
+        detail = "Runner status not available yet."
+    else:
+        heartbeat = _status_heartbeat(status, status_path, now)
+        if now - heartbeat > stale_s:
+            return _runner_finish(
+                session_dir, state, "paused", "runner_stale", "Goal paused: runner heartbeat is stale.",
+                "runner heartbeat is stale",
+                control={"pause": True, "stop": True, "reason": "runner_stale"})
+        runner["heartbeat_at"] = heartbeat
+        runner["status"] = str(status.get("status") or "running")
+        if status.get("phase") is not None:
+            runner["phase"] = status.get("phase")
+        if status.get("message") is not None:
+            runner["message"] = status.get("message")
+        for key in ("last_error", "ledger_file", "achieved_by", "active_children"):
+            if key in status:
+                runner[key] = status.get(key)
+        rounds = status.get("rounds")
+        if isinstance(rounds, dict):
+            runner["rounds"] = rounds
+        completed: int | None = None
+        if isinstance(rounds, dict):
+            value = rounds.get("attempts_completed")
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                completed = value
+        if completed is None:
+            for key in ("stops", "round"):
+                value = status.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    completed = value
+                    break
+        if completed is not None:
+            state["stops"] = int(completed)
+        if "best" in status:
+            best = status.get("best")
+            state["best"] = best if isinstance(best, dict) else None
+        if "last_eval" in status:
+            last_eval = status.get("last_eval")
+            state["last_eval"] = last_eval if isinstance(last_eval, dict) else None
+        if "no_progress_rounds" in status:
+            value = status.get("no_progress_rounds")
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                state["no_progress_rounds"] = value
+        if "spend" in status:
+            runner["spend"] = _spend_entry(status.get("spend"))
+    status_value = str(status.get("status") or "").lower()
+    message = str(status.get("message") or "").strip()
+    if status_value == "achieved":
+        return _runner_finish(session_dir, state, "achieved", None, message or ACHIEVED,
+                              message or "Goal runner reported achievement.")
+    if status_value == "needs_human":
+        reason = "needs_human: " + (message or "runner requested human input")
+        return _runner_finish(session_dir, state, "paused", reason, "Goal paused: " + reason, reason)
+    if status_value == "paused":
+        reason = message or "runner_paused"
+        return _runner_finish(session_dir, state, "paused", reason, "Goal paused: " + reason, reason)
+    if status_value in ("stopping", "stopped"):
+        reason = message or str(status.get("reason") or "").strip() or "runner_stopped"
+        return _runner_finish(session_dir, state, "stopped", reason, "Goal stopped: " + reason, reason)
+    if status_value == "error":
+        reason_text = message or str(status.get("last_error") or "").strip() or "unknown error"
+        reason = "runner_error: " + reason_text
+        return _runner_finish(session_dir, state, "stopped", reason, "Goal stopped: " + reason,
+                              reason_text)
+    budget = (state.get("spec") or {}).get("budget") or {}
+    spend = _spend_entry(runner.get("spend"))
+    if spend.get("unknown_cost") and budget.get("max_cost_usd") is not None:
+        return _runner_finish(
+            session_dir, state, "paused", "cost_unknown",
+            "Goal paused: runner cost is unknown and a cost budget is set.", "runner reported unknown_cost",
+            control={"pause": True, "stop": True, "reason": "cost_unknown"})
+    decision = _budget_decision(state, cost_usd)
+    if decision is not None:
+        kind, reason_code, budget_message = decision
+        if kind in ("paused", "stopped"):
+            control = ({"pause": True, "reason": reason_code} if kind == "paused"
+                       else {"stop": True, "reason": reason_code})
+            return _runner_finish(session_dir, state, kind, reason_code, budget_message, budget_message,
+                                  control=control)
+        if kind == "warn":
+            detail = (detail + "\n" + budget_message).strip() if detail else budget_message
+    write(session_dir, state)
+    result: dict[str, Any] = {"action": "continue"}
+    if detail:
+        result["detail"] = detail
+    return result
+
+
+def supervise_runner(session_dir: Path, *, settings: dict[str, Any] | None = None,
+                     cost_usd: float | None = None,
+                     on_tick: Callable[[dict[str, Any], dict[str, Any]], None] | None = None
+                     ) -> dict[str, Any]:
+    """Poll and sync an external runner until it reaches a terminal state or the user interrupts."""
+    while True:
+        try:
+            state = read(session_dir)
+            if not state or not state.get("text") or state.get("mode") != "runner":
+                return {"action": "none"}
+            if not state.get("active"):
+                action = ("achieved" if state.get("achieved") else
+                          "paused" if state.get("paused_reason") else
+                          "stopped" if state.get("stopped_reason") else "none")
+                decision = _inactive_decision(state, action)
+                if action != "none" and on_tick is not None:
+                    on_tick(decision, state)
+                return decision
+            decision = sync_runner(session_dir, settings=settings, cost_usd=cost_usd)
+            state = read(session_dir) or state
+            if on_tick is not None:
+                on_tick(decision, state)
+            if decision.get("action") != "continue":
+                return decision
+            poll_s = float(((state.get("runner") or {}).get("poll_s")) or 10)
+            time.sleep(max(0.001, poll_s))
+        except KeyboardInterrupt:
+            state = read(session_dir)
+            if state and state.get("mode") == "runner" and state.get("active"):
+                try:
+                    _write_control(session_dir, state, pause=True, reason="interrupted")
+                except OSError:
+                    pass
+                state["active"] = False
+                state["paused_reason"] = "interrupted"
+                write(session_dir, state)
+                decision = {"action": "paused", "message": "Goal paused: interrupted.",
+                            "detail": "interrupted"}
+                if on_tick is not None:
+                    on_tick(decision, state)
+                return decision
+            if state and state.get("achieved"):
+                return {"action": "achieved", "message": ACHIEVED}
+            return {"action": "none"}
+
+
 # ---- budget, final evaluation, reviewer v2 ---------------------------------------------------------------------
 
 def _spent(state: dict[str, Any], cost_usd: float | None) -> float | None:
     reviewer_cost = float(state.get("reviewer_cost_usd") or 0.0)
+    runner_cost = _runner_cost(state)
     if cost_usd is None:
+        if state.get("mode") == "runner":
+            return runner_cost + reviewer_cost
         return None
-    return max(0.0, float(cost_usd) - float(state.get("cost_start") or 0.0)) + reviewer_cost
+    return max(0.0, float(cost_usd) - float(state.get("cost_start") or 0.0)) + reviewer_cost + runner_cost
 
 
 def _budget_parts(budget: dict[str, Any]) -> list[str]:
@@ -1266,6 +1640,8 @@ def pause(session_dir: Path, reason: str = "user_paused") -> dict[str, Any] | No
     state = read(session_dir)
     if not state or not state.get("text"):
         return None
+    if state.get("mode") == "runner":
+        _write_control(session_dir, state, pause=True, reason=reason)
     state["active"] = False
     state["paused_reason"] = reason
     write(session_dir, state)
@@ -1278,6 +1654,8 @@ def resume(session_dir: Path) -> dict[str, Any] | None:
         return None
     if state.get("achieved"):
         return state
+    if state.get("mode") == "runner":
+        _write_control(session_dir, state, pause=False, reason=None)
     state["active"] = True
     state["paused_reason"] = None
     state["stopped_reason"] = None
@@ -1289,6 +1667,11 @@ def mark_done(session_dir: Path) -> dict[str, Any] | None:
     state = read(session_dir)
     if not state or not state.get("text"):
         return None
+    if state.get("mode") == "runner":
+        try:
+            _write_control(session_dir, state, stop=True, reason="done")
+        except OSError:
+            pass
     state["active"] = False
     state["achieved"] = True
     state["achieved_by"] = "human"
@@ -1340,10 +1723,9 @@ def present(state: dict[str, Any] | None, *, cost_usd: float | None = None,
     created = state.get("created")
     current = time.time() if now is None else now
     out["elapsed_s"] = max(0.0, current - float(created)) if created else 0.0
-    if cost_usd is not None:
-        reviewer_cost = float(state.get("reviewer_cost_usd") or 0.0)
-        out["cost_usd"] = round(
-            max(0.0, float(cost_usd) - float(state.get("cost_start") or 0.0)) + reviewer_cost, 6)
+    spent = _spent(state, cost_usd)
+    if spent is not None:
+        out["cost_usd"] = round(spent, 6)
     if state.get("version") == 2:
         best = state.get("best") or {}
         last = state.get("last_eval") or {}
@@ -1354,6 +1736,14 @@ def present(state: dict[str, Any] | None, *, cost_usd: float | None = None,
         out["stopped_reason"] = state.get("stopped_reason")
         out["achieved_by"] = state.get("achieved_by")
         out["no_progress_rounds"] = int(state.get("no_progress_rounds") or 0)
+    if state.get("version") == 2 and state.get("mode") == "runner":
+        runner = state.get("runner") or {}
+        out["mode"] = "runner"
+        out["runner_status"] = runner.get("status")
+        out["runner_spend"] = _spend_entry(runner.get("spend"))
+        out["runner_pid"] = runner.get("pid")
+        out["heartbeat_at"] = runner.get("heartbeat_at")
+        out["phase"] = runner.get("phase")
     return out
 
 
@@ -1368,6 +1758,11 @@ def describe(state: dict[str, Any] | None) -> str:
                 extra.append(f"best {best['metric']}")
             if state.get("achieved_by"):
                 extra.append(str(state["achieved_by"]))
+            if state.get("mode") == "runner":
+                runner = state.get("runner") or {}
+                if runner.get("status"):
+                    extra.append(f"runner {runner['status']}")
+                extra.append(f"spend ${_runner_cost(state):.2f}")
         if state.get("cost_usd") is not None:
             extra.append(f"${float(state['cost_usd']):.2f}")
         if state.get("elapsed_s") is not None:
@@ -1381,6 +1776,9 @@ def describe(state: dict[str, Any] | None) -> str:
     else:
         status = "paused"
     parts = [status, f"round {state.get('rounds', state.get('stops', 0))}"]
+    if state.get("version") == 2 and state.get("mode") == "runner":
+        runner = state.get("runner") or {}
+        parts.append(f"runner {runner.get('status') or 'unknown'}")
     if state.get("version") == 2:
         best = state.get("best") or {}
         if best.get("metric") is not None:
@@ -1388,6 +1786,9 @@ def describe(state: dict[str, Any] | None) -> str:
         last = state.get("last_eval") or {}
         if last.get("metric") is not None:
             parts.append(f"last {last['metric']}")
+    if state.get("version") == 2 and state.get("mode") == "runner":
+        parts.append(f"spend ${_runner_cost(state):.2f}")
+    if state.get("version") == 2:
         if not state.get("active"):
             reason = state.get("stopped_reason") or state.get("paused_reason")
             if reason:
@@ -1405,8 +1806,6 @@ def describe(state: dict[str, Any] | None) -> str:
 def cost_reminder(session_dir: Path, cost_usd: float | None,
                   settings: dict[str, Any] | None = None) -> str | None:
     """A one-time soft reminder when this goal's cost passes goal_cost_reminder_usd. It never stops anything."""
-    if cost_usd is None:
-        return None
     settings = session.load_settings() if settings is None else settings
     raw = settings.get("goal_cost_reminder_usd")
     if raw is None or isinstance(raw, bool):
@@ -1420,8 +1819,11 @@ def cost_reminder(session_dir: Path, cost_usd: float | None,
     state = read(session_dir)
     if not state or not state.get("active") or state.get("cost_reminder_sent"):
         return None
-    spent = (max(0.0, float(cost_usd) - float(state.get("cost_start") or 0.0))
-             + float(state.get("reviewer_cost_usd") or 0.0))
+    if cost_usd is None and state.get("mode") != "runner":
+        return None
+    spent = _spent(state, cost_usd)
+    if spent is None:
+        return None
     if spent < threshold:
         return None
     state["cost_reminder_sent"] = True
@@ -1914,6 +2316,8 @@ def advance(session_dir: Path, on_review: Callable[[], None] | None = None,
     """After a normal stop: evaluate the round, decide, and return what the interface should do next."""
     state = read(session_dir)
     if not state or not state.get("active"):
+        return {"action": "none"}
+    if state.get("mode") == "runner":
         return {"action": "none"}
     if state.get("version") != 2:
         return _advance_legacy(session_dir, on_review, settings)

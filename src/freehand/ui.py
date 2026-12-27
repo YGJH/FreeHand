@@ -2782,7 +2782,17 @@ class Interactive:
                 goal.stop(self.dir)
                 self.say("Goal cleared.", "dim")
             elif action == "show":
-                self.say(goal.describe(goal.present(goal.status(self.dir), cost_usd=cost)))
+                state = goal.status(self.dir)
+                if state and state.get("mode") == "runner":
+                    decision = goal.sync_runner(self.dir, cost_usd=cost)
+                    if decision.get("action") in ("achieved", "paused", "stopped"):
+                        self.say(str(decision.get("message") or f"Goal {decision['action']}."),
+                                 "ok" if decision["action"] == "achieved" else "warn")
+                        detail = decision.get("detail")
+                        if detail and detail != decision.get("message"):
+                            self.say(str(detail), "dim")
+                    state = goal.status(self.dir)
+                self.say(goal.describe(goal.present(state, cost_usd=cost)))
             elif action == "pause":
                 state = goal.pause(self.dir)
                 if state is None:
@@ -2796,6 +2806,9 @@ class Interactive:
                     self.say("No goal is set.", "err")
                 elif state.get("achieved"):
                     self.say("The goal is already achieved.", "dim")
+                elif state.get("mode") == "runner":
+                    self.say("Goal resumed.")
+                    self.refresh()
                 else:
                     message = goal.continuation(state)
                     self.say("Goal resumed.")
@@ -2822,15 +2835,26 @@ class Interactive:
                         self.say(str(result["detail"]), "dim")
                     self.refresh()
             elif action == "spec":
-                problem = session.credentials_problem(self.agent.cfg)
-                if problem:
-                    self.say(problem, "err")
-                    return None
+                is_runner = False
+                try:
+                    is_runner = bool(goal.load_spec(command["path"], self.cwd).get("runner"))
+                except goal.GoalError:
+                    pass
+                if not is_runner:
+                    problem = session.credentials_problem(self.agent.cfg)
+                    if problem:
+                        self.say(problem, "err")
+                        return None
                 try:
                     state = goal.start_spec(self.dir, command["path"], cwd=self.cwd,
                                             cost_usd=self.agent.meta.get("cost_usd") or 0.0)
                 except goal.GoalError as exc:
                     self.say(str(exc), "err")
+                    return None
+                if state.get("mode") == "runner":
+                    attached = bool((state.get("runner") or {}).get("attach_only"))
+                    self.say("Goal runner attached." if attached else "Goal runner started.")
+                    self.refresh()
                     return None
                 message = goal.initial_message(str(state.get("text") or ""), state)
                 self.say(f"Goal set: {state.get('text')}")

@@ -843,6 +843,13 @@ class Controller:
             self.emit({"type": "goal", "status": "cleared", "message": "Goal cleared", "state": state})
             return {"ok": True, "goal": None, "state": state}
         if action == "show":
+            raw = goal.status(self.dir)
+            if raw and raw.get("mode") == "runner":
+                decision = goal.sync_runner(self.dir, cost_usd=cost)
+                if decision.get("action") in ("achieved", "paused", "stopped"):
+                    self.emit({"type": "goal", "status": decision["action"],
+                               "message": decision.get("message") or f"Goal {decision['action']}.",
+                               "state": self.state()})
             return {"goal": goal.present(goal.status(self.dir), cost_usd=cost), "state": self.state()}
         if action == "pause":
             state_raw = goal.pause(self.dir)
@@ -861,6 +868,11 @@ class Controller:
             if state_raw.get("achieved"):
                 return {"ok": True, "goal": self.state().get("goal"), "state": self.state(),
                         "message": "The goal is already achieved."}
+            if state_raw.get("mode") == "runner":
+                self.emit({"type": "goal", "status": "resumed", "message": "Goal resumed.",
+                           "state": self.state()})
+                return {"ok": True, "goal": self.state().get("goal"), "state": self.state(),
+                        "message": "Goal resumed."}
             try:
                 result = self.send(goal.continuation(state_raw), [], mode="steer")
             except Exception:
@@ -893,9 +905,16 @@ class Controller:
                     "final": result.get("final"), "goal": self.state().get("goal"), "state": self.state()}
         if self.busy:
             raise ControlError("Wait for the current turn to finish before setting a new goal.")
-        problem = session.credentials_problem(self.agent.cfg)
-        if problem:
-            raise ControlError(problem)
+        is_runner = False
+        if action == "spec":
+            try:
+                is_runner = bool(goal.load_spec(command["path"], self.cwd).get("runner"))
+            except goal.GoalError:
+                pass
+        if not is_runner:
+            problem = session.credentials_problem(self.agent.cfg)
+            if problem:
+                raise ControlError(problem)
         if action == "spec":
             try:
                 state_raw = goal.start_spec(self.dir, command["path"], cwd=self.cwd,
@@ -903,6 +922,13 @@ class Controller:
             except goal.GoalError as exc:
                 raise ControlError(str(exc)) from None
             objective = str(state_raw.get("text") or "")
+            if state_raw.get("mode") == "runner":
+                attached = bool((state_raw.get("runner") or {}).get("attach_only"))
+                message = "Goal runner attached." if attached else "Goal runner started."
+                state = self.state()
+                self.emit({"type": "goal", "status": "set", "message": message, "state": state})
+                return {"ok": True, "result": "started", "message": message, "goal": state.get("goal"),
+                        "state": state}
             try:
                 result = self.send(goal.initial_message(objective, state_raw), [], mode="steer")
             except Exception:
