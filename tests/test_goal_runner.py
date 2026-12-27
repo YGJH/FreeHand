@@ -193,6 +193,7 @@ def test_new_runner_start_resets_stale_stop_control(tmp_path):
     control.parent.mkdir(parents=True)
     control.write_text(json.dumps({"version": 1, "revision": 9, "pause": True, "stop": True,
                                    "reason": "off", "advice": []}), encoding="utf-8")
+    _status(project, status="achieved", message="stale result")
     _write_spec(project, _runner_spec(_write_script(project, "runner.py",
                                                     "import time\ntime.sleep(0.2)\n")),
                 "runner-spec.json")
@@ -200,6 +201,7 @@ def test_new_runner_start_resets_stale_stop_control(tmp_path):
     goal.start_spec(d, project / "runner-spec.json", cwd=project)
     assert _control(project) == {"version": 1, "revision": 0, "pause": False, "stop": False,
                                  "reason": None, "advice": []}
+    assert not (project / "research" / "status.json").exists()
 
 
 def test_start_spec_attach_only_does_not_launch_and_reads_pid_file(tmp_path):

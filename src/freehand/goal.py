@@ -956,6 +956,10 @@ def _start_runner(session_dir: Path, spec: dict[str, Any], spec_path: str | Path
                 runner["pgid"] = pgid
     else:
         session._atomic_write_json(_runner_file(state, "control_file"), _default_control())
+        try:
+            _runner_file(state, "status_file").unlink()
+        except FileNotFoundError:
+            pass
         log_path = _runner_file(state, "log_file")
         log_path.parent.mkdir(parents=True, exist_ok=True)
         kwargs: dict[str, Any] = {"shell": True, "cwd": str(cwd), "stdin": subprocess.DEVNULL,
