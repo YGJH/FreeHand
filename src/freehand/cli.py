@@ -803,11 +803,21 @@ def _run_runner_supervisor(d: Path, as_json: bool, *, resumed: bool = False) -> 
         elif detail:
             print(detail, file=sys.stderr)
 
+    def on_review() -> None:
+        shown = goal.present(goal.status(d), cost_usd=_goal_cost(d))
+        message = goal.reviewing_message()
+        if as_json:
+            print(json.dumps({"type": "goal", "status": "reviewing", "message": message,
+                              "state": shown}, ensure_ascii=False), flush=True)
+        else:
+            print(message, file=sys.stderr, flush=True)
+
     if as_json:
         print(json.dumps({"type": "session", "schema": ui.JSON_SCHEMA, "id": d.name, "path": str(d),
                           "version": __version__, "resumed": resumed}, ensure_ascii=False), flush=True)
     try:
-        decision = goal.supervise_runner(d, cost_usd=_goal_cost(d), on_tick=emit_goal)
+        decision = goal.supervise_runner(d, cost_usd=_goal_cost(d), on_tick=emit_goal,
+                                         on_review=on_review)
     except KeyboardInterrupt:
         state = goal.status(d)
         if state and state.get("active") and state.get("mode") == "runner":

@@ -104,9 +104,13 @@ def test_runner_spec_validation_defaults_and_paths(tmp_path):
     assert runner == {
         "command": "echo hi", "attach_only": False,
         "status_file": "research/status.json", "control_file": "research/control.json",
-        "pid_file": "research/runner.pid", "log_file": "research/runner.log",
-        "poll_s": 10.0, "stale_s": 300.0,
+        "ledger_file": "research/ledger.jsonl", "pid_file": "research/runner.pid",
+        "log_file": "research/runner.log", "poll_s": 10.0, "stale_s": 300.0,
     }
+    custom = goal.load_spec(
+        _write_spec(project, _runner_spec("echo hi", ledger_file="./research/custom.jsonl"), "custom.json"),
+        project)
+    assert custom["runner"]["ledger_file"] == "research/custom.jsonl"
     assert goal.load_spec(_write_spec(project, _base_spec(), "plain.json"), project)["runner"] is None
 
     for bad in ({}, {"command": ""}, {"command": 3}, {"command": "x", "attach_only": "yes"},
@@ -115,6 +119,8 @@ def test_runner_spec_validation_defaults_and_paths(tmp_path):
                 {"command": "x", "poll_s": True}, {"command": "x", "stale_s": float("inf")},
                 {"command": "x", "status_file": "/tmp/status.json"},
                 {"command": "x", "control_file": "../control.json"},
+                {"command": "x", "ledger_file": "/tmp/ledger.jsonl"},
+                {"command": "x", "ledger_file": "../ledger.jsonl"},
                 {"command": "x", "log_file": "../escape.log"}):
         path = _write_spec(project, {"version": 2, "objective": "x", "runner": bad,
                                      "success": _base_spec()["success"]}, "bad.json")
@@ -762,3 +768,546 @@ def test_web_runner_spec_start_show_pause_resume_off_without_model_calls(tmp_pat
     finally:
         main.close()
         client.close()
+
+
+def _save_reviewer(reviewer) -> None:
+    session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                           "model": "reviewer-model", "auth": "none"})
+
+
+def _write_runner_ledger(project: Path, rows: list[dict], name: str = "research/ledger.jsonl") -> None:
+    path = project / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+
+
+def test_runner_reviewer_evidence_reads_runner_status_ledger_and_workspace(tmp_path):
+    from fake_providers import FakeChat
+
+    project = _project(tmp_path)
+    reviewer = FakeChat([
+        {"content": '{"verdict":"steer","reason":"try faster","advice":"use a vector"}'},
+        {"content": '{"verdict":"continue","reason":"looks fine","advice":""}'},
+    ], usage={"prompt_tokens": 1000, "completion_tokens": 50, "cost": 0.25})
+    try:
+        _save_reviewer(reviewer)
+        d, _ = _runner_state(tmp_path, project, review={"every": 2, "allow_achieved": False,
+                                                        "stall_rounds": None},
+                             directions=["explore alpha", "exploit beta"])
+        (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+        rows = []
+        for i in range(1, 11):
+            rows.append({"attempt": f"{i:03d}", "round": i, "worker": f"worker-{i}",
+                         "direction": "explore alpha" if i % 2 else "exploit beta",
+                         "decision": "keep" if i % 3 == 0 else "discard", "valid": True,
+                         "metric": float(i) / 10, "error": None, "fingerprint": f"fp{i}",
+                         "duplicate_of": None, "best_improved": i % 3 == 0, "delta": 0.1,
+                         "parent": i - 1, "dropped_key": "SHOULD_NOT_APPEAR"})
+        _write_runner_ledger(project, rows)
+        # The runner ledger is authoritative in runner mode; unrelated session evidence must not be read.
+        session_ledger = d / ".state" / "goal" / "ledger.jsonl"
+        session_ledger.parent.mkdir(parents=True, exist_ok=True)
+        session_ledger.write_text(json.dumps({"attempt": "SECRET_SESSION_LEDGER"}) + "\n", encoding="utf-8")
+        (d / "transcript.json").write_text(json.dumps({"items": [
+            {"role": "user", "text": "SECRET_TRANSCRIPT"}]}), encoding="utf-8")
+        _status(project, rounds={"attempts_started": 2, "attempts_completed": 2, "attempts_failed": 0},
+                best={"metric": 0.9, "round": 2, "attempt": "002"},
+                last_eval={"valid": True, "metric": 0.8, "decision": "discard", "error": "bad fp",
+                           "round": 2},
+                no_progress_rounds=1,
+                spend={"delegates_usd": 1.2, "orchestrator_usd": 0.1, "reserved_usd": 0.25,
+                       "unknown_cost": False},
+                message="runner message here", last_error="last error here")
+        decision = goal.sync_runner(d, cost_usd=0.0)
+        assert decision["action"] == "continue"
+        assert len(reviewer.requests) == 1
+        sent = json.dumps(reviewer.requests[0])
+        assert "Supervisor state summary" in sent and "<<<UNTRUSTED_DATA" in sent
+        assert "<<<END_UNTRUSTED_DATA>>>" in sent
+        assert "run the research loop" in sent and "score (max)" in sent
+        assert "Round completed: 2" in sent and "Verified best: 0.9 at round 2" in sent
+        assert "No-progress rounds: 1" in sent and "reserved $0.25" in sent
+        assert "reviewer $0.00" in sent and "runner message here" in sent
+        assert "last error here" in sent and "explore alpha" in sent
+        assert "worker-10" in sent and "fp10" in sent and "worker-3" in sent
+        assert "worker-2" not in sent and "SHOULD_NOT_APPEAR" not in sent
+        assert "Files:" in sent and "artifact.txt" in sent
+        assert "SECRET_SESSION_LEDGER" not in sent and "SECRET_TRANSCRIPT" not in sent
+        state = goal.status(d)
+        assert state["reviews"] == 1 and state["last_review"] == "steer"
+        assert state["last_review_round"] == 2
+        assert state["reviewer_cost_usd"] == pytest.approx(0.25)
+        assert state["review_history"][-1]["applied"] == "continue"
+        assert _control(project)["advice"] == ["[round 2] use a vector"]
+        shown = goal.present(state, cost_usd=0.0)
+        assert shown["cost_usd"] == pytest.approx(1.55 + 0.25)
+
+        # A runner status ledger_file overrides the spec's ledger_file, resolved under the project cwd.
+        _write_runner_ledger(project, [{"attempt": "004", "round": 4, "worker": "alt-worker",
+                                        "metric": 2.5, "direction": "ALT_DIRECTION"}],
+                             name="research/alt-ledger.jsonl")
+        _status(project, ledger_file="research/alt-ledger.jsonl",
+                rounds={"attempts_started": 4, "attempts_completed": 4, "attempts_failed": 0},
+                best={"metric": 1.5, "round": 4, "attempt": "004"})
+        assert goal.sync_runner(d, cost_usd=0.0)["action"] == "continue"
+        assert len(reviewer.requests) == 2
+        alt_sent = json.dumps(reviewer.requests[1])
+        assert "alt-worker" in alt_sent and "ALT_DIRECTION" in alt_sent
+        assert "worker-10" not in alt_sent
+        assert goal.status(d)["reviewer_cost_usd"] == pytest.approx(0.5)
+    finally:
+        reviewer.close()
+
+
+def test_runner_reviewer_trigger_schedule_every_and_stall_rounds(tmp_path):
+    from fake_providers import FakeChat
+
+    project = _project(tmp_path)
+    reviewer = FakeChat([
+        {"content": '{"verdict":"continue","reason":"ok","advice":""}'},
+        {"content": '{"verdict":"continue","reason":"ok","advice":""}'},
+    ])
+    try:
+        _save_reviewer(reviewer)
+        d, _ = _runner_state(tmp_path, project, review={"every": 2, "allow_achieved": False,
+                                                        "stall_rounds": None})
+        for completed in (1, 2, 2, 3):
+            _status(project, rounds={"attempts_started": completed, "attempts_completed": completed,
+                                     "attempts_failed": 0})
+            assert goal.sync_runner(d, cost_usd=0.0)["action"] == "continue"
+        assert len(reviewer.requests) == 1
+        state = goal.status(d)
+        assert state["last_review_round"] == 2 and state["reviews"] == 1
+        _status(project, rounds={"attempts_started": 4, "attempts_completed": 4, "attempts_failed": 0})
+        assert goal.sync_runner(d, cost_usd=0.0)["action"] == "continue"
+        assert len(reviewer.requests) == 2
+        assert goal.status(d)["last_review_round"] == 4
+    finally:
+        reviewer.close()
+
+    # Explicit every: null disables periodic reviews.
+    project2 = _project(tmp_path, "no-periodic")
+    reviewer2 = FakeChat([{"content": '{"verdict":"continue","reason":"ok","advice":""}'}])
+    try:
+        _save_reviewer(reviewer2)
+        d2, _ = _runner_state(tmp_path, project2, review={"every": None, "allow_achieved": False,
+                                                          "stall_rounds": None})
+        for completed in (2, 4):
+            _status(project2, rounds={"attempts_started": completed, "attempts_completed": completed,
+                                      "attempts_failed": 0})
+            assert goal.sync_runner(d2, cost_usd=0.0)["action"] == "continue"
+        assert len(reviewer2.requests) == 0 and goal.status(d2)["reviews"] == 0
+    finally:
+        reviewer2.close()
+
+    # stall_rounds triggers at the no-progress threshold even with periodic reviews disabled.
+    project3 = _project(tmp_path, "stall")
+    reviewer3 = FakeChat([
+        {"content": '{"verdict":"steer","reason":"stuck","advice":"try B"}'},
+        {"content": '{"verdict":"continue","reason":"ok","advice":""}'},
+    ])
+    try:
+        _save_reviewer(reviewer3)
+        d3, _ = _runner_state(tmp_path, project3, review={"every": None, "allow_achieved": False,
+                                                          "stall_rounds": 2})
+        _status(project3, rounds={"attempts_started": 1, "attempts_completed": 1, "attempts_failed": 0},
+                no_progress_rounds=1)
+        assert goal.sync_runner(d3, cost_usd=0.0)["action"] == "continue"
+        assert len(reviewer3.requests) == 0
+        _status(project3, rounds={"attempts_started": 1, "attempts_completed": 1, "attempts_failed": 0},
+                no_progress_rounds=2)
+        assert goal.sync_runner(d3, cost_usd=0.0)["action"] == "continue"
+        assert len(reviewer3.requests) == 1
+        state = goal.status(d3)
+        assert state["last_review_round"] == 1 and state["last_review"] == "steer"
+        # Same round does not trigger twice.
+        assert goal.sync_runner(d3, cost_usd=0.0)["action"] == "continue"
+        assert len(reviewer3.requests) == 1
+        _status(project3, rounds={"attempts_started": 2, "attempts_completed": 2, "attempts_failed": 0},
+                no_progress_rounds=2)
+        assert goal.sync_runner(d3, cost_usd=0.0)["action"] == "continue"
+        assert len(reviewer3.requests) == 2
+    finally:
+        reviewer3.close()
+
+
+def test_runner_reviewer_does_not_trigger_on_terminal_budget_or_unknown_cost(tmp_path):
+    from fake_providers import FakeChat
+
+    # Terminal status.
+    project = _project(tmp_path, "terminal")
+    reviewer = FakeChat([{"content": '{"verdict":"continue","reason":"ok","advice":""}'}])
+    try:
+        _save_reviewer(reviewer)
+        d, _ = _runner_state(tmp_path, project, review={"every": 1, "allow_achieved": False,
+                                                        "stall_rounds": None})
+        _status(project, status="achieved", message="done",
+                rounds={"attempts_started": 1, "attempts_completed": 1, "attempts_failed": 0})
+        assert goal.sync_runner(d, cost_usd=0.0)["action"] == "achieved"
+        assert len(reviewer.requests) == 0 and goal.status(d)["reviews"] == 0
+    finally:
+        reviewer.close()
+
+    # Budget stop.
+    project2 = _project(tmp_path, "budget")
+    reviewer2 = FakeChat([{"content": '{"verdict":"continue","reason":"ok","advice":""}'}])
+    try:
+        _save_reviewer(reviewer2)
+        d2, _ = _runner_state(tmp_path, project2, budget={"max_rounds": 1},
+                              review={"every": 1, "allow_achieved": False, "stall_rounds": None})
+        _status(project2, rounds={"attempts_started": 1, "attempts_completed": 1,
+                                  "attempts_failed": 0})
+        assert goal.sync_runner(d2, cost_usd=0.0)["action"] == "stopped"
+        assert len(reviewer2.requests) == 0 and goal.status(d2)["reviews"] == 0
+    finally:
+        reviewer2.close()
+
+    # Unknown cost pause with a cost cap.
+    project3 = _project(tmp_path, "unknown")
+    reviewer3 = FakeChat([{"content": '{"verdict":"continue","reason":"ok","advice":""}'}])
+    try:
+        _save_reviewer(reviewer3)
+        d3, _ = _runner_state(tmp_path, project3, budget={"max_cost_usd": 5.0},
+                              review={"every": 1, "allow_achieved": False, "stall_rounds": None})
+        _status(project3, rounds={"attempts_started": 1, "attempts_completed": 1,
+                                  "attempts_failed": 0},
+                spend={"delegates_usd": 0.0, "orchestrator_usd": 0.0, "reserved_usd": 1.0,
+                       "unknown_cost": True})
+        assert goal.sync_runner(d3, cost_usd=0.0)["action"] == "paused"
+        assert len(reviewer3.requests) == 0 and goal.status(d3)["reviews"] == 0
+    finally:
+        reviewer3.close()
+
+    # Warning-only sync without a status file.
+    project4 = _project(tmp_path, "nostatus")
+    reviewer4 = FakeChat([{"content": '{"verdict":"continue","reason":"ok","advice":""}'}])
+    try:
+        _save_reviewer(reviewer4)
+        d4, _ = _runner_state(tmp_path, project4, review={"every": 1, "allow_achieved": False,
+                                                          "stall_rounds": None})
+        decision = goal.sync_runner(d4, cost_usd=0.0)
+        assert decision["action"] == "continue" and "not available yet" in decision["detail"]
+        assert len(reviewer4.requests) == 0 and goal.status(d4)["reviews"] == 0
+    finally:
+        reviewer4.close()
+
+
+def test_runner_reviewer_steer_writes_bounded_control_advice_and_continue(tmp_path):
+    from fake_providers import FakeChat
+
+    project = _project(tmp_path)
+    reviewer = FakeChat([
+        {"content": '{"verdict":"steer","reason":"try faster","advice":"use a vector"}'},
+        {"content": '{"verdict":"continue","reason":"looks fine","advice":""}'},
+    ], usage={"prompt_tokens": 1000, "completion_tokens": 50, "cost": 0.25})
+    try:
+        _save_reviewer(reviewer)
+        d, _ = _runner_state(tmp_path, project, review={"every": 1, "allow_achieved": False,
+                                                        "stall_rounds": None})
+        control_path = project / "research" / "control.json"
+        existing = {"version": 1, "revision": 5, "pause": False, "stop": False, "reason": None,
+                    "advice": ["old a", "old b", "old c", "old d"], "extra": "kept"}
+        control_path.write_text(json.dumps(existing), encoding="utf-8")
+        _status(project, rounds={"attempts_started": 1, "attempts_completed": 1, "attempts_failed": 0},
+                spend={"delegates_usd": 1.0, "orchestrator_usd": 0.0, "reserved_usd": 0.0,
+                       "unknown_cost": False})
+        decision = goal.sync_runner(d, cost_usd=0.0)
+        assert decision["action"] == "continue"
+        control = _control(project)
+        assert control["advice"] == ["old b", "old c", "old d", "[round 1] use a vector"]
+        assert control["revision"] == 6 and control["pause"] is False and control["stop"] is False
+        assert control["reason"] is None and control["extra"] == "kept"
+        state = goal.status(d)
+        assert state["active"] is True and state["reviews"] == 1
+        assert state["last_review"] == "steer" and state["last_review_round"] == 1
+        assert state["advice"] == {"round": 1, "text": "use a vector"}
+        assert state["reviewer_cost_usd"] == pytest.approx(0.25)
+        entry = state["review_history"][-1]
+        assert entry["round"] == 1 and entry["verdict"] == "steer" and entry["applied"] == "continue"
+        shown = goal.present(state, cost_usd=0.0)
+        assert shown["cost_usd"] == pytest.approx(1.25)
+
+        _status(project, rounds={"attempts_started": 2, "attempts_completed": 2, "attempts_failed": 0},
+                spend={"delegates_usd": 1.0, "orchestrator_usd": 0.0, "reserved_usd": 0.0,
+                       "unknown_cost": False})
+        assert goal.sync_runner(d, cost_usd=0.0)["action"] == "continue"
+        control = _control(project)
+        assert control["advice"] == ["old b", "old c", "old d", "[round 1] use a vector"]
+        assert control["revision"] == 6
+        state = goal.status(d)
+        assert state["reviews"] == 2 and state["last_review"] == "continue"
+        assert state["last_review_round"] == 2
+        assert state["reviewer_cost_usd"] == pytest.approx(0.5)
+        assert state["review_history"][-1]["applied"] == "continue"
+        assert goal.present(state, cost_usd=0.0)["cost_usd"] == pytest.approx(1.5)
+    finally:
+        reviewer.close()
+
+
+@pytest.mark.parametrize("policy,action,paused_reason,stopped_reason,ctl_pause,ctl_stop,ctl_reason", [
+    ("notify", "continue", None, None, False, False, None),
+    ("pause", "paused", "stalled: no movement", None, True, False, "stalled: no movement"),
+    ("stop", "stopped", None, "stalled", False, True, "stalled"),
+])
+def test_runner_reviewer_stalled_applies_no_progress_policy(
+        tmp_path, policy, action, paused_reason, stopped_reason, ctl_pause, ctl_stop, ctl_reason):
+    from fake_providers import FakeChat
+
+    project = _project(tmp_path, f"stalled-{policy}")
+    reviewer = FakeChat([{"content": '{"verdict":"stalled","reason":"no movement","advice":"change approach"}'}])
+    try:
+        _save_reviewer(reviewer)
+        d, _ = _runner_state(tmp_path, project, budget={"on_no_progress": policy},
+                             review={"every": 1, "allow_achieved": False, "stall_rounds": None})
+        _status(project, rounds={"attempts_started": 1, "attempts_completed": 1, "attempts_failed": 0})
+        decision = goal.sync_runner(d, cost_usd=0.0)
+        assert decision["action"] == action
+        state = goal.status(d)
+        assert state["reviews"] == 1 and state["last_review"] == "stalled"
+        assert state["review_history"][-1]["applied"] == (
+            "pause" if policy == "pause" else "stop" if policy == "stop" else "continue")
+        control = _control(project)
+        assert control["advice"] == ["[round 1] change approach"]
+        assert control["pause"] is ctl_pause and control["stop"] is ctl_stop
+        assert control["reason"] == ctl_reason
+        if action == "continue":
+            assert state["active"] is True and "stall" in decision.get("detail", "").lower()
+            assert state["advice"] == {"round": 1, "text": "change approach"}
+        elif action == "paused":
+            assert state["active"] is False and state["paused_reason"] == paused_reason
+        else:
+            assert state["active"] is False and state["stopped_reason"] == stopped_reason
+    finally:
+        reviewer.close()
+
+
+def test_runner_reviewer_needs_human_pauses_and_writes_control(tmp_path):
+    from fake_providers import FakeChat
+
+    project = _project(tmp_path)
+    reviewer = FakeChat([{"content": '{"verdict":"needs_human","reason":"need an API key","advice":""}'}])
+    try:
+        _save_reviewer(reviewer)
+        d, _ = _runner_state(tmp_path, project, review={"every": 1, "allow_achieved": False,
+                                                        "stall_rounds": None})
+        _status(project, rounds={"attempts_started": 1, "attempts_completed": 1, "attempts_failed": 0})
+        decision = goal.sync_runner(d, cost_usd=0.0)
+        assert decision["action"] == "paused"
+        state = goal.status(d)
+        assert state["active"] is False and state["achieved"] is False
+        assert state["paused_reason"] == "needs_human: need an API key"
+        assert state["review_history"][-1]["applied"] == "pause"
+        control = _control(project)
+        assert control["pause"] is True and control["stop"] is False
+        assert control["reason"] == "needs_human: need an API key"
+    finally:
+        reviewer.close()
+
+
+def test_runner_reviewer_achieved_override_and_allow_achieved(tmp_path):
+    from fake_providers import FakeChat
+
+    # Default allow_achieved false: overridden even when the target is met.
+    project = _project(tmp_path, "override-disabled")
+    reviewer = FakeChat([{"content": '{"verdict":"achieved","reason":"looks done","advice":""}'}])
+    try:
+        _save_reviewer(reviewer)
+        d, _ = _runner_state(tmp_path, project, success={"target": 5.0},
+                             review={"every": 1, "allow_achieved": False, "stall_rounds": None})
+        _status(project, rounds={"attempts_started": 1, "attempts_completed": 1, "attempts_failed": 0},
+                best={"metric": 5.0, "round": 1, "attempt": "001"})
+        decision = goal.sync_runner(d, cost_usd=0.0)
+        assert decision["action"] == "continue" and "overridden" in decision.get("detail", "")
+        state = goal.status(d)
+        assert state["active"] is True and state["achieved"] is False
+        assert state["last_review"] == "continue"
+        entry = state["review_history"][-1]
+        assert entry["verdict"] == "achieved" and entry["override"] == "achieved"
+        assert entry["override_reason"] == "reviewer approval is disabled"
+        assert entry["applied"] == "continue"
+        assert _control(project)["stop"] is False
+    finally:
+        reviewer.close()
+
+    # allow_achieved true but deterministic target unmet: still overridden.
+    project2 = _project(tmp_path, "override-unmet")
+    reviewer2 = FakeChat([{"content": '{"verdict":"achieved","reason":"done","advice":""}'}])
+    try:
+        _save_reviewer(reviewer2)
+        d2, _ = _runner_state(tmp_path, project2, success={"target": 5.0},
+                              review={"every": 1, "allow_achieved": True, "stall_rounds": None})
+        _status(project2, rounds={"attempts_started": 1, "attempts_completed": 1,
+                                  "attempts_failed": 0},
+                best={"metric": 1.0, "round": 1, "attempt": "001"})
+        decision = goal.sync_runner(d2, cost_usd=0.0)
+        assert decision["action"] == "continue" and "deterministic target" in decision.get("detail", "")
+        state = goal.status(d2)
+        assert state["active"] is True and state["achieved"] is False
+        entry = state["review_history"][-1]
+        assert entry["override_reason"] == "deterministic target is not met"
+    finally:
+        reviewer2.close()
+
+    # allow_achieved true and the verified best meets the target: achieves via the reviewer.
+    project3 = _project(tmp_path, "allow-met")
+    reviewer3 = FakeChat([{"content": '{"verdict":"achieved","reason":"done","advice":""}'}])
+    try:
+        _save_reviewer(reviewer3)
+        d3, _ = _runner_state(tmp_path, project3, success={"target": 5.0},
+                              review={"every": 1, "allow_achieved": True, "stall_rounds": None})
+        _status(project3, rounds={"attempts_started": 1, "attempts_completed": 1,
+                                  "attempts_failed": 0},
+                best={"metric": 5.0, "round": 1, "attempt": "001"})
+        decision = goal.sync_runner(d3, cost_usd=0.0)
+        assert decision["action"] == "achieved"
+        state = goal.status(d3)
+        assert state["achieved"] is True and state["achieved_by"] == "reviewer"
+        assert state["active"] is False
+        assert state["review_history"][-1]["applied"] == "achieved"
+        control = _control(project3)
+        assert control["stop"] is True and control["pause"] is False
+        assert control["reason"] == "reviewer_achieved"
+    finally:
+        reviewer3.close()
+
+
+def test_runner_reviewer_malformed_and_unavailable_continue_with_failures_and_cost(tmp_path):
+    from fake_providers import FakeChat
+
+    project = _project(tmp_path)
+    reviewer = FakeChat([{"content": "not json at all"}],
+                        usage={"prompt_tokens": 1000, "completion_tokens": 50, "cost": 0.25})
+    try:
+        _save_reviewer(reviewer)
+        d, _ = _runner_state(tmp_path, project, review={"every": 1, "allow_achieved": False,
+                                                        "stall_rounds": None})
+        _status(project, rounds={"attempts_started": 1, "attempts_completed": 1, "attempts_failed": 0})
+        decision = goal.sync_runner(d, cost_usd=0.0)
+        assert decision["action"] == "continue" and "invalid response" in decision.get("detail", "")
+        state = goal.status(d)
+        assert state["active"] is True
+        assert state["reviewer_failures"] == 1 and state["reviews"] == 1
+        assert state["last_review"] == "unavailable"
+        assert "invalid response" in state["last_review_text"]
+        assert state["reviewer_cost_usd"] == pytest.approx(0.25)
+        assert state["review_history"][-1]["applied"] == "continue"
+    finally:
+        reviewer.close()
+
+    # No reviewer configured: counted as a failure, warning shown, deterministic loop continues.
+    session.write_settings({})
+    project2 = _project(tmp_path, "unavailable")
+    d2, _ = _runner_state(tmp_path, project2, review={"every": 1, "allow_achieved": False,
+                                                      "stall_rounds": None})
+    _status(project2, rounds={"attempts_started": 1, "attempts_completed": 1, "attempts_failed": 0})
+    decision = goal.sync_runner(d2, cost_usd=0.0)
+    assert decision["action"] == "continue" and "Goal mode is off" in decision.get("detail", "")
+    state = goal.status(d2)
+    assert state["active"] is True and state["reviewer_failures"] == 1
+    assert state["last_review"] == "unavailable"
+    assert state["reviewer_cost_usd"] == 0.0
+    assert len(state["review_history"]) == 1
+
+
+def test_runner_reviewer_on_review_callback_runs_before_reviewer_and_supervise_forwards(tmp_path):
+    from fake_providers import FakeChat
+
+    project = _project(tmp_path)
+    events: list[str] = []
+
+    def respond(_body):
+        events.append("model")
+        return {"content": '{"verdict":"steer","reason":"stuck","advice":"try B"}'}
+
+    reviewer = FakeChat([respond])
+    try:
+        _save_reviewer(reviewer)
+        d, _ = _runner_state(tmp_path, project, review={"every": 1, "allow_achieved": False,
+                                                        "stall_rounds": None})
+        _status(project, rounds={"attempts_started": 1, "attempts_completed": 1, "attempts_failed": 0})
+        decision = goal.sync_runner(d, cost_usd=0.0, on_review=lambda: events.append("review"))
+        assert decision["action"] == "continue"
+        assert events == ["review", "model"]
+    finally:
+        reviewer.close()
+
+    # supervise_runner forwards on_review; the callback moves the runner to a terminal status.
+    project2 = _project(tmp_path, "supervise")
+    seen: list[str] = []
+
+    def on_review() -> None:
+        seen.append("review")
+        _status(project2, status="achieved", message="done",
+                rounds={"attempts_started": 2, "attempts_completed": 2, "attempts_failed": 0},
+                best={"metric": 1.0, "round": 2, "attempt": "002"})
+
+    reviewer2 = FakeChat([{"content": '{"verdict":"steer","reason":"stuck","advice":"try C"}'}])
+    try:
+        _save_reviewer(reviewer2)
+        d2, _ = _runner_state(tmp_path, project2, review={"every": 1, "allow_achieved": False,
+                                                          "stall_rounds": None},
+                              runner={"poll_s": 0.02})
+        _status(project2, rounds={"attempts_started": 1, "attempts_completed": 1,
+                                  "attempts_failed": 0})
+        decision = goal.supervise_runner(d2, cost_usd=0.0, on_review=on_review)
+        assert decision["action"] == "achieved"
+        assert seen and len(reviewer2.requests) == 1
+        assert _control(project2)["advice"] == ["[round 1] try C"]
+    finally:
+        reviewer2.close()
+
+
+def test_goal_cli_run_runner_json_emits_reviewing_event_with_reviewer(tmp_path, capsys):
+    from fake_providers import FakeChat
+
+    project = _project(tmp_path)
+    script = _write_script(project, "runner.py", (
+        "import json, time\nfrom pathlib import Path\n"
+        "research = Path('research')\nresearch.mkdir(exist_ok=True)\n"
+        "def write(status):\n"
+        "    now = time.time()\n"
+        "    data = {'version': 1, 'status': status, 'phase': 'idle', 'heartbeat_at': now,\n"
+        "            'updated_at': now, 'rounds': {'attempts_started': 3, 'attempts_completed': 3,\n"
+        "            'attempts_failed': 0}, 'best': {'metric': 0.9, 'round': 3, 'attempt': '003'},\n"
+        "            'last_eval': {'valid': True, 'metric': 0.9, 'decision': 'keep',\n"
+        "            'error': None, 'round': 3}, 'no_progress_rounds': 0,\n"
+        "            'spend': {'delegates_usd': 1.0, 'orchestrator_usd': 0.0,\n"
+        "            'reserved_usd': 0.0, 'unknown_cost': False}, 'message': 'round three'}\n"
+        "    (research / 'status.json').write_text(json.dumps(data))\n"
+        "write('running')\n"
+        "deadline = time.time() + 10\n"
+        "while time.time() < deadline:\n"
+        "    try:\n"
+        "        c = json.loads((research / 'control.json').read_text())\n"
+        "    except Exception:\n"
+        "        c = {}\n"
+        "    if any(str(a).startswith('[round 3]') for a in c.get('advice') or []):\n"
+        "        break\n"
+        "    time.sleep(0.02)\n"
+        "write('achieved')\n"
+    ))
+    spec = _runner_spec(script, poll_s=0.02, stale_s=30)
+    spec["review"] = {"every": 3, "allow_achieved": False, "stall_rounds": None}
+    _write_spec(project, spec, "runner-spec.json")
+    reviewer = FakeChat([{"content": '{"verdict":"steer","reason":"try faster","advice":"use a vector"}'}],
+                        usage={"prompt_tokens": 1000, "completion_tokens": 50, "cost": 0.25})
+    try:
+        _save_reviewer(reviewer)
+        rc = cli.main(["goal", "run", "--spec", "runner-spec.json", "--cwd", str(project), "--json"])
+        assert rc == 0
+        events = _json_lines(capsys.readouterr().out)
+        reviewing = [e for e in events
+                     if e.get("type") == "goal" and e.get("status") == "reviewing"]
+        assert reviewing and len(reviewer.requests) == 1
+        assert "reviewer-model" in reviewing[0]["message"]
+        assert reviewing[0]["state"]["mode"] == "runner"
+        assert reviewing[0]["state"]["rounds"] == 3
+        result = [e for e in events if e.get("type") == "result"][-1]
+        assert result["status"] == "achieved"
+        d = Path(result["session"])
+        state = goal.status(d)
+        assert state["reviews"] == 1 and state["last_review"] == "steer"
+        assert state["reviewer_cost_usd"] == pytest.approx(0.25)
+        assert _control(project)["advice"] == ["[round 3] use a vector"]
+    finally:
+        reviewer.close()

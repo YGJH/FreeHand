@@ -182,6 +182,7 @@ rounds instead of the model:
   "attach_only": false,
   "status_file": "research/status.json",
   "control_file": "research/control.json",
+  "ledger_file": "research/ledger.jsonl",
   "pid_file": "research/runner.pid",
   "log_file": "research/runner.log",
   "poll_s": 10,
@@ -189,14 +190,19 @@ rounds instead of the model:
 }
 ```
 
-`command` is required and the paths are relative to the working directory, defaulting as shown. Freehand creates
+`command` is required and the paths are relative to the working directory, defaulting as shown. `ledger_file` is
+read (last 8 entries) as reviewer evidence; the core supervisor does not score it. Freehand creates
 the control file (`{"version": 1, "revision": 0, "pause": false, "stop": false, "reason": null, "advice": []}`)
 and, unless `attach_only` is true, starts `command` detached with its output appended to `log_file` and writes its
 PID (and process group on POSIX) to `pid_file`. The runner writes progress to `status.json` (`status`, `phase`,
 `heartbeat_at`, `rounds`, `best`, `last_eval`, `no_progress_rounds`, `spend`, `message`, `achieved_by`, ...) and
 reads `pause` and `stop` from the control file. Headless `freehand goal run` and `resume` supervise the runner,
 polling every `poll_s` seconds, pausing when the heartbeat is older than `stale_s`, applying budgets, and ending
-on `achieved`, `paused`, `stopped`, `needs_human` or `error`. In the terminal and browser interfaces `/goal`
+on `achieved`, `paused`, `stopped`, `needs_human` or `error`. The configured goal reviewer also reviews runner
+progress on the spec's `review` schedule (`every` completed rounds or `stall_rounds` no-progress rounds); its
+advice is appended to the control file's `advice` list as `[round N] ...` (newest last, last 4 kept), and reviewer
+cost is included in goal spend. A reviewer `achieved` verdict counts only when `review.allow_achieved` is true and
+the verified best meets the target. In the terminal and browser interfaces `/goal`
 refreshes runner status when shown, and `/goal pause`, `/goal resume` and `/goal off` update the control file
 without sending a model turn.
 

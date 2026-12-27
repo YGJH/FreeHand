@@ -405,6 +405,8 @@ def load_spec(path: str | Path, cwd: Path) -> dict[str, Any]:
                                      "runner.status_file")
         control_file = _relative_path(runner_raw.get("control_file", "research/control.json"), cwd,
                                       "runner.control_file")
+        ledger_file = _relative_path(runner_raw.get("ledger_file", "research/ledger.jsonl"), cwd,
+                                     "runner.ledger_file")
         pid_file = _relative_path(runner_raw.get("pid_file", "research/runner.pid"), cwd, "runner.pid_file")
         log_file = _relative_path(runner_raw.get("log_file", "research/runner.log"), cwd, "runner.log_file")
         poll_s = _number(runner_raw.get("poll_s", 10), "runner.poll_s")
@@ -414,8 +416,8 @@ def load_spec(path: str | Path, cwd: Path) -> dict[str, Any]:
         if stale_s <= 0:
             raise GoalError("runner.stale_s must be > 0.")
         runner = {"command": r_command, "attach_only": attach_only, "status_file": status_file,
-                  "control_file": control_file, "pid_file": pid_file, "log_file": log_file,
-                  "poll_s": poll_s, "stale_s": stale_s}
+                  "control_file": control_file, "ledger_file": ledger_file, "pid_file": pid_file,
+                  "log_file": log_file, "poll_s": poll_s, "stale_s": stale_s}
 
     return {"version": 2, "objective": objective, "brief": brief, "success": success,
             "budget": budget, "review": review, "directions": directions, "final": final,
@@ -1034,8 +1036,135 @@ def _inactive_decision(state: dict[str, Any], action: str) -> dict[str, Any]:
     return {"action": "none"}
 
 
+def _runner_review_trigger(state: dict[str, Any]) -> bool:
+    review_spec = ((state.get("spec") or {}).get("review") or {})
+    stops = int(state.get("stops") or 0)
+    last_review_round = int(state.get("last_review_round") or 0)
+    if last_review_round == stops:
+        return False
+    every = review_spec.get("every", REVIEW_EVERY)
+    if every and stops >= 1 and stops % int(every) == 0:
+        return True
+    stall_rounds = review_spec.get("stall_rounds")
+    return bool(stall_rounds is not None
+                and int(state.get("no_progress_rounds") or 0) >= int(stall_rounds))
+
+
+def _append_control_advice(session_dir: Path, state: dict[str, Any], round_no: int,
+                           advice_text: str) -> None:
+    control = _read_control(state)
+    advice = control.get("advice")
+    items = list(advice) if isinstance(advice, list) else []
+    items.append(f"[round {round_no}] {advice_text}")
+    try:
+        _write_control(session_dir, state, advice=items[-4:])
+    except OSError:
+        pass
+
+
+def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[str, Any],
+                         settings: dict[str, Any] | None, on_review: Callable[[], None] | None,
+                         detail: str) -> dict[str, Any]:
+    spec = state.get("spec") or {}
+    success = spec.get("success") or {}
+    review_spec = spec.get("review") or {}
+    stops = int(state.get("stops") or 0)
+    if on_review is not None:
+        on_review()
+    outcome = _review_runner(session_dir, state, status, settings)
+    cost = float(outcome.get("cost_usd") or 0.0)
+    state["reviews"] = int(state.get("reviews") or 0) + 1
+    state["last_review_round"] = stops
+    state["reviewer_cost_usd"] = round(float(state.get("reviewer_cost_usd") or 0.0) + cost, 6)
+    entry: dict[str, Any] = {"round": stops, "at": time.time(),
+                             "verdict": outcome.get("verdict"),
+                             "reason": outcome.get("reason") or "",
+                             "advice": outcome.get("advice") or "",
+                             "error": outcome.get("error")}
+    if not outcome.get("ok"):
+        state["reviewer_failures"] = int(state.get("reviewer_failures") or 0) + 1
+        state["last_review"] = "unavailable"
+        state["last_review_text"] = str(outcome.get("error") or "")
+        entry["applied"] = "continue"
+        _append_history(state, entry)
+        write(session_dir, state)
+        warning = str(outcome.get("error") or "Goal reviewer is unavailable.")
+        return {"action": "continue",
+                "detail": (detail + "\n" + warning).strip() if detail else warning}
+    verdict_value = str(outcome.get("verdict"))
+    state["last_review"] = verdict_value
+    state["last_review_text"] = outcome.get("reason") or ""
+    if verdict_value == "steer":
+        advice_text = outcome.get("advice") or outcome.get("reason") or ""
+        state["advice"] = {"round": stops, "text": advice_text}
+        if advice_text:
+            _append_control_advice(session_dir, state, stops, advice_text)
+        entry["applied"] = "continue"
+    elif verdict_value == "stalled":
+        advice_text = outcome.get("advice") or outcome.get("reason") or ""
+        if advice_text:
+            state["advice"] = {"round": stops, "text": advice_text}
+            _append_control_advice(session_dir, state, stops, advice_text)
+        policy = ((spec.get("budget") or {}).get("on_no_progress") or "notify")
+        reason_text = outcome.get("reason") or "reviewer reports a stall"
+        if policy == "pause":
+            entry["applied"] = "pause"
+            _append_history(state, entry)
+            reason = "stalled: " + reason_text
+            return _runner_finish(session_dir, state, "paused", reason,
+                                  "Goal paused: " + reason_text, reason_text,
+                                  control={"pause": True, "reason": reason})
+        if policy == "stop":
+            entry["applied"] = "stop"
+            _append_history(state, entry)
+            return _runner_finish(session_dir, state, "stopped", "stalled",
+                                  "Goal stopped: " + reason_text, reason_text,
+                                  control={"stop": True, "reason": "stalled"})
+        entry["applied"] = "continue"
+        warning = "Reviewer reports a stall: " + reason_text
+        detail = (detail + "\n" + warning).strip() if detail else warning
+    elif verdict_value == "needs_human":
+        entry["applied"] = "pause"
+        _append_history(state, entry)
+        reason_text = outcome.get("reason") or "reviewer requested human input"
+        reason = "needs_human: " + reason_text
+        return _runner_finish(session_dir, state, "paused", reason,
+                              "Goal paused: needs human input: " + reason_text, reason_text,
+                              control={"pause": True, "reason": reason})
+    elif verdict_value == "achieved":
+        allow = bool(review_spec.get("allow_achieved"))
+        target = success.get("target")
+        direction = str(success.get("direction") or "max")
+        best_metric = (state.get("best") or {}).get("metric")
+        unmet = bool(target is not None and (best_metric is None
+                                             or not _reached(float(best_metric), target, direction)))
+        if allow and not unmet:
+            entry["applied"] = "achieved"
+            _append_history(state, entry)
+            state.setdefault("runner", {})["achieved_by"] = "reviewer"
+            return _runner_finish(session_dir, state, "achieved", None, ACHIEVED,
+                                  outcome.get("reason") or "Goal reviewer confirmed completion.",
+                                  control={"stop": True, "reason": "reviewer_achieved"})
+        override = "reviewer approval is disabled" if not allow else "deterministic target is not met"
+        entry["applied"] = "continue"
+        entry["override"] = "achieved"
+        entry["override_reason"] = override
+        state["last_review"] = "continue"
+        warning = f"Reviewer verdict 'achieved' overridden: {override}."
+        detail = (detail + "\n" + warning).strip() if detail else warning
+    else:
+        entry["applied"] = "continue"
+    _append_history(state, entry)
+    write(session_dir, state)
+    result: dict[str, Any] = {"action": "continue"}
+    if detail:
+        result["detail"] = detail
+    return result
+
+
 def sync_runner(session_dir: Path, settings: dict[str, Any] | None = None,
-                cost_usd: float | None = None) -> dict[str, Any]:
+                cost_usd: float | None = None,
+                on_review: Callable[[], None] | None = None) -> dict[str, Any]:
     """Apply a runner's status file to the goal state and enforce heartbeat and budget rules."""
     state = read(session_dir)
     if not state or not state.get("active") or state.get("mode") != "runner":
@@ -1140,6 +1269,10 @@ def sync_runner(session_dir: Path, settings: dict[str, Any] | None = None,
                                   control=control)
         if kind == "warn":
             detail = (detail + "\n" + budget_message).strip() if detail else budget_message
+    if status and status_value in ("", "running") and _runner_review_trigger(state):
+        # Persist progress before the reviewer call so callbacks and a slow review see the current round.
+        write(session_dir, state)
+        return _apply_runner_review(session_dir, state, status, settings, on_review, detail)
     write(session_dir, state)
     result: dict[str, Any] = {"action": "continue"}
     if detail:
@@ -1149,8 +1282,8 @@ def sync_runner(session_dir: Path, settings: dict[str, Any] | None = None,
 
 def supervise_runner(session_dir: Path, *, settings: dict[str, Any] | None = None,
                      cost_usd: float | None = None,
-                     on_tick: Callable[[dict[str, Any], dict[str, Any]], None] | None = None
-                     ) -> dict[str, Any]:
+                     on_tick: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+                     on_review: Callable[[], None] | None = None) -> dict[str, Any]:
     """Poll and sync an external runner until it reaches a terminal state or the user interrupts."""
     while True:
         try:
@@ -1165,7 +1298,8 @@ def supervise_runner(session_dir: Path, *, settings: dict[str, Any] | None = Non
                 if action != "none" and on_tick is not None:
                     on_tick(decision, state)
                 return decision
-            decision = sync_runner(session_dir, settings=settings, cost_usd=cost_usd)
+            decision = sync_runner(session_dir, settings=settings, cost_usd=cost_usd,
+                                   on_review=on_review)
             state = read(session_dir) or state
             if on_tick is not None:
                 on_tick(decision, state)
@@ -1379,6 +1513,119 @@ def _state_summary(state: dict[str, Any]) -> str:
     return "\n".join(rows)
 
 
+def _runner_ledger_path(state: dict[str, Any], status: dict[str, Any]) -> Path:
+    cwd = _runner_cwd(state).resolve()
+    spec = state.get("spec") or {}
+    fallback = str((spec.get("runner") or {}).get("ledger_file") or "research/ledger.jsonl")
+    raw = status.get("ledger_file")
+    candidates = [raw, fallback] if isinstance(raw, str) and raw.strip() else [fallback]
+    for candidate in candidates:
+        path = Path(candidate)
+        if path.is_absolute():
+            continue
+        resolved = (cwd / path).resolve()
+        if _inside(resolved, cwd):
+            return resolved
+    return (cwd / fallback).resolve()
+
+
+def _runner_ledger_tail(state: dict[str, Any], status: dict[str, Any], limit: int = 8) -> str:
+    path = _runner_ledger_path(state, status)
+    try:
+        lines = [line for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                 if line.strip()]
+    except OSError:
+        return "(no attempts yet)"
+    keep = ("attempt", "round", "worker", "direction", "decision", "valid", "metric", "error",
+            "fingerprint", "duplicate_of", "best_improved", "delta", "parent")
+    rows: list[str] = []
+    for line in lines[-limit:]:
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        compact: dict[str, Any] = {}
+        for key in keep:
+            if key not in data:
+                continue
+            value = data[key]
+            if isinstance(value, str) and len(value) > 500:
+                value = value[:500] + "…"
+            compact[key] = value
+        rows.append(json.dumps(compact, ensure_ascii=False, separators=(",", ":")))
+    return "\n".join(rows) if rows else "(no attempts yet)"
+
+
+def _runner_state_summary(state: dict[str, Any], status: dict[str, Any]) -> str:
+    spec = state.get("spec") or {}
+    budget = spec.get("budget") or {}
+    success = spec.get("success") or {}
+    best = state.get("best") or {}
+    last = state.get("last_eval") or {}
+    runner = state.get("runner") or {}
+    stops = int(state.get("stops") or 0)
+    remaining = _budget_parts(budget)
+    if budget.get("max_rounds") is not None:
+        remaining.append(f"{max(0, int(budget['max_rounds']) - stops)} rounds left")
+    if budget.get("max_wall_clock_s") is not None:
+        elapsed = max(0.0, time.time() - float(state.get("created") or time.time()))
+        left = max(0.0, float(budget["max_wall_clock_s"]) - elapsed)
+        remaining.append(f"{_duration(left)} wall clock left")
+    spent = _spent(state, None) or 0.0
+    if budget.get("max_cost_usd") is not None:
+        remaining.append(f"${max(0.0, float(budget['max_cost_usd']) - spent):.2f} cost left")
+    spend = _spend_entry(runner.get("spend"))
+    history = state.get("review_history") or []
+    recent_reviews = "; ".join(
+        f"r{row.get('round')}:{row.get('applied') or row.get('verdict')}" for row in history[-5:])
+    rows = [
+        f"Objective: {state.get('text')}",
+        f"Metric: {success.get('metric_key')} ({success.get('direction')}), target: {success.get('target')}",
+        f"Round completed: {stops}",
+        f"Verified best: {best.get('metric')} at round {best.get('round')}",
+        f"Verified last evaluation: {last.get('metric')} (decision {last.get('decision')}, "
+        f"error {last.get('error')})",
+        f"No-progress rounds: {state.get('no_progress_rounds', 0)}",
+        f"Budget left: {', '.join(remaining) if remaining else 'unlimited'}",
+        f"Spend: runner ${_runner_cost(state):.2f} (delegates ${spend['delegates_usd']:.2f}, "
+        f"orchestrator ${spend['orchestrator_usd']:.2f}, reserved ${spend['reserved_usd']:.2f}), "
+        f"reviewer ${float(state.get('reviewer_cost_usd') or 0.0):.2f}, total ${spent:.2f}",
+        f"Runner status: {runner.get('status') or status.get('status') or 'unknown'}, "
+        f"phase: {runner.get('phase') or status.get('phase')}",
+        f"Runner message: {runner.get('message') or status.get('message') or ''}",
+        f"Runner last error: {runner.get('last_error') or status.get('last_error') or ''}",
+        f"Directions: {' | '.join(spec.get('directions') or [])}",
+        f"Previous reviews ({len(history)}): {recent_reviews or 'none'}",
+        f"Pending advice: {state.get('advice')}",
+        f"Review settings: {json.dumps(spec.get('review') or {})}",
+    ]
+    return "\n".join(rows)
+
+
+def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[str, Any]) -> str:
+    cwd = _runner_cwd(state)
+    ledger = _runner_ledger_tail(state, status, 8)
+    workspace = _workspace_evidence(session_dir, cwd if cwd.is_dir() else None, 8000)
+    diff = _git_unified_diff(cwd) if cwd.is_dir() else ""
+    parts = [
+        "Supervisor state summary (verified by the out-of-band evaluator):",
+        _runner_state_summary(state, status),
+        "",
+        "<<<UNTRUSTED_DATA ledger tail (last 8 attempts)>>>",
+        ledger,
+        "",
+        "<<<UNTRUSTED_DATA workspace evidence>>>",
+        workspace,
+    ]
+    if diff:
+        parts += ["", "<<<UNTRUSTED_DATA git diff>>>", diff]
+    parts += ["", "<<<UNTRUSTED_DATA runner transcript>>>", "(runner mode has no session conversation)",
+              "<<<END_UNTRUSTED_DATA>>>"]
+    return "\n".join(parts)
+
+
 def _review_input(session_dir: Path, state: dict[str, Any]) -> str:
     info = session.info(session_dir)
     cwd = Path(str(info.get("cwd") or state.get("cwd") or "."))
@@ -1487,6 +1734,24 @@ def _review_v2(session_dir: Path, state: dict[str, Any],
                                max_tokens=512)
     base = {"ok": False, "verdict": None, "reason": "", "advice": "", "cost_usd": outcome.get("cost_usd", 0.0),
             "error": outcome.get("error")}
+    if not outcome.get("ok"):
+        return base
+    try:
+        parsed = _parse_review_json(outcome.get("text") or "")
+    except ValueError as exc:
+        base["error"] = f"Goal reviewer returned an invalid response: {exc}."
+        return base
+    return {"ok": True, "verdict": parsed["verdict"], "reason": parsed["reason"],
+            "advice": parsed["advice"], "cost_usd": outcome.get("cost_usd", 0.0), "error": None}
+
+
+def _review_runner(session_dir: Path, state: dict[str, Any], status: dict[str, Any],
+                   settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    input_text = _runner_review_input(session_dir, state, status)
+    outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT,
+                               max_tokens=512)
+    base = {"ok": False, "verdict": None, "reason": "", "advice": "",
+            "cost_usd": outcome.get("cost_usd", 0.0), "error": outcome.get("error")}
     if not outcome.get("ok"):
         return base
     try:
