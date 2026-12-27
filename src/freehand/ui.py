@@ -3767,9 +3767,10 @@ JSON_SCHEMA = 1          # of the events `-p --json` prints; raised when an even
 
 
 def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, message: str | None = None,
-                 overrides: dict[str, Any] | None = None) -> tuple[int, str]:
+                 overrides: dict[str, Any] | None = None, goal_mode: bool = False) -> tuple[int, str]:
     """Run a session without the interface. A new one works on its task.md; with *message* an earlier one gets that
-    as its next message (*overrides*: the model and effort for this run) and ends when the model replies."""
+    as its next message (*overrides*: the model and effort for this run) and ends when the model replies. With
+    *goal_mode* the session keeps taking turns while the /goal loop asks for one."""
     agent = Agent(session_dir)
     agent.log_to_stderr = False
     # Agent.__init__ keeps DEFAULT_CONFIG["workdir"] ("/app") until start()/run() reads config.json.
@@ -3787,6 +3788,64 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         renderer.emit({"type": "session", "schema": JSON_SCHEMA, "id": session_dir.name, "path": str(session_dir),
                        "version": __version__, "resumed": message is not None})
     tidied: list[bool] = []
+    goal_result: list[str | None] = []
+
+    def goal_cost() -> float | None:
+        return agent.meta.get("cost_usd") if agent.meta.get("cost_known", True) else None
+
+    def goal_event(kind: str, message: str = "", detail: str = "") -> None:
+        state = goal.present(goal.status(session_dir), cost_usd=goal_cost())
+        if json_out is not None:
+            renderer.emit({"type": "goal", "status": kind, "message": message, "detail": detail,
+                           "state": state})
+        elif kind in ("achieved", "paused", "stopped"):
+            renderer.notice(message or f"Goal {kind}.", "ok" if kind == "achieved" else "warn")
+            if detail and detail != message:
+                renderer.notice(detail, "warn")
+        elif detail:
+            renderer.notice(detail, "warn")
+
+    def run_goal_loop(agent: Agent, first: str) -> tuple[int, str, str]:
+        pending = first
+        settings = session.load_settings()
+        rc = 0
+        while True:
+            status, summary = agent.submit(pending, on_cancel=stopped, interactive=False)
+            if status not in ("replied", "done"):
+                state = goal.status(session_dir)
+                if state and state.get("active"):
+                    goal.pause(session_dir, reason=status or "turn_failed")
+                goal_event("paused", summary or f"Goal paused: the turn did not finish ({status}).")
+                rc = 2 if status in ("error", "stopped_usage_limit") else 4 if status == "context_full" else 3
+                goal_result.append(status)
+                return rc, status, summary
+            cost = goal_cost()
+            decision = goal.advance(
+                session_dir,
+                on_review=lambda: (goal_event("reviewing", goal.reviewing_message(settings)) if json_out
+                                   is not None else renderer.notice(goal.reviewing_message(settings), "dim")),
+                settings=settings, cost_usd=cost)
+            action = str(decision.get("action") or "none")
+            message = str(decision.get("message") or "")
+            detail = str(decision.get("detail") or "")
+            goal_event(action, message, detail)
+            if action == "continue":
+                pending = str(decision.get("message") or goal.KEEP_GOING)
+                rounds = int((goal.status(session_dir) or {}).get("stops") or 0)
+                if json_out is None:
+                    renderer.notice(f"Goal continuing (round {rounds}).", "dim")
+                continue
+            if action == "achieved":
+                goal_result.append("achieved")
+                return 0, status, message or goal.ACHIEVED
+            if action == "paused":
+                goal_result.append("paused")
+                return 4, status, message or "Goal paused."
+            if action == "stopped":
+                goal_result.append("stopped")
+                return 3, status, message or "Goal stopped."
+            goal_result.append(None)
+            return 0, status, summary
 
     def startup_error(problem: str, code: str) -> tuple[int, str]:
         console.print(Text(problem), soft_wrap=True)
@@ -3817,14 +3876,23 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             # a slash command that is a message is sent as the text it stands for, as the terminal sends it
             trusted = agent.cfg.get("project_instructions", True) is not False
             message = usercommands.expand(workdir, message, project=trusted, taken=COMMANDS) or message
-            # leaves the session idle, for the next message
-            status, summary = agent.submit(message, on_cancel=stopped, interactive=False)
-            rc = 1 if status in ("error", "stopped_usage_limit") else 0
+            if not goal_mode:
+                # leaves the session idle, for the next message
+                status, summary = agent.submit(message, on_cancel=stopped, interactive=False)
+                rc = 1 if status in ("error", "stopped_usage_limit") else 0
+            else:
+                rc, status, summary = run_goal_loop(agent, message)
     except SessionBusy as exc:
         return startup_error(str(exc), "session_busy")
     except KeyboardInterrupt:
         if not tidied:
             stopped()
+        if goal_mode:
+            state = goal.status(session_dir)
+            if state and state.get("active"):
+                goal.pause(session_dir, reason="interrupted")
+            goal_event("paused", "Goal paused: interrupted.")
+            goal_result.append("interrupted")
         if json_out is None:
             return 130, ""
         rc, status, summary = 130, "interrupted", agent.meta["finish_summary"]
@@ -3833,12 +3901,23 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         renderer.close_line()
     meta = agent.meta
     if json_out is not None:
-        renderer.emit({"type": "result", "status": status, "summary": summary,
-                       "session": str(session_dir), "model": agent.cfg.get("model"),
-                       "usage": {k: meta.get(k) for k in ("model_calls", "tool_calls", "input_tokens", "cached_tokens",
-                                                          "cache_write_tokens", "output_tokens", "cost_usd")}})
+        result = {"type": "result", "status": status, "summary": summary,
+                  "session": str(session_dir), "model": agent.cfg.get("model"),
+                  "usage": {k: meta.get(k) for k in ("model_calls", "tool_calls", "input_tokens", "cached_tokens",
+                                                     "cache_write_tokens", "output_tokens", "cost_usd")}}
+        if goal_mode:
+            if goal_result and goal_result[-1]:
+                result["status"] = goal_result[-1]
+            result["goal"] = goal.present(goal.status(session_dir), cost_usd=goal_cost())
+        renderer.emit(result)
         return rc, ""
     renderer.gap("done")
     # one line, which the terminal wraps if it must: rich broke it before "session", leaving a " ·" at the end
-    console.print(Text(f"{status_text(agent)} · {status} · session {session_dir}", style="dim"), soft_wrap=True)
+    if goal_mode:
+        shown = goal.present(goal.status(session_dir), cost_usd=goal_cost())
+        line = goal.describe(shown).replace("\n", " · ")
+        console.print(Text(f"{status_text(agent)} · {status} · {line} · session {session_dir}", style="dim"),
+                      soft_wrap=True)
+    else:
+        console.print(Text(f"{status_text(agent)} · {status} · session {session_dir}", style="dim"), soft_wrap=True)
     return rc, str(summary or "")

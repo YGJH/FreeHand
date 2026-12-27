@@ -173,6 +173,8 @@ loop, and the reviewer (if configured) returns structured JSON advice (`continue
 `/goal resume` pause and continue from the ledger, `/goal done` marks the goal achieved, `/goal final` runs the
 final gate once, and `/goal off` clears the goal. Interrupting a turn pauses the goal instead of clearing it.
 
+**Headless goal runs.** `freehand goal run --spec PATH [--cwd DIR] [--json]` creates a headless session and runs the same loop to achieved, paused or stopped. `freehand goal resume SESSION`, `status [SESSION]`, `pause [SESSION]`, `done [SESSION]`, `final [SESSION]` and `off [SESSION]` inspect or control an existing session's goal. With `SESSION` omitted they use the latest session in the current directory. `--json` prints machine-readable events, and exit codes are 0 for achieved or completed, 2 for errors, 3 for a budget or stopped goal, 4 for a paused goal, and 130 for an interrupt. Model and effort flags apply to `run` and `resume`.
+
 Additional folders are saved in your local Freehand settings for the selected project. The `@` picker inserts
 absolute paths for their files. Other projects have their own lists; the working directory and file preview and
 undo boundaries stay the same. In web and desktop, the project picker's **Additional folders…** menu also manages

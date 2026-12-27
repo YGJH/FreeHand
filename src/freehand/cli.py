@@ -732,6 +732,192 @@ def pick_session(cwd: Path, wanted: str | None, latest: bool) -> Path | None:
     return found[pick]["path"] if pick is not None else None
 
 
+def _goal_cost(d: Path) -> float | None:
+    from freehand import session
+    meta = session.info(d).get("meta") or {}
+    if not meta.get("cost_known", True):
+        return None
+    cost = meta.get("cost_usd")
+    return float(cost) if isinstance(cost, (int, float)) else None
+
+
+def _goal_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    return {k: v for k, v in (
+        ("model", getattr(args, "session_model", None)),
+        ("reasoning_effort", getattr(args, "session_effort", None)),
+        ("provider", getattr(args, "provider", None)),
+        ("api_base", getattr(args, "api_base", None)),
+        ("api_key_env", getattr(args, "api_key_env", None)),
+    ) if v}
+
+
+def _goal_session(wanted: str | None) -> tuple[Path | None, str | None, str]:
+    from freehand import session
+    if wanted:
+        matches = session.matching_sessions(wanted)
+        if len(matches) != 1:
+            if not matches:
+                return None, f"No session matches {wanted!r} (see `freehand sessions --all`).", \
+                    "session_not_found"
+            return None, f"{wanted!r} is ambiguous; use more of the session ID.", "session_not_unique"
+        return matches[0], None, ""
+    cwd = Path.cwd()
+    rows = session.for_cwd(cwd, interactive_only=False)
+    if rows:
+        return rows[0]["path"], None, ""
+    root = session.sessions_dir()
+    if root.is_dir():
+        found = [session.info(p) for p in root.iterdir()
+                 if p.is_dir() and (p / "session.json").exists()]
+        mine = sorted((r for r in found if r.get("cwd") == str(cwd)),
+                      key=lambda r: r.get("asked") or 0, reverse=True)
+        if mine:
+            return mine[0]["path"], None, ""
+    return None, "No session in this directory.", "session_not_found"
+
+
+def cmd_goal(args: argparse.Namespace) -> int:
+    """Headless `freehand goal`: run, resume, inspect and control the spec-driven /goal loop."""
+    from rich.console import Console
+
+    from freehand import goal, session, ui
+    from freehand.runtime import calltrace
+    action = args.goal_action
+    as_json = bool(getattr(args, "json", False))
+    if action == "run":
+        cwd = Path(getattr(args, "cwd", ".") or ".").resolve()
+        spec = Path(args.spec)
+        if not spec.is_absolute():
+            spec = cwd / spec
+        try:
+            if not cwd.is_dir():
+                raise goal.GoalError(f"Working directory not found: {cwd}")
+            goal.load_spec(spec, cwd)
+        except goal.GoalError as exc:
+            return startup_error(str(exc), "invalid_goal_spec", as_json)
+        overrides = _goal_overrides(args)
+        trusted = session.trust(cwd) is True
+        if not trusted and (session.project_files(cwd) or
+                            session.skills(cwd) != session.skills(cwd, project=False)):
+            print(UNTRUSTED_HEADLESS, file=sys.stderr)
+        d = session.create(cwd, interactive=False, overrides=overrides)
+        try:
+            state = goal.start_spec(d, spec, cwd=cwd, cost_usd=0.0)
+        except goal.GoalError as exc:
+            shutil.rmtree(d, ignore_errors=True)
+            shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
+            return startup_error(str(exc), "invalid_goal_spec", as_json)
+        first = session.context_block(cwd, project=trusted) + goal.initial_message(state["text"], state) + "\n"
+        (d / "task.md").write_text(first, encoding="utf-8")
+        console = Console(stderr=True, highlight=False)
+        json_out = sys.stdout if as_json else None
+        rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=first,
+                                      overrides=overrides, goal_mode=True)
+        if summary and not as_json:
+            print(summary, file=sys.stdout if rc == 0 else sys.stderr)
+        return rc
+    d, problem, code = _goal_session(getattr(args, "session", None))
+    if d is None:
+        return startup_error(problem or "No session found.", code, as_json)
+    if action == "resume":
+        state = goal.status(d)
+        if not state or not state.get("text"):
+            return startup_error("No goal is set.", "no_goal", as_json)
+        if state.get("achieved"):
+            shown = goal.present(state, cost_usd=_goal_cost(d))
+            message = "The goal is already achieved."
+            if as_json:
+                print(json.dumps({"goal": shown, "message": message, "status": "achieved"}), flush=True)
+            else:
+                print(goal.describe(shown))
+            return 0
+        if not state.get("active"):
+            resumed = goal.resume(d)
+            if resumed is None:
+                return startup_error("No goal is set.", "no_goal", as_json)
+            state = resumed
+        message = goal.continuation(state)
+        overrides = _goal_overrides(args)
+        bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
+        if bound:
+            flags = ", ".join("--" + k.replace("_", "-") for k in bound)
+            print(f"Ignored for a resumed session: {flags}.", file=sys.stderr)
+        console = Console(stderr=True, highlight=False)
+        json_out = sys.stdout if as_json else None
+        rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=message,
+                                      overrides={k: v for k, v in overrides.items() if k not in bound},
+                                      goal_mode=True)
+        if summary and not as_json:
+            print(summary, file=sys.stdout if rc == 0 else sys.stderr)
+        return rc
+    if action == "status":
+        state = goal.status(d)
+        if not state or not state.get("text"):
+            return startup_error("No goal is set.", "no_goal", as_json)
+        shown = goal.present(state, cost_usd=_goal_cost(d))
+        if as_json:
+            print(json.dumps(shown), flush=True)
+        else:
+            print(goal.describe(shown))
+        return 0
+    if action == "pause":
+        state = goal.pause(d)
+        if state is None:
+            return startup_error("No goal is set.", "no_goal", as_json)
+        shown = goal.present(state, cost_usd=_goal_cost(d))
+        message = "Goal paused."
+        if as_json:
+            print(json.dumps({"goal": shown, "message": message, "status": "paused"}), flush=True)
+        else:
+            print(message)
+            if shown:
+                print(goal.describe(shown))
+        return 0
+    if action == "done":
+        state = goal.mark_done(d)
+        if state is None:
+            return startup_error("No goal is set.", "no_goal", as_json)
+        shown = goal.present(state, cost_usd=_goal_cost(d))
+        achieved = bool(state.get("achieved"))
+        message = (f"Goal marked done ({state.get('achieved_by') or 'human'})." if achieved
+                   else "Goal marked done, but the final evaluation failed.")
+        status = "achieved" if achieved else "stopped"
+        if as_json:
+            print(json.dumps({"goal": shown, "message": message, "status": status}), flush=True)
+        else:
+            print(message)
+            if shown:
+                print(goal.describe(shown))
+        return 0 if achieved else 3
+    if action == "final":
+        result = goal.run_final(d)
+        if result.get("action") == "error":
+            return startup_error(str(result.get("message") or "Final evaluation failed."), "goal_error", as_json)
+        shown = goal.present(goal.status(d), cost_usd=_goal_cost(d))
+        status = str(result.get("action") or "none")
+        message = str(result.get("message") or status)
+        detail = result.get("detail")
+        if as_json:
+            print(json.dumps({"goal": shown, "message": message, "detail": detail, "status": status,
+                              "action": status}), flush=True)
+        else:
+            print(message)
+            if detail and detail != message:
+                print(str(detail))
+            if shown:
+                print(goal.describe(shown))
+        return 0 if status in ("achieved", "continue") else 3
+    if action == "off":
+        goal.stop(d)
+        message = "Goal cleared"
+        if as_json:
+            print(json.dumps({"goal": None, "message": message, "status": "cleared"}), flush=True)
+        else:
+            print(message)
+        return 0
+    return 2
+
+
 def cmd_delegate(args: argparse.Namespace) -> int:
     """Run a sub-agent in an independent session and print its final report."""
     from freehand import subagent
@@ -1548,6 +1734,41 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", help=f"model slug (default: preset model, or {CHECK_MODEL} on ChatGPT)")
     p.add_argument("--effort", default="low", choices=["low", "medium", "high"], help="reasoning effort (default low)")
     p.set_defaults(func=cmd_check)
+    p = sub.add_parser("goal", help="run, resume, inspect and control the spec-driven /goal loop headlessly")
+    g = p.add_subparsers(dest="goal_action", required=True)
+
+    def goal_leaf(name: str, help_text: str, *, spec: bool = False) -> argparse.ArgumentParser:
+        sp = g.add_parser(name, help=help_text)
+        sp.add_argument("session", nargs="?", metavar="SESSION", help="session ID (unique prefix; default: latest "
+                        "session in this directory)")
+        if spec:
+            sp.add_argument("--spec", required=True, metavar="PATH", help="goal spec JSON (relative to --cwd)")
+            sp.add_argument("--cwd", metavar="DIR", default=".", help="project directory (default: current directory)")
+        sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                        help="print JSON on stdout")
+        for opt, dest, text in (
+            ("--model", "session_model", "model for this run"),
+            ("--effort", "session_effort", "reasoning effort for this run"),
+            ("--provider", "provider", "model API for a new session"),
+            ("--api-base", "api_base", "API base URL for a new session"),
+            ("--api-key-env", "api_key_env", "environment variable holding the API key"),
+        ):
+            extra: dict[str, Any] = {"dest": dest, "default": argparse.SUPPRESS, "help": text}
+            if opt == "--effort":
+                extra["choices"] = ["none", "low", "medium", "high", "xhigh", "max", "persistent"]
+            if opt == "--provider":
+                extra["choices"] = list(providers.PROVIDERS)
+            sp.add_argument(opt, **extra)
+        sp.set_defaults(func=cmd_goal)
+        return sp
+
+    goal_leaf("run", "start a new headless session on a goal spec and run the loop", spec=True)
+    goal_leaf("resume", "resume the goal of a session and keep running its loop")
+    goal_leaf("status", "show the goal of a session")
+    goal_leaf("pause", "pause the goal of a session")
+    goal_leaf("done", "mark the goal of a session done")
+    goal_leaf("final", "run the final evaluation of a session's goal")
+    goal_leaf("off", "clear the goal of a session")
     commands = set(sub.choices)
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
     args = parse(parser, rest)
