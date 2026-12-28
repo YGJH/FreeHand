@@ -371,8 +371,11 @@ def load_spec(path: str | Path, cwd: Path) -> dict[str, Any]:
     allow_achieved = review_raw.get("allow_achieved", False)
     if not isinstance(allow_achieved, bool):
         raise GoalError("review.allow_achieved must be true or false.")
-    stall_rounds = None if review_raw.get("stall_rounds") is None else _integer(
-        review_raw.get("stall_rounds"), "review.stall_rounds")
+    if "stall_rounds" in review_raw:
+        raw_stall = review_raw.get("stall_rounds")
+        stall_rounds = None if raw_stall is None else _integer(raw_stall, "review.stall_rounds")
+    else:
+        stall_rounds = 2
     review = {"every": every, "allow_achieved": allow_achieved, "stall_rounds": stall_rounds}
 
     directions_raw = raw.get("directions")
@@ -2029,7 +2032,21 @@ def continuation(state: dict[str, Any] | None) -> str:
         if last.get("error"):
             desc += f", error: {last['error']}"
         lines.append(desc)
-    lines.append(f"- No-progress rounds: {int(state.get('no_progress_rounds') or 0)}")
+    no_progress = int(state.get("no_progress_rounds") or 0)
+    lines.append(f"- No-progress rounds: {no_progress}")
+    stuck = (no_progress > 0 or last.get("decision") in ("discard", "invalid")
+             or bool(last.get("duplicate_of")))
+    if stuck:
+        lines.append(f"- No-progress warning: {no_progress} consecutive round(s) did not improve the verified "
+                     "metric.")
+        if last.get("duplicate_of"):
+            lines.append("- Duplicate deliverable: the last artifact is structurally identical to attempt "
+                         f"{last['duplicate_of']}.")
+        lines.append("- Do not repeat your previous reply or the same approach. Try a substantively different "
+                     "method, or gather new evidence first (papers, competition discussions, data, error "
+                     "analysis), then change the deliverable.")
+        lines.append("- Before replying again, make a concrete change to the deliverable or run a new "
+                     "investigation step; a status report alone is not progress.")
     budget = spec.get("budget") or {}
     remaining: list[str] = []
     if budget.get("max_rounds") is not None:
@@ -2446,6 +2463,20 @@ def review(session_dir: Path, goal_text: str, settings: dict[str, Any] | None = 
 
 # ---- advance --------------------------------------------------------------------------------------------------
 
+def _recent_assistant_replies(session_dir: Path, limit: int = 3) -> list[str]:
+    try:
+        from freehand import export
+        replies: list[str] = []
+        for entry in export.timeline(session_dir):
+            if entry.get("kind") == "assistant":
+                text = " ".join(str(entry.get("text") or "").split())
+                if text:
+                    replies.append(text)
+        return replies[-limit:]
+    except Exception:  # noqa: BLE001 -- a reply-history error must not stop the goal loop
+        return []
+
+
 def _advance_legacy(session_dir: Path, on_review: Callable[[], None] | None,
                     settings: dict[str, Any] | None) -> dict[str, Any]:
     state = read(session_dir)
@@ -2489,10 +2520,26 @@ def _advance_legacy(session_dir: Path, on_review: Callable[[], None] | None,
             if not save(state):
                 return {"action": "none"}
             return {"action": "achieved", "message": ACHIEVED, "detail": detail}
+    replies = _recent_assistant_replies(session_dir)
+    message = KEEP_GOING
+    if len(replies) >= 2 and replies[-1] == replies[-2]:
+        trailing = 1
+        for reply in reversed(replies[:-1]):
+            if reply != replies[-1]:
+                break
+            trailing += 1
+        state["repeat_warnings"] = int(state.get("repeat_warnings") or 0) + 1
+        message = (
+            "Keep going, but do not repeat your previous reply. Your last "
+            f"{trailing} replies were effectively the same and no new work was reported. "
+            "Try a substantively different approach, or gather new evidence first (papers, "
+            "competition discussions, data, error analysis), then make a concrete change "
+            "before replying."
+        )
     if not save(state):
         return {"action": "none"}
     notice_detail = detail if detail and state.get("last_review") != "continue" else ""
-    return {"action": "continue", "message": KEEP_GOING, "detail": notice_detail}
+    return {"action": "continue", "message": message, "detail": notice_detail}
 
 
 def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable[[], None] | None = None,
