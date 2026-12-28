@@ -829,6 +829,10 @@ class Controller:
         """The messages the person sent as turns (not the ones delivered mid-turn), oldest first."""
         return [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
 
+    def goal_history(self) -> dict[str, Any]:
+        """The goal's per-round scores, for the score chart in the web interface."""
+        return goal.score_history(self.dir)
+
     def goal_command(self, text: str) -> dict[str, Any]:
         """The web `/goal` command: set, show, clear, pause, resume, done, final or spec-driven start."""
         try:

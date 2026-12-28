@@ -2378,6 +2378,68 @@ def present(state: dict[str, Any] | None, *, cost_usd: float | None = None,
     return out
 
 
+def _history_ledger_path(session_dir: Path, state: dict[str, Any]) -> Path:
+    if state.get("mode") == "runner":
+        runner = state.get("runner") or {}
+        return _runner_ledger_path(state, {"ledger_file": runner.get("ledger_file")})
+    return _ledger_path(session_dir)
+
+
+def _metric_number(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        return None
+    return value
+
+
+def score_history(session_dir: Path, state: dict[str, Any] | None = None,
+                  limit: int = 200) -> dict[str, Any]:
+    """Each round's evaluated metric for the score chart; invalid attempts keep their round with no metric."""
+    state = (read(session_dir) if state is None else state) or {}
+    spec = state.get("spec") if isinstance(state.get("spec"), dict) else {}
+    success = spec.get("success") if isinstance(spec.get("success"), dict) else {}
+    direction = success.get("direction") if success.get("direction") in ("min", "max") else "min"
+    path = _history_ledger_path(session_dir, state)
+    try:
+        lines = [line for line in path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
+    except OSError:
+        lines = []
+    rows: list[dict[str, Any]] = []
+    for index, line in enumerate(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        metric = _metric_number(row.get("metric"))
+        valid = row.get("valid")
+        valid = metric is not None if valid is None else bool(valid)
+        round_no = row.get("round")
+        if isinstance(round_no, bool) or not isinstance(round_no, int):
+            round_no = index
+        at = row.get("at")
+        rows.append({
+            "round": round_no,
+            "attempt": "" if row.get("attempt") is None else str(row.get("attempt")),
+            "metric": metric if valid else None,
+            "valid": bool(valid and metric is not None),
+            "decision": str(row.get("decision") or ""),
+            "best_improved": bool(row.get("best_improved")),
+            "delta": _metric_number(row.get("delta")),
+            "at": at if isinstance(at, (int, float)) and not isinstance(at, bool) else None,
+        })
+    best = state.get("best") if isinstance(state.get("best"), dict) else {}
+    best_round = best.get("round")
+    return {
+        "metric_key": str(success.get("metric_key") or "score"),
+        "direction": direction,
+        "target": _metric_number(success.get("target")),
+        "best_metric": _metric_number(best.get("metric")),
+        "best_round": best_round if isinstance(best_round, int) and not isinstance(best_round, bool) else None,
+        "points": rows[-max(1, int(limit)):],
+    }
+
+
 def describe(state: dict[str, Any] | None) -> str:
     if not state or not state.get("text"):
         return "No goal is set. Use /goal TEXT to set one, or /goal off to clear it."

@@ -1438,8 +1438,30 @@ dialog.settings .tabs nav button.on { background: var(--fill-strong); color: var
 dialog.settings .pane { margin-top: 40px; padding: 0; overflow: visible; display: block;
   animation: fade-in .18s var(--ease); }
 dialog.settings .pane .workbench, dialog.settings .settings-more .workbench { display: block; padding: 0; }
-.goal-chip { color: var(--muted); font-variant-numeric: tabular-nums; max-width: 320px; overflow: hidden;
+.goal-chip { color: var(--muted); font-variant-numeric: tabular-nums; max-width: 420px; overflow: hidden;
              text-overflow: ellipsis; white-space: nowrap; }
+/* the goal chip's score chart: a small window over the composer */
+.pop.goal-panel { width: min(300px, calc(100vw - 16px)); padding: 12px; display: flex; flex-direction: column;
+                  gap: 8px; }
+.goal-panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.goal-panel-title { font-size: var(--text-m); font-weight: 600; color: var(--soft); }
+.goal-panel-round { font-size: var(--text-s); color: var(--faint); font-variant-numeric: tabular-nums; }
+.goal-panel-value-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+                        flex-wrap: wrap; }
+.goal-panel-value { font-size: var(--text-2xl); font-weight: 600; letter-spacing: -.02em; color: var(--ink);
+                    font-variant-numeric: tabular-nums; line-height: 1.1; }
+.goal-panel-meta { display: flex; gap: 8px; flex-wrap: wrap; font-size: var(--text-s); color: var(--muted);
+                   font-variant-numeric: tabular-nums; }
+.goal-panel svg { display: block; width: 100%; height: 88px; overflow: visible; }
+.goal-chart-base { stroke: var(--hair); stroke-width: 1; }
+.goal-chart-target { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; opacity: .7; }
+.goal-chart-line { fill: none; stroke: var(--violet); stroke-width: 1.8; stroke-linecap: round;
+                   stroke-linejoin: round; }
+.goal-chart-dot { fill: var(--raised); stroke: var(--violet); stroke-width: 1.4; }
+.goal-chart-dot.best { fill: var(--violet); stroke: var(--raised); stroke-width: 1.2; }
+.goal-chart-axis { display: flex; justify-content: space-between; gap: 8px; font-size: var(--text-xs);
+                   color: var(--faint); font-variant-numeric: tabular-nums; }
+.goal-panel-empty { margin: 2px 0 0; font-size: var(--text-m); color: var(--muted); }
 dialog.settings .goal-reviewer-controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
   justify-content: flex-end; }
 dialog.settings .goal-reviewer-controls input[type="text"] { width: 160px; margin-top: 0; }

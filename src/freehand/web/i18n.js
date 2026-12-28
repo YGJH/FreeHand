@@ -117,6 +117,10 @@
     "The agent that checks whether a /goal is achieved. Not set disables /goal mode.":
       "检查 /goal 是否达成的代理。未设置时禁用 /goal 模式。",
     "Goal reviewer saved": "目标审阅代理已保存", "Goal mode disabled": "目标模式已禁用",
+    "Goal score": "目标分数", "Goal score by round": "每轮目标分数",
+    "Waiting for the evaluator setup.": "等待评估器设置完成。",
+    "No evaluated rounds yet.": "还没有评估轮次。",
+    "Loading score history…": "正在加载分数历史…", "Could not load the score history.": "无法加载分数历史。",
     "Skill name": "技能名称", "New skill": "新建技能", "Save skill": "保存技能", "Edit": "编辑",
     "Import SKILL.md": "导入 SKILL.md", "Install & edit skills": "安装与编辑技能", "Your instructions": "你的指令",
     "Endpoint & gateway": "服务地址与网关", "Language & shortcuts": "语言与快捷键",

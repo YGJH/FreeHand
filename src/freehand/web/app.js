@@ -1941,6 +1941,7 @@ function showEvent(ev) {
       break;
     case "goal":
       if (ev.state) setState(ev.state);
+      if (typeof refreshGoalPanel === "function") refreshGoalPanel();
       if (ev.message && !view.replaying) {
         if (ev.status === "reminder" || ev.status === "unavailable") notice(ev.message);
         else toast(ev.message);
@@ -1949,6 +1950,7 @@ function showEvent(ev) {
     case "hello":
     case "idle":
       setState(ev.state);
+      if (ev.type === "idle" && typeof refreshGoalPanel === "function") refreshGoalPanel();
       if (!ev.state?.retry) { view.retry = null; drawRetry(); }
       if (ev.state?.retry && atWork(ev.state)) retryState(ev.state.retry);
       if (ev.state?.transport_notice && atWork(ev.state)) transportNotice(ev.state.transport_notice);
@@ -3373,11 +3375,22 @@ function drawModel() {
   chip.hidden = !from.model;
 }
 
+const metricText = (value) => {
+  const number = Number(value);
+  return Number.isFinite(number) ? number.toLocaleString(undefined, { maximumFractionDigits: 4 }) : "";
+};
+
 function drawGoal() {
   const chip = $("goal-chip");
   if (!chip) return;
   const goal = view.state?.goal;
-  if (!goal || !goal.text) { chip.hidden = true; return; }
+  const panel = document.querySelector(".pop.goal-panel");
+  if (!goal || !goal.text) {
+    chip.hidden = true;
+    if (panel) closeMenus();
+    return;
+  }
+  if (panel && panel.dataset.session !== view.session) closeMenus();
   chip.hidden = false;
   chip.title = goal.text;
   const parts = [];
@@ -3389,9 +3402,149 @@ function drawGoal() {
       if (goal.next_review != null) parts.push(`review in ${goal.next_review}`);
     }
   } else parts.push("Goal paused");
+  const score = goal.best_metric ?? goal.last_metric;
+  if (score != null && Number.isFinite(Number(score))) {
+    parts.push(`${goal.best_metric != null ? "score" : "last"} ${metricText(score)}`);
+  }
   if (goal.cost_usd != null) parts.push(`$${Number(goal.cost_usd).toFixed(2)}`);
   if (goal.created) parts.push(duration(Math.max(0, Date.now() / 1000 - goal.created)));
   chip.textContent = parts.join(" · ");
+}
+
+// A small chart of each round's score, opened from the goal chip and kept current while it is open.
+function goalScoreChart(data) {
+  const rows = (data?.points || []).slice().sort((a, b) => (a.round ?? 0) - (b.round ?? 0));
+  const valid = rows.filter((p) => p.valid !== false && p.metric != null && Number.isFinite(Number(p.metric)));
+  if (!valid.length) return null;
+  const ns = "http://www.w3.org/2000/svg";
+  const width = 260, height = 84, left = 4, right = 4, top = 8, bottom = 8;
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "Goal score by round");
+  const node = (name, attrs = {}) => {
+    const element = document.createElementNS(ns, name);
+    for (const [key, value] of Object.entries(attrs)) element.setAttribute(key, String(value));
+    return element;
+  };
+  const values = valid.map((p) => Number(p.metric));
+  const target = data?.target != null && Number.isFinite(Number(data.target)) ? Number(data.target) : null;
+  const domain = target != null ? [...values, target] : values;
+  let lo = Math.min(...domain), hi = Math.max(...domain);
+  if (lo === hi) { const pad = Math.abs(lo) * 0.05 || 1; lo -= pad; hi += pad; }
+  const first = rows[0]?.round ?? 0, last = rows[rows.length - 1]?.round ?? first;
+  const x = (round) => (last === first ? width / 2
+    : left + ((round - first) / (last - first)) * (width - left - right));
+  const y = (value) => top + (1 - (value - lo) / (hi - lo)) * (height - top - bottom);
+  svg.append(node("line", { class: "goal-chart-base", x1: left, x2: width - right,
+                            y1: height - bottom, y2: height - bottom }));
+  if (target != null) {
+    svg.append(node("line", { class: "goal-chart-target", x1: left, x2: width - right,
+                              y1: y(target), y2: y(target) }));
+  }
+  const d = valid.map((p, index) => `${index ? "L" : "M"}${x(p.round ?? 0).toFixed(1)} `
+    + `${y(Number(p.metric)).toFixed(1)}`).join(" ");
+  if (valid.length > 1) svg.append(node("path", { class: "goal-chart-line", d }));
+  const best = data?.best_metric != null ? Number(data.best_metric) : null;
+  valid.forEach((p, index) => {
+    const value = Number(p.metric);
+    const isBest = p.best_improved || (best != null && Math.abs(value - best) <= 1e-9);
+    const cls = `goal-chart-dot${isBest ? " best" : ""}${index === valid.length - 1 ? " latest" : ""}`;
+    const dot = node("circle", { class: cls, cx: x(p.round ?? 0).toFixed(1), cy: y(value).toFixed(1),
+                                 r: isBest ? 3.3 : 2.4 });
+    const title = document.createElementNS(ns, "title");
+    title.textContent = `round ${p.round ?? 0}: ${metricText(value)}${p.decision ? ` (${p.decision})` : ""}`;
+    dot.append(title);
+    svg.append(dot);
+  });
+  const axis = el("div", "goal-chart-axis");
+  axis.append(el("span", "", metricText(lo)), el("span", "", `round ${first}–${last}`),
+    el("span", "", metricText(hi)));
+  return { svg, axis };
+}
+
+function goalPanelContent(data, error) {
+  const goal = view.state?.goal || {};
+  const nodes = [];
+  const head = el("div", "goal-panel-head");
+  head.append(el("span", "goal-panel-title", "Goal score"));
+  if (goal.rounds != null) head.append(el("span", "goal-panel-round", `round ${goal.rounds}`));
+  nodes.push(head);
+  const knownBest = data?.best_metric ?? goal.best_metric;
+  const value = knownBest ?? goal.last_metric;
+  if (value != null && Number.isFinite(Number(value))) {
+    const row = el("div", "goal-panel-value-row");
+    row.append(el("span", "goal-panel-value", metricText(value)));
+    const meta = el("div", "goal-panel-meta");
+    const bestRound = data?.best_round ?? goal.best_round;
+    meta.append(el("span", "", knownBest != null
+      ? (bestRound != null ? `best · round ${bestRound}` : "best") : "last"));
+    if (knownBest != null && goal.last_metric != null && Number(goal.last_metric) !== Number(knownBest)) {
+      meta.append(el("span", "", `last ${metricText(goal.last_metric)}`));
+    }
+    const target = data?.target ?? goal.spec?.success?.target;
+    const direction = data?.direction || goal.spec?.success?.direction;
+    if (target != null && Number.isFinite(Number(target))) {
+      meta.append(el("span", "", `target ${direction === "max" ? "↑" : "↓"} ${metricText(target)}`));
+    }
+    row.append(meta);
+    nodes.push(row);
+  }
+  if (data) {
+    const chart = goalScoreChart(data);
+    if (chart) nodes.push(chart.svg, chart.axis);
+    else if (goal.mode === "setup") nodes.push(el("p", "goal-panel-empty", "Waiting for the evaluator setup."));
+    else nodes.push(el("p", "goal-panel-empty", "No evaluated rounds yet."));
+  } else if (error) nodes.push(el("p", "goal-panel-empty", "Could not load the score history."));
+  else nodes.push(el("p", "goal-panel-empty", "Loading score history…"));
+  return nodes;
+}
+
+function toggleGoalPanel() {
+  const anchor = $("goal-chip");
+  if (!anchor || anchor.hidden || !view.session) return;
+  if (toggleMenuClosed(anchor)) return;
+  closeMenus();
+  view.menuFrom = anchor;
+  anchor.setAttribute("aria-expanded", "true");
+  const pop = el("div", "pop goal-panel");
+  pop.setAttribute("role", "dialog");
+  pop.setAttribute("aria-label", "Goal score");
+  pop.tabIndex = -1;
+  pop.dataset.session = view.session;
+  document.body.append(pop);
+  const sid = view.session;
+  let token = 0;
+  const place = () => {
+    const box = anchor.getBoundingClientRect();
+    const left = Math.min(Math.max(box.left, 8), innerWidth - pop.offsetWidth - 8);
+    const below = box.bottom + 6 + pop.offsetHeight < innerHeight && box.bottom < innerHeight / 2;
+    pop.style.left = `${left}px`;
+    pop.style.top = `${below ? box.bottom + 6 : Math.max(box.top - pop.offsetHeight - 6, 8)}px`;
+    growFrom(pop, box, left, below);
+  };
+  const render = (data, error) => {
+    if (!pop.isConnected) return;
+    pop.replaceChildren(...goalPanelContent(data, error));
+    place();
+  };
+  const load = () => {
+    const mine = ++token;
+    api(at("goal-history")).then((data) => {
+      if (mine === token && pop.isConnected && view.session === sid) render(data, null);
+    }).catch((err) => {
+      if (mine === token && pop.isConnected && view.session === sid) render(null, err);
+    });
+  };
+  pop._reload = load;
+  render(null, null);
+  watchMenu(pop, anchor);
+  load();
+}
+
+function refreshGoalPanel() {
+  const pop = document.querySelector(".pop.goal-panel");
+  if (pop?._reload) pop._reload();
 }
 
 function hint() {
@@ -7383,6 +7536,7 @@ for (const kind of ["mouseenter", "focus"]) {
   $("service").addEventListener(kind, () => drawService(serviceLimits.name || "", true));
 }
 $("model").addEventListener("click", () => pickModelAndEffort());
+$("goal-chip").addEventListener("click", () => toggleGoalPanel());
 $("drawer-close").addEventListener("click", closeDrawer);
 $("latest").addEventListener("click", () => {
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) { toBottom(); return; }

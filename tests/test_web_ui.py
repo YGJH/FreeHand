@@ -64,6 +64,58 @@ def test_preview_is_readonly_capped_authenticated_and_root_restricted(client):
     assert client.request(prefix + "image.png")[1]["kind"] == "image"
 
 
+def test_goal_chip_shows_score_and_opens_the_score_chart(client, chrome_page):
+    from freehand import goal, session as session_mod
+    from browser_ui import click
+
+    session_mod.set_trust(client.hub.cwd, True)
+    sid = client.request("/api/sessions", {})[1]["id"]
+    d = client.hub.controller(sid).dir
+    base = {"version": 2, "text": "minimize the score", "active": True, "stops": 3, "created": 100.0,
+            "spec": {"success": {"metric_key": "score", "direction": "min", "target": 4}},
+            "best": {"metric": 5.5, "round": 3}, "last_eval": {"metric": 5.5, "round": 3}}
+    goal.write(d, base)
+    rows = [
+        {"attempt": "000", "round": 0, "valid": True, "metric": 10.0, "decision": "baseline",
+         "best_improved": True, "at": 101.0},
+        {"attempt": "001", "round": 1, "valid": True, "metric": 8.0, "decision": "keep",
+         "best_improved": True, "delta": -2.0, "at": 102.0},
+        {"attempt": "002", "round": 2, "valid": True, "metric": 8.0, "decision": "discard", "at": 103.0},
+        {"attempt": "003", "round": 3, "valid": True, "metric": 5.5, "decision": "keep",
+         "best_improved": True, "delta": -2.5, "at": 104.0},
+    ]
+    ledger = d / ".state" / "goal" / "ledger.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    page = chrome_page
+    page.navigate(server.address(client.httpd, client.hub) + "#" + sid)
+    page.wait_for(f"view.session === {json.dumps(sid)} && Boolean(view.state?.goal?.best_metric)")
+    assert "score 5.5" in page.eval("$('goal-chip').textContent")
+
+    click(page, "#goal-chip")
+    page.wait_for("Boolean(document.querySelector('.pop.goal-panel .goal-chart-line'))")
+    assert page.eval("document.querySelector('.goal-panel-value').textContent") == "5.5"
+    meta = page.eval("document.querySelector('.goal-panel-meta').textContent")
+    assert "best · round 3" in meta and "target ↓ 4" in meta
+    assert page.eval("document.querySelectorAll('.goal-chart-dot').length") == 4
+    assert page.eval("Boolean(document.querySelector('.goal-chart-target'))")
+
+    # A new evaluated round refreshes the open panel before the next turn.
+    rows.append({"attempt": "004", "round": 4, "valid": True, "metric": 4.5, "decision": "keep",
+                 "best_improved": True, "delta": -1.0, "at": 105.0})
+    ledger.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    updated = {**base, "stops": 4, "best": {"metric": 4.5, "round": 4},
+               "last_eval": {"metric": 4.5, "round": 4}}
+    goal.write(d, updated)
+    shown = {**updated, "rounds": 4, "next_review": 2, "best_metric": 4.5, "best_round": 4, "last_metric": 4.5}
+    page.eval("show({type: 'goal', status: 'continue', state: {...view.state, goal: "
+              + json.dumps(shown) + "}})")
+    page.wait_for("document.querySelectorAll('.goal-chart-dot').length === 5")
+    assert page.eval("document.querySelector('.goal-panel-value').textContent") == "4.5"
+    click(page, "#goal-chip")
+    assert page.eval("!document.querySelector('.pop.goal-panel')")
+
+
 def test_table_selection_tolerates_drag_past_first_letter_but_allows_crossing_columns(page):
     table = "| Sender | Summary |\n| --- | --- |\n| Microsoft Teams | Example " + "message " * 40 + "|"
     page.eval(f"log.replaceChildren(sayNode({json.dumps(table)}))")

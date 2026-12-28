@@ -1167,6 +1167,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json(preview)
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "context":
             self.json(hub.controller(parts[2]).context())
+        elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "goal-history":
+            self.json(hub.controller(parts[2]).goal_history())
         elif len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "export":
             c = hub.controller(parts[2])
             md = query.get("format") == "md"

@@ -125,6 +125,40 @@ def test_goal_present_shows_rounds_next_review_cost_and_elapsed():
     assert goal.present({**state, "achieved": True}, cost_usd=2.5, now=160.0)["next_review"] is None
 
 
+def test_score_history_lists_rounds_and_serves_the_goal_chart(isolated_home, tmp_path):
+    client = Client(tmp_path / "project")
+    try:
+        session.set_trust(client.hub.cwd, True)
+        sid = client.request("/api/sessions", {})[1]["id"]
+        d = client.hub.controller(sid).dir
+        goal.write(d, {
+            "version": 2, "text": "minimize the score", "active": True, "stops": 3, "created": 100.0,
+            "spec": {"success": {"metric_key": "score", "direction": "min", "target": 4}},
+            "best": {"metric": 4.0, "round": 3}, "last_eval": {"metric": 4.0, "round": 3},
+        })
+        rows = [
+            {"attempt": "000", "round": 0, "valid": True, "metric": 10.0, "decision": "baseline",
+             "best_improved": True, "at": 101.0},
+            {"attempt": "001", "round": 1, "valid": True, "metric": 7.5, "decision": "keep",
+             "best_improved": True, "delta": -2.5, "at": 102.0},
+            {"attempt": "002", "round": 2, "valid": False, "metric": None, "decision": "invalid", "at": 103.0},
+            {"attempt": "003", "round": 3, "valid": True, "metric": 4.0, "decision": "keep",
+             "best_improved": True, "delta": -3.5, "at": 104.0},
+        ]
+        ledger = d / ".state" / "goal" / "ledger.jsonl"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+        history = goal.score_history(d)
+        assert history["metric_key"] == "score" and history["direction"] == "min"
+        assert history["target"] == 4.0 and history["best_metric"] == 4.0 and history["best_round"] == 3
+        assert [(p["round"], p["metric"], p["valid"]) for p in history["points"]] == [
+            (0, 10.0, True), (1, 7.5, True), (2, None, False), (3, 4.0, True)]
+        status, served = client.request(f"/api/sessions/{sid}/goal-history")
+        assert status == 200 and served == history
+    finally:
+        client.close()
+
+
 def test_cost_reminder_is_soft_and_fires_once(isolated_home, tmp_path):
     session_dir = tmp_path / "goal-session"
     (session_dir / ".state").mkdir(parents=True)
