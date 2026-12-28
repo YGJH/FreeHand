@@ -9,10 +9,8 @@ Goal round {{round}}: {{objective}}
 {{/if}}{{#if duplicate_of}}
 - Duplicate deliverable: the last artifact is structurally identical to attempt {{duplicate_of}}.
 {{/if}}{{#if stuck}}
-- Do not repeat your previous reply or the same approach. Try a substantively different method, or gather new
-  evidence first (papers, competition discussions, data, error analysis), then change the deliverable.
-- Before replying again, make a concrete change to the deliverable or run a new investigation step; a status
-  report alone is not progress.
+- Do not repeat your previous reply or the same approach. Try a substantively different method or new
+  evidence; make a concrete change or run a new investigation step.
 {{/if}}{{#if budget_text}}
 - Budget: {{budget_text}}
 {{/if}}

@@ -1759,7 +1759,7 @@ def _ledger_tail(session_dir: Path, limit: int = 8) -> str:
     return "\n".join(lines) if lines else "(no attempts yet)"
 
 
-def _git_unified_diff(cwd: Path, limit: int = 4000) -> str:
+def _git_unified_diff(cwd: Path, limit: int = 1500) -> str:
     if not (cwd / ".git").exists():
         return ""
     base = ["git", "-C", str(cwd), "-c", "core.fsmonitor=false", "--no-pager"]
@@ -1912,8 +1912,8 @@ def _runner_state_summary(state: dict[str, Any], status: dict[str, Any]) -> str:
 def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[str, Any]) -> str:
     cwd = _runner_cwd(state)
     ledger = _runner_ledger_tail(state, status, 8)
-    workspace = _workspace_evidence(session_dir, cwd if cwd.is_dir() else None, 8000)
-    diff = _git_unified_diff(cwd) if cwd.is_dir() else ""
+    workspace = _workspace_evidence(session_dir, cwd if cwd.is_dir() else None, 3000)
+    diff = _git_unified_diff(cwd, 1500) if cwd.is_dir() else ""
     parts = [
         "Supervisor state summary (verified by the out-of-band evaluator):",
         _runner_state_summary(state, status),
@@ -1934,10 +1934,10 @@ def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[
 def _review_input(session_dir: Path, state: dict[str, Any]) -> str:
     info = session.info(session_dir)
     cwd = Path(str(info.get("cwd") or state.get("cwd") or "."))
-    ledger = _ledger_tail(session_dir, 8)
-    workspace = _workspace_evidence(session_dir, cwd if cwd.is_dir() else None, 8000)
-    diff = _git_unified_diff(cwd)
-    conversation = conversation_text(session_dir, limit=20, max_chars=8000)
+    ledger = _ledger_tail(session_dir, 6)
+    workspace = _workspace_evidence(session_dir, cwd if cwd.is_dir() else None, 3000)
+    diff = _git_unified_diff(cwd, 1500)
+    conversation = conversation_text(session_dir, limit=12, max_chars=3000)
     parts = [
         "Supervisor state summary (verified by the out-of-band evaluator):",
         _state_summary(state),
@@ -2470,7 +2470,7 @@ def cost_reminder(session_dir: Path, cost_usd: float | None,
 
 # ---- evidence -------------------------------------------------------------------------------------------------
 
-def _file_list(cwd: Path, limit: int = 160) -> str:
+def _file_list(cwd: Path, limit: int = 80) -> str:
     if not cwd.is_dir():
         return "(no working directory)"
     skip = {".git", "node_modules", ".venv", "__pycache__", "dist", "build", ".next", ".cache"}
@@ -2508,7 +2508,7 @@ def _git_evidence(cwd: Path, limit: int = 8000) -> str:
     return "\n".join(parts)[:limit]
 
 
-def _recent_commands(session_dir: Path, limit: int = 8, max_chars: int = 10000) -> str:
+def _recent_commands(session_dir: Path, limit: int = 5, max_chars: int = 4000) -> str:
     try:
         from freehand import export
         rows: list[str] = []
@@ -2521,7 +2521,7 @@ def _recent_commands(session_dir: Path, limit: int = 8, max_chars: int = 10000) 
             status = ("killed(timeout)" if result.get("killed")
                       else f"exit {result.get('exit_code')}") if result else "interrupted"
             output = export.bash_output(entry).strip()
-            tail = output[-600:] if len(output) > 600 else output
+            tail = output[-300:] if len(output) > 300 else output
             rows.append(f"$ {first}\n{status}\n{tail}".rstrip())
         rows = rows[-limit:]
         text = "\n\n".join(rows)

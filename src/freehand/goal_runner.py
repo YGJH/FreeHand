@@ -40,7 +40,7 @@ IGNORE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".freehan
 EFFORT_CHOICES = {"none", "low", "medium", "high", "xhigh", "max"}
 ENV_INHERIT_CHOICES = {"all", "core", "none"}
 DEFAULT_CONTROL = {"version": 1, "revision": 0, "pause": False, "stop": False, "reason": None, "advice": []}
-BRIEF_TEXT_LIMIT = 12000
+BRIEF_TEXT_LIMIT = 4000
 DEFAULT_BRANCH_PREFIX = "goal/"
 BRANCH_PREFIX_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 
@@ -1683,7 +1683,7 @@ class GoalRunner:
         with self.cond:
             entries = list(self.ctx.ledger_entries[-4:])
             advice_raw = self._read_control_file().get("advice")
-        advice = [sanitize_inline(item, 500) for item in advice_raw if isinstance(item, str) and item.strip()] \
+        advice = [sanitize_inline(item, 300) for item in advice_raw if isinstance(item, str) and item.strip()] \
             if isinstance(advice_raw, list) else []
         direction_word = "maximize" if cfg.direction == "max" else "minimize"
         target_line = ""
@@ -1704,7 +1704,7 @@ class GoalRunner:
                            + sanitize_block(cfg.brief_text.strip(), BRIEF_TEXT_LIMIT) + "\n")
         if entries:
             ledger_lines = "\n".join(
-                "- " + json.dumps(sanitize_entry(entry), ensure_ascii=False, separators=(",", ":"))[:800]
+                "- " + json.dumps(sanitize_entry(entry), ensure_ascii=False, separators=(",", ":"))[:400]
                 for entry in entries)
         else:
             ledger_lines = "- none"
