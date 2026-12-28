@@ -1296,9 +1296,10 @@ class GoalRunner:
     def _delegate_argv(self, work: Path, brief: Path) -> list[str]:
         cfg = self.cfg
         argv = self._freehand_argv() + [
-            "delegate", "--json", "--workdir", str(work), "--max-turns", str(cfg.max_turns),
-            "--max-cost-usd", _fmt_num(cfg.attempt_cost_usd), "--timeout", _fmt_num(cfg.attempt_timeout),
-            "--env-inherit", cfg.env_inherit, "--brief", str(brief),
+            "delegate", "--json", "--workdir", str(work), "--prompt-mode", "goal",
+            "--max-turns", str(cfg.max_turns), "--max-cost-usd", _fmt_num(cfg.attempt_cost_usd),
+            "--timeout", _fmt_num(cfg.attempt_timeout), "--env-inherit", cfg.env_inherit,
+            "--brief", str(brief),
         ]
         if cfg.model:
             argv += ["--model", cfg.model]

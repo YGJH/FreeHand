@@ -123,6 +123,8 @@ the browser interface. The browser shows the goal's round, next review countdown
 terminal shows them with `/goal`. A `goal_cost_reminder_usd` setting gives a one-time notice when the goal's cost
 passes that amount, without stopping the goal. The reviewer also receives read-only workspace evidence: file list,
 git status/diff summary, and recent command exit codes and output.
+Goal sessions and runner workers use the shorter goal system prompt in `src/freehand/goal_prompts/system.md`;
+normal sessions keep `src/freehand/prompt.md`.
 
 **Spec-driven goal loops.** `/goal --spec PATH` starts a round-based loop from a JSON spec (version 2); it does not
 need a configured goal reviewer because an out-of-band evaluator decides every round. The spec contains the

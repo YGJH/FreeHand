@@ -2069,11 +2069,16 @@ class Interactive:
                         cost_usd=cost)
                     if decision["action"] == "achieved":
                         self.renderer.notice(decision["message"], "ok")
+                        session.set_goal_prompt(self.dir, False)
+                        self.agent.load_prompt()
                         break
                     if decision["action"] in ("paused", "stopped"):
                         self.renderer.notice(decision.get("message") or f"Goal {decision['action']}.", "warn")
                         if decision.get("detail") and decision.get("detail") != decision.get("message"):
                             self.renderer.notice(decision["detail"], "warn")
+                        if decision["action"] == "stopped":
+                            session.set_goal_prompt(self.dir, False)
+                            self.agent.load_prompt()
                         break
                     if decision["action"] == "runner_started":
                         self.renderer.notice(decision.get("message") or "Goal runner started.", "ok")
@@ -2787,6 +2792,8 @@ class Interactive:
             cost = self.agent.meta.get("cost_usd") if self.agent.meta.get("cost_known", True) else None
             if action == "off":
                 goal.stop(self.dir)
+                session.set_goal_prompt(self.dir, False)
+                self.agent.load_prompt()
                 self.say("Goal cleared.", "dim")
             elif action == "show":
                 state = goal.status(self.dir)
@@ -2814,9 +2821,13 @@ class Interactive:
                 elif state.get("achieved"):
                     self.say("The goal is already achieved.", "dim")
                 elif state.get("mode") == "runner":
+                    session.set_goal_prompt(self.dir, True)
+                    self.agent.load_prompt()
                     self.say("Goal resumed.")
                     self.refresh()
                 else:
+                    session.set_goal_prompt(self.dir, True)
+                    self.agent.load_prompt()
                     message = goal.setup_prompt(state) if state.get("mode") == "setup" else goal.continuation(state)
                     self.say("Goal resumed.")
                     self.renderer.user(message)
@@ -2826,6 +2837,9 @@ class Interactive:
                 if state is None:
                     self.say("No goal is set.", "err")
                 else:
+                    if not state.get("active"):
+                        session.set_goal_prompt(self.dir, False)
+                        self.agent.load_prompt()
                     if state.get("achieved"):
                         self.say(f"Goal marked done ({state.get('achieved_by') or 'human'}).", "ok")
                     else:
@@ -2836,6 +2850,9 @@ class Interactive:
                 if result.get("action") == "error":
                     self.say(str(result.get("message") or "Final evaluation failed."), "err")
                 else:
+                    if result.get("action") in ("achieved", "stopped"):
+                        session.set_goal_prompt(self.dir, False)
+                        self.agent.load_prompt()
                     self.say(str(result.get("message") or result["action"]),
                              "ok" if result["action"] == "achieved" else "warn")
                     if result.get("detail") and result.get("detail") != result.get("message"):
@@ -2852,6 +2869,8 @@ class Interactive:
                 except goal.GoalError as exc:
                     self.say(str(exc), "err")
                     return None
+                session.set_goal_prompt(self.dir, True)
+                self.agent.load_prompt()
                 if state.get("mode") == "setup":
                     message = goal.setup_prompt(state)
                     self.say(f"Goal setup started: {state.get('text')}")
@@ -2883,6 +2902,8 @@ class Interactive:
                 except goal.GoalError as exc:
                     self.say(str(exc), "err")
                     return None
+                session.set_goal_prompt(self.dir, True)
+                self.agent.load_prompt()
                 if state.get("mode") == "runner":
                     attached = bool((state.get("runner") or {}).get("attach_only"))
                     self.say("Goal runner attached." if attached else "Goal runner started.")
@@ -2903,6 +2924,8 @@ class Interactive:
                     return None
                 text = command["text"]
                 goal.start(self.dir, text, cost_usd=self.agent.meta.get("cost_usd") or 0.0)
+                session.set_goal_prompt(self.dir, True)
+                self.agent.load_prompt()
                 message = goal.initial_message(text)
                 self.say(f"Goal set: {text}")
                 self.renderer.user(message)
@@ -3901,12 +3924,16 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                 return 0, status, message or "Goal runner started."
             if action == "achieved":
                 goal_result.append("achieved")
+                session.set_goal_prompt(session_dir, False)
+                agent.load_prompt()
                 return 0, status, message or goal.ACHIEVED
             if action == "paused":
                 goal_result.append("paused")
                 return 4, status, message or "Goal paused."
             if action == "stopped":
                 goal_result.append("stopped")
+                session.set_goal_prompt(session_dir, False)
+                agent.load_prompt()
                 return 3, status, message or "Goal stopped."
             goal_result.append(None)
             return 0, status, summary

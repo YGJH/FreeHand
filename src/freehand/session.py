@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Iterator
 
 from freehand import modelmetadata, safepath
+from freehand.promptfiles import read_prompt
 from freehand.runtime import auth, imagefiles, osutil, providers
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model, supports_persistent
 
@@ -785,9 +786,17 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     return config
 
 
+def _base_prompt(prompt_mode: str = "normal") -> str:
+    if prompt_mode == "goal":
+        return read_prompt("system")
+    if prompt_mode == "normal":
+        return PROMPT.read_text(encoding="utf-8")
+    raise ValueError(f"unknown prompt mode: {prompt_mode}")
+
+
 def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | None = None,
            project: bool = True, worktree: dict[str, Any] | None = None, web: bool = False,
-           subagents: bool | None = None) -> Path:
+           subagents: bool | None = None, prompt_mode: str = "normal") -> Path:
     sid = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     d = sessions_dir() / sid
     d.mkdir(parents=True)
@@ -796,7 +805,7 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         # Outside the session: trashing its conversation must not remove files a branch still works on.
         cwd = (auth.home() / "workspaces" / sid).resolve()
         cwd.mkdir(parents=True)
-    prompt = PROMPT.read_text(encoding="utf-8")
+    prompt = _base_prompt(prompt_mode)
     if web:
         prompt += DISPLAY_NOTE
     if (subagents_available() if subagents is None else subagents):
@@ -820,6 +829,25 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
                                                                  for k in ("branch", "base")})
     (d / "session.json").write_text(json.dumps(info, indent=1) + "\n", encoding="utf-8")
     return d
+
+
+def set_goal_prompt(session_dir: Path, goal_mode: bool) -> None:
+    """Switch an existing session's system prompt between normal and goal mode, preserving interface notes."""
+    path = session_dir / "prompt.md"
+    try:
+        current = path.read_text(encoding="utf-8")
+    except OSError:
+        current = ""
+    prompt = _base_prompt("goal" if goal_mode else "normal")
+    if DISPLAY_NOTE in current:
+        prompt += DISPLAY_NOTE
+    if SUBAGENT_NOTE in current:
+        prompt += SUBAGENT_NOTE
+    if INTERACTIVE_NOTE in current:
+        prompt += INTERACTIVE_NOTE
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    tmp.write_text(prompt, encoding="utf-8", newline="\n")
+    osutil.replace(tmp, path)
 
 
 def project_path(info: dict[str, Any]) -> str | None:

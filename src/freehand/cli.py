@@ -901,7 +901,7 @@ def cmd_goal(args: argparse.Namespace) -> int:
         if not trusted and (session.project_files(cwd) or
                             session.skills(cwd) != session.skills(cwd, project=False)):
             print(UNTRUSTED_HEADLESS, file=sys.stderr)
-        d = session.create(cwd, interactive=False, overrides=overrides)
+        d = session.create(cwd, interactive=False, overrides=overrides, prompt_mode="goal")
         try:
             if auto_text is None:
                 state = goal.start_spec(d, spec, cwd=cwd, cost_usd=0.0)
@@ -967,6 +967,7 @@ def cmd_goal(args: argparse.Namespace) -> int:
             else:
                 print(goal.describe(shown))
             return 0
+        session.set_goal_prompt(d, True)
         if state.get("mode") == "runner":
             if not state.get("active"):
                 resumed = goal.resume(d)
@@ -1026,6 +1027,8 @@ def cmd_goal(args: argparse.Namespace) -> int:
         state = goal.mark_done(d)
         if state is None:
             return startup_error("No goal is set.", "no_goal", as_json)
+        if not state.get("active"):
+            session.set_goal_prompt(d, False)
         shown = goal.present(state, cost_usd=_goal_cost(d))
         achieved = bool(state.get("achieved"))
         message = (f"Goal marked done ({state.get('achieved_by') or 'human'})." if achieved
@@ -1046,6 +1049,8 @@ def cmd_goal(args: argparse.Namespace) -> int:
         status = str(result.get("action") or "none")
         message = str(result.get("message") or status)
         detail = result.get("detail")
+        if status in ("achieved", "stopped"):
+            session.set_goal_prompt(d, False)
         if as_json:
             print(json.dumps({"goal": shown, "message": message, "detail": detail, "status": status,
                               "action": status}), flush=True)
@@ -1058,6 +1063,7 @@ def cmd_goal(args: argparse.Namespace) -> int:
         return 0 if status in ("achieved", "continue") else 3
     if action == "off":
         goal.stop(d)
+        session.set_goal_prompt(d, False)
         message = "Goal cleared"
         if as_json:
             print(json.dumps({"goal": None, "message": message, "status": "cleared"}), flush=True)
@@ -1093,7 +1099,8 @@ def cmd_delegate(args: argparse.Namespace) -> int:
         brief, workdir=args.workdir, worktree=args.worktree, branch=args.branch, resume=args.resume,
         model=args.session_model, effort=args.session_effort, provider=args.provider, api_base=args.api_base,
         api_key_env=args.api_key_env, service=args.service, max_turns=args.max_turns,
-        max_cost_usd=args.max_cost_usd, timeout=args.timeout, env_inherit=args.env_inherit)
+        max_cost_usd=args.max_cost_usd, timeout=args.timeout, env_inherit=args.env_inherit,
+        prompt_mode=getattr(args, "prompt_mode", None))
     subagent.emit(result, as_json=args.json)
     return int(result.get("exit_code") or 0)
 
@@ -1854,6 +1861,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="seconds before the child is stopped (default 1800; 0 = no limit)")
     p.add_argument("--env-inherit", choices=["all", "core", "none"],
                    help="environment visible to the child's commands (default: your settings)")
+    p.add_argument("--prompt-mode", choices=["normal", "goal"],
+                   help="system prompt mode for the child session (default: normal)")
     p.add_argument("--json", action="store_true", help="print the result as one JSON object on stdout")
     p.set_defaults(func=cmd_delegate)
     sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)

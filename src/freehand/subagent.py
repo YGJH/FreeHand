@@ -192,7 +192,7 @@ def run_delegate(brief: str, *, workdir: str | None = None, worktree: bool = Fal
                  provider: str | None = None, api_base: str | None = None, api_key_env: str | None = None,
                  service: str | None = None, max_turns: int = DEFAULT_MAX_TURNS,
                  max_cost_usd: float | None = None, timeout: float = DEFAULT_TIMEOUT_S,
-                 env_inherit: str | None = None) -> dict[str, Any]:
+                 env_inherit: str | None = None, prompt_mode: str | None = None) -> dict[str, Any]:
     """Run one sub-agent and return its result object; `emit` writes it for a person or a calling model."""
     if not brief.strip():
         return _failure("No brief: write it to standard input, pass it as TASK, or use --brief FILE.")
@@ -209,6 +209,8 @@ def run_delegate(brief: str, *, workdir: str | None = None, worktree: bool = Fal
         return _failure("--max-cost-usd must be greater than 0.")
     if env_inherit not in (None, "all", "core", "none"):
         return _failure("--env-inherit must be all, core or none.")
+    if prompt_mode not in (None, "normal", "goal"):
+        return _failure("--prompt-mode must be normal or goal.")
     if provider is not None and provider not in providers.PROVIDERS:
         return _failure(f"Unknown provider {provider!r}; choose one of {', '.join(providers.PROVIDERS)}.")
     if branch and not worktree:
@@ -298,10 +300,13 @@ def run_delegate(brief: str, *, workdir: str | None = None, worktree: bool = Fal
         try:
             deeper = (depth + 1) < limit
             if worktree_info:
-                d = session.create(child_workdir, interactive=False, overrides=overrides, subagents=deeper, worktree={
-                    "project": worktree_info["project"], "branch": worktree_info["branch"], "base": ""})
+                d = session.create(child_workdir, interactive=False, overrides=overrides, subagents=deeper,
+                                   prompt_mode=prompt_mode or "normal", worktree={
+                                       "project": worktree_info["project"],
+                                       "branch": worktree_info["branch"], "base": ""})
             else:
-                d = session.create(child_workdir, interactive=False, overrides=overrides, subagents=deeper)
+                d = session.create(child_workdir, interactive=False, overrides=overrides, subagents=deeper,
+                                   prompt_mode=prompt_mode or "normal")
         except Exception as exc:  # noqa: BLE001
             return _failure(f"Could not create the sub-agent session: {exc}", workdir=str(child_workdir),
                             worktree=worktree_info)

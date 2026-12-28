@@ -839,6 +839,8 @@ class Controller:
         cost = self.agent.meta.get("cost_usd") if self.agent.meta.get("cost_known", True) else None
         if action == "off":
             goal.stop(self.dir)
+            session.set_goal_prompt(self.dir, False)
+            self.agent.load_prompt()
             state = self.state()
             self.emit({"type": "goal", "status": "cleared", "message": "Goal cleared", "state": state})
             return {"ok": True, "goal": None, "state": state}
@@ -868,6 +870,8 @@ class Controller:
             if state_raw.get("achieved"):
                 return {"ok": True, "goal": self.state().get("goal"), "state": self.state(),
                         "message": "The goal is already achieved."}
+            session.set_goal_prompt(self.dir, True)
+            self.agent.load_prompt()
             if state_raw.get("mode") == "runner":
                 self.emit({"type": "goal", "status": "resumed", "message": "Goal resumed.",
                            "state": self.state()})
@@ -888,6 +892,9 @@ class Controller:
             state_raw = goal.mark_done(self.dir)
             if state_raw is None:
                 raise ControlError("No goal is set.")
+            if not state_raw.get("active"):
+                session.set_goal_prompt(self.dir, False)
+                self.agent.load_prompt()
             status = "achieved" if state_raw.get("achieved") else "stopped"
             message = (f"Goal marked done ({state_raw.get('achieved_by') or 'human'})."
                        if state_raw.get("achieved") else "Goal marked done, but the final evaluation failed.")
@@ -902,6 +909,9 @@ class Controller:
                 raise ControlError(str(result.get("message") or "Final evaluation failed."))
             status = str(result["action"])
             message = str(result.get("message") or status)
+            if status in ("achieved", "stopped"):
+                session.set_goal_prompt(self.dir, False)
+                self.agent.load_prompt()
             self.emit({"type": "goal", "status": status, "message": message, "state": self.state()})
             return {"ok": True, "result": status, "message": message, "detail": result.get("detail"),
                     "final": result.get("final"), "goal": self.state().get("goal"), "state": self.state()}
@@ -916,6 +926,8 @@ class Controller:
                                             cost_usd=self.agent.meta.get("cost_usd") or 0.0)
             except goal.GoalError as exc:
                 raise ControlError(str(exc)) from None
+            session.set_goal_prompt(self.dir, True)
+            self.agent.load_prompt()
             objective = str(state_raw.get("text") or "")
             if state_raw.get("mode") == "setup":
                 try:
@@ -958,6 +970,8 @@ class Controller:
                                             cost_usd=self.agent.meta.get("cost_usd") or 0.0)
             except goal.GoalError as exc:
                 raise ControlError(str(exc)) from None
+            session.set_goal_prompt(self.dir, True)
+            self.agent.load_prompt()
             objective = str(state_raw.get("text") or "")
             if state_raw.get("mode") == "runner":
                 attached = bool((state_raw.get("runner") or {}).get("attach_only"))
@@ -979,6 +993,8 @@ class Controller:
             raise ControlError(problem)
         stripped = command["text"]
         goal.start(self.dir, stripped, cost_usd=self.agent.meta.get("cost_usd") or 0.0)
+        session.set_goal_prompt(self.dir, True)
+        self.agent.load_prompt()
         try:
             result = self.send(goal.initial_message(stripped), [], mode="steer")
         except Exception:
@@ -1045,11 +1061,16 @@ class Controller:
                 if decision["action"] == "achieved":
                     self.emit({"type": "goal", "status": "achieved", "message": decision["message"],
                                "state": self.state()})
+                    session.set_goal_prompt(self.dir, False)
+                    self.agent.load_prompt()
                     break
                 if decision["action"] in ("paused", "stopped"):
                     self.emit({"type": "goal", "status": decision["action"],
                                "message": decision.get("message") or f"Goal {decision['action']}.",
                                "state": self.state()})
+                    if decision["action"] == "stopped":
+                        session.set_goal_prompt(self.dir, False)
+                        self.agent.load_prompt()
                     break
                 if decision["action"] == "runner_started":
                     self.emit({"type": "goal", "status": "runner_started",
