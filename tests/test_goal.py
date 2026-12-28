@@ -1438,3 +1438,150 @@ def test_artifact_placeholder_is_substituted_with_quoted_absolute_path(isolated_
     state = goal.status(session_dir)
     assert state["achieved_by"] == "final" and state["final"]["metric"] == 3.0
     assert goal.continuation(state)
+
+
+def test_spec_validation_autonomy_and_versioning_blocks(isolated_home, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    evaluate = _metric_evaluator(project)
+    base = _base_spec(evaluate)
+
+    def load(changes):
+        spec = _merge(base, changes)
+        path = _write_spec(project, spec, "av-spec.json")
+        return goal.load_spec(path, project)
+
+    loaded = load({})
+    assert loaded["autonomy"] == {"until_achieved": False, "needs_human_pauses": True}
+    assert loaded["versioning"] == {"git": True, "branch_prefix": "goal/", "push": False}
+    only_until = load({"autonomy": {"until_achieved": True}, "versioning": {"extra": 1}})
+    assert only_until["autonomy"] == {"until_achieved": True, "needs_human_pauses": False}
+    assert only_until["versioning"] == {"git": True, "branch_prefix": "goal/", "push": False}
+    assert load({"autonomy": {"until_achieved": True, "needs_human_pauses": None}})["autonomy"] == {
+        "until_achieved": True, "needs_human_pauses": False}
+    assert load({"autonomy": {"until_achieved": True, "needs_human_pauses": True}})["autonomy"] == {
+        "until_achieved": True, "needs_human_pauses": True}
+    assert load({"autonomy": {"until_achieved": False, "needs_human_pauses": False}})["autonomy"] == {
+        "until_achieved": False, "needs_human_pauses": False}
+    overridden = load({"versioning": {"git": False, "branch_prefix": "feat/goal-", "push": False}})
+    assert overridden["versioning"] == {"git": False, "branch_prefix": "feat/goal-", "push": False}
+
+    for bad in ({"autonomy": "yes"}, {"autonomy": []}, {"autonomy": {"until_achieved": "yes"}},
+                {"autonomy": {"until_achieved": 1}}, {"autonomy": {"needs_human_pauses": "no"}},
+                {"autonomy": {"needs_human_pauses": 0}}, {"versioning": "yes"},
+                {"versioning": []}, {"versioning": {"git": "yes"}},
+                {"versioning": {"push": "yes"}}, {"versioning": {"push": True}},
+                {"versioning": {"branch_prefix": ""}}, {"versioning": {"branch_prefix": 3}},
+                {"versioning": {"branch_prefix": "../x"}}, {"versioning": {"branch_prefix": "/x"}},
+                {"versioning": {"branch_prefix": "x/"}}, {"versioning": {"branch_prefix": "a//b"}},
+                {"versioning": {"branch_prefix": "-x"}},
+                {"versioning": {"branch_prefix": "goal branch/"}}):
+        with pytest.raises(goal.GoalError):
+            load(bad)
+    with pytest.raises(goal.GoalError) as caught:
+        load({"versioning": {"push": True}})
+    assert "versioning.push must be false" in str(caught.value)
+
+
+def test_session_autonomy_until_achieved_softens_progress_pauses_only(isolated_home, tmp_path):
+    for policy in ("pause", "stop"):
+        name = "auto-npr-" + policy
+        session_dir, project, _, _ = _start(tmp_path, artifact="1.0", name=name, changes={
+            "budget": {"max_no_progress_rounds": 2, "on_no_progress": policy},
+            "review": {"every": None},
+            "autonomy": {"until_achieved": True},
+        })
+        _set_artifact(project, "1.0")
+        assert goal.advance(session_dir)["action"] == "continue"
+        second = goal.advance(session_dir)
+        assert second["action"] == "continue"
+        assert "No progress" in second.get("detail", "")
+        state = goal.status(session_dir)
+        assert state["active"] is True and state["no_progress_rounds"] == 2
+        assert state["paused_reason"] is None and state["stopped_reason"] is None
+
+    cost_dir, cost_project, _, _ = _start(tmp_path, artifact="1.0", name="auto-cost", changes={
+        "budget": {"max_cost_usd": 2.0},
+        "autonomy": {"until_achieved": True},
+    })
+    _set_artifact(cost_project, "2.0")
+    assert goal.advance(cost_dir, cost_usd=2.5)["action"] == "stopped"
+    assert goal.status(cost_dir)["stopped_reason"] == "max_cost_usd"
+
+    deadline_dir, deadline_project, _, _ = _start(tmp_path, artifact="1.0", name="auto-deadline",
+                                                   changes={
+        "budget": {"deadline": time.time() - 5},
+        "autonomy": {"until_achieved": True},
+    })
+    _set_artifact(deadline_project, "2.0")
+    assert goal.advance(deadline_dir)["action"] == "stopped"
+    assert goal.status(deadline_dir)["stopped_reason"] == "deadline"
+
+
+def test_session_autonomy_until_achieved_reviewer_needs_human_and_stalled(isolated_home, tmp_path):
+    reviewer = FakeChat([
+        {"content": '{"verdict":"needs_human","reason":"need an API key","advice":"ask for key"}'},
+    ])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, _, _, _ = _start(tmp_path, artifact="1.0", name="auto-human", changes={
+            "review": {"every": 2, "allow_achieved": False, "stall_rounds": None},
+            "autonomy": {"until_achieved": True},
+        })
+        first = goal.advance(session_dir)
+        assert first["action"] == "continue" and len(reviewer.requests) == 0
+        second = goal.advance(session_dir)
+        assert second["action"] == "continue"
+        assert "continuing autonomously" in second.get("detail", "")
+        assert "Reviewer advice: need an API key" in second["message"]
+        state = goal.status(session_dir)
+        assert state["active"] is True and state["last_review"] == "needs_human"
+        assert state["advice"] == {"round": 2, "text": "need an API key"}
+        assert state["review_history"][-1]["applied"] == "continue"
+        assert state["paused_reason"] is None
+        third = goal.advance(session_dir)
+        assert third["action"] == "continue"
+        assert "Reviewer advice" not in third["message"]
+        assert len(reviewer.requests) == 1
+    finally:
+        reviewer.close()
+
+    reviewer2 = FakeChat([
+        {"content": '{"verdict":"stalled","reason":"no movement","advice":"change approach"}'},
+    ])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer2.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir2, _, _, _ = _start(tmp_path, artifact="1.0", name="auto-stalled", changes={
+            "budget": {"on_no_progress": "pause"},
+            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None},
+            "autonomy": {"until_achieved": True},
+        })
+        result = goal.advance(session_dir2)
+        assert result["action"] == "continue"
+        assert "stall" in result.get("detail", "").lower()
+        state = goal.status(session_dir2)
+        assert state["active"] is True and state["last_review"] == "stalled"
+        assert state["advice"] == {"round": 1, "text": "change approach"}
+        assert state["review_history"][-1]["applied"] == "continue"
+        assert state["paused_reason"] is None
+    finally:
+        reviewer2.close()
+
+    reviewer3 = FakeChat([
+        {"content": '{"verdict":"needs_human","reason":"need approval","advice":""}'},
+    ])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer3.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir3, _, _, _ = _start(tmp_path, artifact="1.0", name="auto-human-pause", changes={
+            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None},
+            "autonomy": {"until_achieved": True, "needs_human_pauses": True},
+        })
+        result = goal.advance(session_dir3)
+        assert result["action"] == "paused"
+        state = goal.status(session_dir3)
+        assert state["active"] is False and state["paused_reason"].startswith("needs_human:")
+    finally:
+        reviewer3.close()

@@ -1374,3 +1374,108 @@ def test_goal_cli_run_runner_json_emits_reviewing_event_with_reviewer(tmp_path, 
         assert _control(project)["advice"] == ["[round 3] use a vector"]
     finally:
         reviewer.close()
+
+
+def test_runner_reviewer_until_achieved_continues_needs_human_and_stalled(tmp_path):
+    from fake_providers import FakeChat
+
+    project = _project(tmp_path, "auto-human")
+    reviewer = FakeChat([{"content": '{"verdict":"needs_human","reason":"need an API key","advice":""}'}])
+    try:
+        _save_reviewer(reviewer)
+        d, _ = _runner_state(tmp_path, project,
+                             review={"every": 1, "allow_achieved": False, "stall_rounds": None},
+                             autonomy={"until_achieved": True})
+        _status(project, rounds={"attempts_started": 1, "attempts_completed": 1, "attempts_failed": 0})
+        decision = goal.sync_runner(d, cost_usd=0.0)
+        assert decision["action"] == "continue"
+        assert "continuing autonomously" in decision.get("detail", "")
+        state = goal.status(d)
+        assert state["active"] is True and state["last_review"] == "needs_human"
+        assert state["advice"] == {"round": 1, "text": "need an API key"}
+        assert state["review_history"][-1]["applied"] == "continue"
+        control = _control(project)
+        assert control["advice"] == ["[round 1] need an API key"]
+        assert control["pause"] is False and control["stop"] is False
+    finally:
+        reviewer.close()
+
+    stalled_project = _project(tmp_path, "auto-stalled")
+    reviewer2 = FakeChat([
+        {"content": '{"verdict":"stalled","reason":"no movement","advice":"change approach"}'},
+    ])
+    try:
+        _save_reviewer(reviewer2)
+        d2, _ = _runner_state(tmp_path, stalled_project, budget={"on_no_progress": "pause"},
+                              review={"every": 1, "allow_achieved": False, "stall_rounds": None},
+                              autonomy={"until_achieved": True})
+        _status(stalled_project, rounds={"attempts_started": 1, "attempts_completed": 1,
+                                         "attempts_failed": 0})
+        decision = goal.sync_runner(d2, cost_usd=0.0)
+        assert decision["action"] == "continue"
+        assert "stall" in decision.get("detail", "").lower()
+        state = goal.status(d2)
+        assert state["active"] is True and state["last_review"] == "stalled"
+        assert state["advice"] == {"round": 1, "text": "change approach"}
+        assert state["review_history"][-1]["applied"] == "continue"
+        control = _control(stalled_project)
+        assert control["advice"] == ["[round 1] change approach"]
+        assert control["pause"] is False and control["stop"] is False
+    finally:
+        reviewer2.close()
+
+    pause_project = _project(tmp_path, "auto-pause")
+    reviewer3 = FakeChat([{"content": '{"verdict":"needs_human","reason":"need approval","advice":""}'}])
+    try:
+        _save_reviewer(reviewer3)
+        d3, _ = _runner_state(tmp_path, pause_project,
+                              review={"every": 1, "allow_achieved": False, "stall_rounds": None},
+                              autonomy={"until_achieved": True, "needs_human_pauses": True})
+        _status(pause_project,
+                rounds={"attempts_started": 1, "attempts_completed": 1, "attempts_failed": 0})
+        decision = goal.sync_runner(d3, cost_usd=0.0)
+        assert decision["action"] == "paused"
+        state = goal.status(d3)
+        assert state["active"] is False and state["paused_reason"] == "needs_human: need approval"
+        control = _control(pause_project)
+        assert control["pause"] is True
+    finally:
+        reviewer3.close()
+
+
+@pytest.mark.parametrize("policy", ["pause", "stop"])
+def test_sync_runner_until_achieved_no_progress_continues(tmp_path, policy):
+    project = _project(tmp_path, name=f"auto-np-{policy}")
+    d, _ = _runner_state(tmp_path, project,
+                         budget={"max_no_progress_rounds": 2, "on_no_progress": policy},
+                         autonomy={"until_achieved": True})
+    _status(project, no_progress_rounds=2)
+    decision = goal.sync_runner(d, cost_usd=0.0)
+    assert decision["action"] == "continue"
+    assert "No progress" in decision.get("detail", "")
+    state = goal.status(d)
+    assert state["active"] is True and state["paused_reason"] is None
+    assert state["stopped_reason"] is None
+    control = _control(project)
+    assert control["pause"] is False and control["stop"] is False
+
+
+def test_sync_runner_until_achieved_keeps_hard_budgets(tmp_path):
+    project = _project(tmp_path, "auto-cost")
+    d, _ = _runner_state(tmp_path, project, budget={"max_cost_usd": 1.0},
+                         autonomy={"until_achieved": True})
+    _status(project, spend={"delegates_usd": 0.7, "orchestrator_usd": 0.2, "reserved_usd": 0.2,
+                            "unknown_cost": False})
+    assert goal.sync_runner(d, cost_usd=0.0)["action"] == "stopped"
+    assert goal.status(d)["stopped_reason"] == "max_cost_usd"
+    control = _control(project)
+    assert control["stop"] is True and control["reason"] == "max_cost_usd"
+
+    project2 = _project(tmp_path, "auto-deadline")
+    d2, _ = _runner_state(tmp_path, project2, budget={"deadline": time.time() - 10},
+                          autonomy={"until_achieved": True})
+    _status(project2)
+    assert goal.sync_runner(d2, cost_usd=0.0)["action"] == "stopped"
+    assert goal.status(d2)["stopped_reason"] == "deadline"
+    control2 = _control(project2)
+    assert control2["stop"] is True and control2["reason"] == "deadline"

@@ -243,6 +243,19 @@ def _command(value: Any, field: str, artifact: str | None, *, optional: bool = F
     return text
 
 
+def _branch_prefix(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise GoalError(f"{field} must be a non-empty string.")
+    if not re.fullmatch(r"[A-Za-z0-9._/-]+", value):
+        raise GoalError(f"{field} contains characters that are not safe in a git branch name.")
+    # The default prefix ends in a slash, so it stays valid when written out explicitly.
+    trailing_slash = value.endswith("/") and value != "goal/"
+    if (value.startswith("-") or value.startswith("/") or trailing_slash
+            or ".." in value or "//" in value):
+        raise GoalError(f"{field} is not a safe git branch prefix.")
+    return value
+
+
 def _deadline(value: Any, field: str) -> float | None:
     if value is None:
         return None
@@ -419,9 +432,43 @@ def load_spec(path: str | Path, cwd: Path) -> dict[str, Any]:
                   "control_file": control_file, "ledger_file": ledger_file, "pid_file": pid_file,
                   "log_file": log_file, "poll_s": poll_s, "stale_s": stale_s}
 
+    autonomy_raw = raw.get("autonomy")
+    if autonomy_raw is None:
+        autonomy_raw = {}
+    if not isinstance(autonomy_raw, dict):
+        raise GoalError("autonomy must be an object.")
+    until_achieved = autonomy_raw.get("until_achieved", False)
+    if not isinstance(until_achieved, bool):
+        raise GoalError("autonomy.until_achieved must be true or false.")
+    needs_human_raw = autonomy_raw.get("needs_human_pauses")
+    if needs_human_raw is None:
+        needs_human_pauses = not until_achieved
+    elif not isinstance(needs_human_raw, bool):
+        raise GoalError("autonomy.needs_human_pauses must be true or false.")
+    else:
+        needs_human_pauses = needs_human_raw
+    autonomy = {"until_achieved": until_achieved, "needs_human_pauses": needs_human_pauses}
+
+    versioning_raw = raw.get("versioning")
+    if versioning_raw is None:
+        versioning_raw = {}
+    if not isinstance(versioning_raw, dict):
+        raise GoalError("versioning must be an object.")
+    git = versioning_raw.get("git", True)
+    if not isinstance(git, bool):
+        raise GoalError("versioning.git must be true or false.")
+    push = versioning_raw.get("push", False)
+    if not isinstance(push, bool):
+        raise GoalError("versioning.push must be true or false.")
+    if push:
+        raise GoalError("versioning.push must be false; goal runs keep branches local")
+    branch_prefix = _branch_prefix(versioning_raw.get("branch_prefix", "goal/"),
+                                   "versioning.branch_prefix")
+    versioning = {"git": git, "branch_prefix": branch_prefix, "push": push}
+
     return {"version": 2, "objective": objective, "brief": brief, "success": success,
             "budget": budget, "review": review, "directions": directions, "final": final,
-            "runner": runner}
+            "runner": runner, "autonomy": autonomy, "versioning": versioning}
 
 
 def _sha256_file(path: Path) -> str:
@@ -435,6 +482,17 @@ def _sha256_file(path: Path) -> str:
 def _spec_hash(spec: dict[str, Any]) -> str:
     blob = json.dumps(spec, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
+
+
+def _until_achieved(state: dict[str, Any]) -> bool:
+    autonomy = (state.get("spec") or {}).get("autonomy") or {}
+    return autonomy.get("until_achieved") is True
+
+
+def _needs_human_pauses(state: dict[str, Any]) -> bool:
+    autonomy = (state.get("spec") or {}).get("autonomy") or {}
+    value = autonomy.get("needs_human_pauses")
+    return True if value is None else bool(value)
 
 
 # ---- evaluator, validator, fingerprints ------------------------------------------------------------------------
@@ -1106,6 +1164,8 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
             state["advice"] = {"round": stops, "text": advice_text}
             _append_control_advice(session_dir, state, stops, advice_text)
         policy = ((spec.get("budget") or {}).get("on_no_progress") or "notify")
+        if _until_achieved(state):
+            policy = "notify"
         reason_text = outcome.get("reason") or "reviewer reports a stall"
         if policy == "pause":
             entry["applied"] = "pause"
@@ -1124,13 +1184,22 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
         warning = "Reviewer reports a stall: " + reason_text
         detail = (detail + "\n" + warning).strip() if detail else warning
     elif verdict_value == "needs_human":
-        entry["applied"] = "pause"
-        _append_history(state, entry)
         reason_text = outcome.get("reason") or "reviewer requested human input"
-        reason = "needs_human: " + reason_text
-        return _runner_finish(session_dir, state, "paused", reason,
-                              "Goal paused: needs human input: " + reason_text, reason_text,
-                              control={"pause": True, "reason": reason})
+        if _until_achieved(state) and not _needs_human_pauses(state):
+            advice_text = outcome.get("reason") or outcome.get("advice") or ""
+            if advice_text:
+                state["advice"] = {"round": stops, "text": advice_text}
+                _append_control_advice(session_dir, state, stops, advice_text)
+            entry["applied"] = "continue"
+            warning = f"Reviewer requested human input; continuing autonomously: {reason_text}."
+            detail = (detail + "\n" + warning).strip() if detail else warning
+        else:
+            entry["applied"] = "pause"
+            _append_history(state, entry)
+            reason = "needs_human: " + reason_text
+            return _runner_finish(session_dir, state, "paused", reason,
+                                  "Goal paused: needs human input: " + reason_text, reason_text,
+                                  control={"pause": True, "reason": reason})
     elif verdict_value == "achieved":
         allow = bool(review_spec.get("allow_achieved"))
         target = success.get("target")
@@ -1421,9 +1490,9 @@ def _budget_decision(state: dict[str, Any], cost_usd: float | None) -> tuple[str
     if npr is not None and int(state.get("no_progress_rounds") or 0) >= int(npr):
         policy = budget.get("on_no_progress") or "notify"
         message = f"No progress for {int(state.get('no_progress_rounds') or 0)} rounds."
-        if policy == "pause":
+        if policy == "pause" and not _until_achieved(state):
             return "paused", "no_progress", f"Goal paused: {message}"
-        if policy == "stop":
+        if policy == "stop" and not _until_achieved(state):
             return "stopped", "no_progress", f"Goal stopped: {message}"
         return "warn", "no_progress", message
     return None
@@ -2600,6 +2669,8 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             if advice_text:
                 state["advice"] = {"round": round_no, "text": advice_text}
             policy = ((spec.get("budget") or {}).get("on_no_progress") or "notify")
+            if _until_achieved(state):
+                policy = "notify"
             reason_text = outcome.get("reason") or "reviewer reports a stall"
             if policy == "pause":
                 entry["applied"] = "pause"
@@ -2621,15 +2692,22 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             warning = "Reviewer reports a stall: " + reason_text
             detail = (detail + "\n" + warning).strip() if detail else warning
         elif verdict_value == "needs_human":
-            entry["applied"] = "pause"
-            _append_history(state, entry)
             reason_text = outcome.get("reason") or "reviewer requested human input"
-            state["active"] = False
-            state["paused_reason"] = "needs_human: " + reason_text
-            if not save(state):
-                return {"action": "none"}
-            return {"action": "paused", "message": "Goal paused: needs human input: " + reason_text,
-                    "detail": reason_text}
+            if _until_achieved(state) and not _needs_human_pauses(state):
+                advice_text = outcome.get("reason") or outcome.get("advice") or reason_text
+                state["advice"] = {"round": round_no, "text": advice_text}
+                entry["applied"] = "continue"
+                warning = f"Reviewer requested human input; continuing autonomously: {reason_text}."
+                detail = (detail + "\n" + warning).strip() if detail else warning
+            else:
+                entry["applied"] = "pause"
+                _append_history(state, entry)
+                state["active"] = False
+                state["paused_reason"] = "needs_human: " + reason_text
+                if not save(state):
+                    return {"action": "none"}
+                return {"action": "paused", "message": "Goal paused: needs human input: " + reason_text,
+                        "detail": reason_text}
         elif verdict_value == "achieved":
             allow = bool(review_spec.get("allow_achieved"))
             target = success.get("target")

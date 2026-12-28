@@ -156,6 +156,8 @@ final gate:
   },
   "review": {"every": 3, "allow_achieved": false, "stall_rounds": 4},
   "directions": ["try a new feature", "tune hyperparameters"],
+  "autonomy": {"until_achieved": false, "needs_human_pauses": true},
+  "versioning": {"git": true, "branch_prefix": "goal/", "push": false},
   "final": {"evaluate": "python eval.py --final {artifact}", "metric_key": "accuracy", "direction": "max",
             "target": 0.95, "timeout_s": 300}
 }
@@ -172,6 +174,23 @@ loop, and the reviewer (if configured) returns structured JSON advice (`continue
 `needs_human`, `achieved`) on its schedule. `/goal` shows the verified best and last metric, `/goal pause` and
 `/goal resume` pause and continue from the ledger, `/goal done` marks the goal achieved, `/goal final` runs the
 final gate once, and `/goal off` clears the goal. Interrupting a turn pauses the goal instead of clearing it.
+
+`autonomy` defaults to `{"until_achieved": false, "needs_human_pauses": true}`. With `until_achieved` true,
+non-fatal progress pausing keeps going instead: the no-progress policy (`on_no_progress` `pause` or `stop`) and a
+reviewer `stalled` verdict become a warning and the loop continues, and a reviewer `needs_human` verdict becomes a
+warning plus stored advice instead of a pause. When `needs_human_pauses` is omitted or null it follows
+`until_achieved`, so setting only `until_achieved: true` stops reviewer needs-human pauses; set
+`needs_human_pauses: true` to keep them. Explicit hard budgets (`max_cost_usd`, `deadline`, `max_wall_clock_s`,
+`max_rounds`) still stop or pause the goal, and fatal runner or provider errors still pause or stop it. Omitting
+those hard budgets is how a goal runs until it is achieved. User review and acceptance remain through the
+deterministic target, the optional `final` gate, `/goal done` and the interfaces.
+
+`versioning` defaults to `{"git": true, "branch_prefix": "goal/", "push": false}`. `git` and `push` are booleans;
+`push: true` is rejected because goal runs keep branches local. `branch_prefix` must be a safe git branch prefix:
+letters, digits, `.`, `_`, `-` and `/`, with no leading `-`, no `..`, no leading `/`, no trailing `/` (except
+the default `goal/`) and no `//`.
+Freehand core validates this block only; branch creation and commits are implemented by the user-level
+goal-runner orchestrator.
 
 **External runner supervision.** A spec may include a `runner` block so an external, detached process drives the
 rounds instead of the model:
