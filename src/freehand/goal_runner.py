@@ -8,6 +8,7 @@ workers and speaks the /goal runner status/control protocol. Standard library on
 """
 from __future__ import annotations
 
+from freehand.promptfiles import render_prompt
 import argparse
 import hashlib
 import json
@@ -1683,58 +1684,45 @@ class GoalRunner:
             advice_raw = self._read_control_file().get("advice")
         advice = [sanitize_inline(item, 500) for item in advice_raw if isinstance(item, str) and item.strip()] \
             if isinstance(advice_raw, list) else []
-        lines = ["# Goal attempt brief", ""]
-        lines.append(f"Objective: {sanitize_inline(cfg.objective, 2000)}")
-        lines.append(f"Attempt: {info['attempt']}")
-        lines.append(f"Worker: {info['worker']}")
-        lines.append(f"Round: {info['round']}")
-        lines.append(f"Working directory: {info['work']}")
-        lines.append(f"Artifact: {cfg.artifact or '(no single artifact)'}")
         direction_word = "maximize" if cfg.direction == "max" else "minimize"
-        lines.append(f"Metric: {cfg.metric_key} ({direction_word}); minimum delta: {cfg.min_delta:g}")
+        target_line = ""
         if cfg.target is not None:
             comparator = ">=" if cfg.direction == "max" else "<="
-            lines.append(f"Target: {cfg.target:g} ({comparator})")
+            target_line = f"Target: {cfg.target:g} ({comparator})"
         if info["best_metric"] is not None:
-            lines.append(f"Current best: metric={info['best_metric']} at round {info['best_round']} "
+            best_line = (f"Current best: metric={info['best_metric']} at round {info['best_round']} "
                          f"(attempt {info['best_attempt']})")
         else:
-            lines.append("Current best: none yet")
+            best_line = "Current best: none yet"
         parent = info.get("parent")
-        lines.append("Parent attempt: " + (f"{parent['attempt']} (round {parent['round']})" if parent else "none"))
-        lines.append(f"Direction: {sanitize_inline(info['direction'], 1000)}")
-        lines.append("")
+        parent_line = ("Parent attempt: "
+                       + (f"{parent['attempt']} (round {parent['round']})" if parent else "none"))
+        brief_block = ""
         if cfg.brief_text.strip():
-            lines += ["## Project brief", "", sanitize_block(cfg.brief_text.strip(), BRIEF_TEXT_LIMIT), ""]
-        lines += ["## Recent attempts (last 4 ledger entries)", ""]
+            brief_block = ("## Project brief\n\n"
+                           + sanitize_block(cfg.brief_text.strip(), BRIEF_TEXT_LIMIT) + "\n")
         if entries:
-            for entry in entries:
-                compact = json.dumps(sanitize_entry(entry), ensure_ascii=False, separators=(",", ":"))
-                lines.append("- " + compact[:800])
+            ledger_lines = "\n".join(
+                "- " + json.dumps(sanitize_entry(entry), ensure_ascii=False, separators=(",", ":"))[:800]
+                for entry in entries)
         else:
-            lines.append("- none")
-        lines.append("")
-        lines += ["## Control advice", ""]
-        if advice:
-            lines += ["- " + item for item in advice]
-        else:
-            lines.append("- none")
+            ledger_lines = "- none"
+        advice_lines = "\n".join("- " + item for item in advice) if advice else "- none"
         rules = cfg.rules or [DEFAULT_RULE]
-        lines += ["", "## Rules", ""]
-        lines += ["- " + sanitize_inline(rule, 500) for rule in rules]
-        lines += [
-            "",
-            "## Instructions",
-            "",
-            f"- Work only inside this working directory ({info['work']}); do not edit files outside it.",
-            f"- Edit the artifact ({cfg.artifact or 'the workspace'}) to improve {cfg.metric_key} "
-            f"({direction_word}).",
-            "- Finish the artifact before you stop. Do not claim or report a score; scoring is done "
-            "out-of-band after you finish.",
-            "- Return a concise report: what you changed, why, and any uncertainty or follow-up.",
-            "",
-        ]
-        return "\n".join(lines)
+        rule_lines = "\n".join("- " + sanitize_inline(rule, 500) for rule in rules)
+        rendered = render_prompt(
+            "worker_brief",
+            objective=sanitize_inline(cfg.objective, 2000),
+            attempt=info["attempt"], worker=info["worker"], round=info["round"],
+            work=info["work"], artifact=cfg.artifact or "(no single artifact)",
+            metric_key=cfg.metric_key, direction_word=direction_word,
+            min_delta=f"{cfg.min_delta:g}", target_line=target_line, best_line=best_line,
+            parent_line=parent_line, direction=sanitize_inline(info["direction"], 1000),
+            brief_block=brief_block, ledger_lines=ledger_lines, advice_lines=advice_lines,
+            rule_lines=rule_lines, artifact_or_workspace=cfg.artifact or "the workspace",
+        )
+        return rendered + "\n"
+
 
     def _copy_attempt_work(self, info: dict[str, Any]) -> None:
         cfg = self.cfg
