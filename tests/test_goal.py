@@ -384,6 +384,9 @@ def test_spec_validation_rules_and_paths_are_checked_at_boundary(isolated_home, 
     expect_error({"review": {"allow_achieved": "yes"}}, "allow_achieved")
     expect_error({"review": {"every": 0}}, "every")
     expect_error({"directions": []}, "directions")
+    expect_error({"rules": "no competitors"}, "rules")
+    expect_error({"rules": ["valid", ""]}, "rules")
+    expect_error({"rules": ["valid", 3]}, "rules")
     expect_error({"final": {"evaluate": "echo {}", "metric_key": "score", "direction": "up"}}, "direction")
     expect_error({"success": {"artifact": None},
                   "final": {"evaluate": "echo {artifact}", "metric_key": "score", "direction": "max"}},
@@ -400,7 +403,16 @@ def test_spec_validation_rules_and_paths_are_checked_at_boundary(isolated_home, 
     assert loaded["success"]["frozen_files"] == ["frozen.txt"]
     assert loaded["budget"]["deadline"] > 1_800_000_000
     assert loaded["directions"] == ["one", "two"]
+    assert loaded["rules"] == [goal.DEFAULT_RULE]
     assert len(goal.load_spec(_write_spec(project, base), project)["directions"]) == 4
+    custom_rules = goal.load_spec(_write_spec(project, _merge(base, {
+        "rules": ["  Keep the data private.  ", "do not talk to other competitors"]})), project)
+    assert custom_rules["rules"] == ["Keep the data private.", "do not talk to other competitors"]
+    appended = goal.load_spec(_write_spec(project, _merge(base, {
+        "rules": ["Keep the data private."]})), project)
+    assert appended["rules"] == ["Keep the data private.", goal.DEFAULT_RULE]
+    assert goal.load_spec(_write_spec(project, _merge(base, {"rules": []})), project)["rules"] == [
+        goal.DEFAULT_RULE]
 
 
 def test_start_spec_runs_baseline_records_artifact_ledger_and_frozen(isolated_home, tmp_path):
@@ -849,6 +861,7 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
     state = goal.start_spec(session_dir, spec_path, cwd=project)
     message = goal.initial_message(state["text"], state)
     for part in ("raise the score", "Try small steps.", "artifact.txt", validator,
+                 "Rules:", goal.DEFAULT_RULE,
                  "evaluator.py", "score", "max", "target 3.0", "frozen.txt",
                  "Baseline: metric 1.0", "5 rounds", "45s", "2 no-progress rounds",
                  "Work toward this goal until it is achieved."):
@@ -856,6 +869,7 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
 
     cont = goal.continuation(state)
     assert "Goal round 1" in cont and "Rounds completed: 0" in cont
+    assert f"- Rules: {goal.DEFAULT_RULE}" in cont
     assert "Verified best: score=1.0 (max)" in cont and "Direction A" in cont
     assert "5 of 5 rounds left" in cont and "self-reported scores are ignored" in cont
     state["stops"] = 1
@@ -1452,23 +1466,32 @@ def test_spec_validation_autonomy_and_versioning_blocks(isolated_home, tmp_path)
         return goal.load_spec(path, project)
 
     loaded = load({})
-    assert loaded["autonomy"] == {"until_achieved": False, "needs_human_pauses": True}
+    assert loaded["autonomy"] == {"until_achieved": False, "needs_human_pauses": True,
+                                  "ignore_budgets": False}
     assert loaded["versioning"] == {"git": True, "branch_prefix": "goal/", "push": False}
     only_until = load({"autonomy": {"until_achieved": True}, "versioning": {"extra": 1}})
-    assert only_until["autonomy"] == {"until_achieved": True, "needs_human_pauses": False}
+    assert only_until["autonomy"] == {"until_achieved": True, "needs_human_pauses": False,
+                                      "ignore_budgets": True}
     assert only_until["versioning"] == {"git": True, "branch_prefix": "goal/", "push": False}
     assert load({"autonomy": {"until_achieved": True, "needs_human_pauses": None}})["autonomy"] == {
-        "until_achieved": True, "needs_human_pauses": False}
+        "until_achieved": True, "needs_human_pauses": False, "ignore_budgets": True}
     assert load({"autonomy": {"until_achieved": True, "needs_human_pauses": True}})["autonomy"] == {
-        "until_achieved": True, "needs_human_pauses": True}
+        "until_achieved": True, "needs_human_pauses": True, "ignore_budgets": True}
     assert load({"autonomy": {"until_achieved": False, "needs_human_pauses": False}})["autonomy"] == {
-        "until_achieved": False, "needs_human_pauses": False}
+        "until_achieved": False, "needs_human_pauses": False, "ignore_budgets": False}
+    assert load({"autonomy": {"until_achieved": True, "ignore_budgets": False}})["autonomy"] == {
+        "until_achieved": True, "needs_human_pauses": False, "ignore_budgets": False}
+    assert load({"autonomy": {"until_achieved": False, "ignore_budgets": True}})["autonomy"] == {
+        "until_achieved": False, "needs_human_pauses": True, "ignore_budgets": True}
+    assert load({"autonomy": {"until_achieved": False, "ignore_budgets": None}})["autonomy"] == {
+        "until_achieved": False, "needs_human_pauses": True, "ignore_budgets": False}
     overridden = load({"versioning": {"git": False, "branch_prefix": "feat/goal-", "push": False}})
     assert overridden["versioning"] == {"git": False, "branch_prefix": "feat/goal-", "push": False}
 
     for bad in ({"autonomy": "yes"}, {"autonomy": []}, {"autonomy": {"until_achieved": "yes"}},
                 {"autonomy": {"until_achieved": 1}}, {"autonomy": {"needs_human_pauses": "no"}},
-                {"autonomy": {"needs_human_pauses": 0}}, {"versioning": "yes"},
+                {"autonomy": {"needs_human_pauses": 0}}, {"autonomy": {"ignore_budgets": "yes"}},
+                {"autonomy": {"ignore_budgets": 1}}, {"versioning": "yes"},
                 {"versioning": []}, {"versioning": {"git": "yes"}},
                 {"versioning": {"push": "yes"}}, {"versioning": {"push": True}},
                 {"versioning": {"branch_prefix": ""}}, {"versioning": {"branch_prefix": 3}},
@@ -1502,7 +1525,7 @@ def test_session_autonomy_until_achieved_softens_progress_pauses_only(isolated_h
 
     cost_dir, cost_project, _, _ = _start(tmp_path, artifact="1.0", name="auto-cost", changes={
         "budget": {"max_cost_usd": 2.0},
-        "autonomy": {"until_achieved": True},
+        "autonomy": {"until_achieved": True, "ignore_budgets": False},
     })
     _set_artifact(cost_project, "2.0")
     assert goal.advance(cost_dir, cost_usd=2.5)["action"] == "stopped"
@@ -1511,7 +1534,7 @@ def test_session_autonomy_until_achieved_softens_progress_pauses_only(isolated_h
     deadline_dir, deadline_project, _, _ = _start(tmp_path, artifact="1.0", name="auto-deadline",
                                                    changes={
         "budget": {"deadline": time.time() - 5},
-        "autonomy": {"until_achieved": True},
+        "autonomy": {"until_achieved": True, "ignore_budgets": False},
     })
     _set_artifact(deadline_project, "2.0")
     assert goal.advance(deadline_dir)["action"] == "stopped"
@@ -1585,3 +1608,87 @@ def test_session_autonomy_until_achieved_reviewer_needs_human_and_stalled(isolat
         assert state["active"] is False and state["paused_reason"].startswith("needs_human:")
     finally:
         reviewer3.close()
+
+
+def test_rules_are_normalized_snapshotted_and_shown_in_every_spec_message(isolated_home, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    evaluate = _metric_evaluator(project)
+    base = _base_spec(evaluate)
+    spec = _merge(base, {
+        "rules": ["Keep experiments in the workspace.", "Be concise."],
+        "review": {"every": None},
+        "budget": {},
+    })
+    spec_path = _write_spec(project, spec)
+    session_dir = tmp_path / "session"
+    state = goal.start_spec(session_dir, spec_path, cwd=project)
+    assert state["spec"]["rules"] == [
+        "Keep experiments in the workspace.", "Be concise.", goal.DEFAULT_RULE]
+    initial = goal.initial_message(state["text"], state)
+    assert "Rules:\n- Keep experiments in the workspace.\n- Be concise.\n- " + goal.DEFAULT_RULE in initial
+    cont = goal.continuation(state)
+    assert ("- Rules: Keep experiments in the workspace.; Be concise.; " + goal.DEFAULT_RULE) in cont
+    assert "Rules: Keep experiments in the workspace. | Be concise. | " + goal.DEFAULT_RULE in \
+        goal._state_summary(state)
+    assert "Rules: Keep experiments in the workspace. | Be concise. | " + goal.DEFAULT_RULE in \
+        goal._runner_state_summary(state, {})
+    report = goal.report(session_dir)
+    assert "- **Rules:** Keep experiments in the workspace.; Be concise.; " + goal.DEFAULT_RULE in report
+
+    # A custom rules change is part of the spec snapshot and its hash.
+    changed = _merge(base, {"rules": ["Keep experiments in the workspace."]})
+    changed_state = goal.start_spec(tmp_path / "session2", _write_spec(project, changed, "s2.json"),
+                                    cwd=project)
+    assert changed_state["spec_hash"] != state["spec_hash"]
+    assert changed_state["spec"]["rules"] == ["Keep experiments in the workspace.", goal.DEFAULT_RULE]
+
+
+def test_ignore_budgets_defaults_to_until_achieved_and_skips_spec_budgets(isolated_home, tmp_path):
+    session_dir, project, _, _ = _start(tmp_path, artifact="1.0", name="ignored", changes={
+        "budget": {"max_rounds": 1, "max_cost_usd": 2.0, "max_wall_clock_s": 30,
+                   "deadline": time.time() - 5, "max_no_progress_rounds": 2,
+                   "on_no_progress": "pause"},
+        "review": {"every": None},
+        "autonomy": {"until_achieved": True},
+    })
+    state = goal.status(session_dir)
+    state["created"] = time.time() - 100
+    goal.write(session_dir, state)
+    _set_artifact(project, "2.0")
+    first = goal.advance(session_dir, cost_usd=50.0)
+    assert first["action"] == "continue"
+    _set_artifact(project, "1.0")
+    assert goal.advance(session_dir, cost_usd=60.0)["action"] == "continue"
+    third = goal.advance(session_dir, cost_usd=70.0)
+    assert third["action"] == "continue"
+    assert "No progress" in third.get("detail", "")
+    state = goal.status(session_dir)
+    assert state["active"] is True and state["stopped_reason"] is None and state["paused_reason"] is None
+    assert state["stops"] == 3 and state["no_progress_rounds"] == 2
+
+    # Explicit true ignores budgets even when until_achieved is false; no-progress policy still applies.
+    explicit_dir, explicit_project, _, _ = _start(tmp_path, artifact="1.0", name="explicit",
+                                                  changes={
+        "budget": {"max_rounds": 1, "max_cost_usd": 2.0, "deadline": time.time() - 5,
+                   "max_no_progress_rounds": 1, "on_no_progress": "stop"},
+        "review": {"every": None},
+        "autonomy": {"until_achieved": False, "ignore_budgets": True},
+    })
+    _set_artifact(explicit_project, "1.0")
+    assert goal.advance(explicit_dir, cost_usd=50.0)["action"] == "stopped"
+    assert goal.status(explicit_dir)["stopped_reason"] == "no_progress"
+
+    # Explicit false keeps hard budgets; explicit user off still stops an ignoring goal.
+    false_dir, false_project, _, _ = _start(tmp_path, artifact="1.0", name="honored", changes={
+        "budget": {"max_cost_usd": 2.0},
+        "review": {"every": None},
+        "autonomy": {"until_achieved": True, "ignore_budgets": False},
+    })
+    _set_artifact(false_project, "2.0")
+    assert goal.advance(false_dir, cost_usd=2.5)["action"] == "stopped"
+    assert goal.status(false_dir)["stopped_reason"] == "max_cost_usd"
+
+    goal.stop(session_dir)
+    assert goal.status(session_dir) is None

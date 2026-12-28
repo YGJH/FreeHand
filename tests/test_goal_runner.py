@@ -111,7 +111,11 @@ def test_runner_spec_validation_defaults_and_paths(tmp_path):
         _write_spec(project, _runner_spec("echo hi", ledger_file="./research/custom.jsonl"), "custom.json"),
         project)
     assert custom["runner"]["ledger_file"] == "research/custom.jsonl"
-    assert goal.load_spec(_write_spec(project, _base_spec(), "plain.json"), project)["runner"] is None
+    plain = goal.load_spec(_write_spec(project, _base_spec(), "plain.json"), project)
+    assert plain["runner"] is None
+    assert plain["rules"] == [goal.DEFAULT_RULE]
+    assert plain["autonomy"] == {"until_achieved": False, "needs_human_pauses": True,
+                                 "ignore_budgets": False}
 
     for bad in ({}, {"command": ""}, {"command": 3}, {"command": "x", "attach_only": "yes"},
                 {"command": "x", "poll_s": 0}, {"command": "x", "poll_s": -1},
@@ -1460,10 +1464,10 @@ def test_sync_runner_until_achieved_no_progress_continues(tmp_path, policy):
     assert control["pause"] is False and control["stop"] is False
 
 
-def test_sync_runner_until_achieved_keeps_hard_budgets(tmp_path):
+def test_sync_runner_until_achieved_keeps_hard_budgets_when_not_ignored(tmp_path):
     project = _project(tmp_path, "auto-cost")
     d, _ = _runner_state(tmp_path, project, budget={"max_cost_usd": 1.0},
-                         autonomy={"until_achieved": True})
+                         autonomy={"until_achieved": True, "ignore_budgets": False})
     _status(project, spend={"delegates_usd": 0.7, "orchestrator_usd": 0.2, "reserved_usd": 0.2,
                             "unknown_cost": False})
     assert goal.sync_runner(d, cost_usd=0.0)["action"] == "stopped"
@@ -1473,9 +1477,59 @@ def test_sync_runner_until_achieved_keeps_hard_budgets(tmp_path):
 
     project2 = _project(tmp_path, "auto-deadline")
     d2, _ = _runner_state(tmp_path, project2, budget={"deadline": time.time() - 10},
-                          autonomy={"until_achieved": True})
+                          autonomy={"until_achieved": True, "ignore_budgets": False})
     _status(project2)
     assert goal.sync_runner(d2, cost_usd=0.0)["action"] == "stopped"
     assert goal.status(d2)["stopped_reason"] == "deadline"
     control2 = _control(project2)
     assert control2["stop"] is True and control2["reason"] == "deadline"
+
+
+def test_sync_runner_ignore_budgets_skips_spec_budgets_and_unknown_cost(tmp_path):
+    # until_achieved defaults ignore_budgets to true.
+    project = _project(tmp_path, "auto-ignore")
+    d, _ = _runner_state(tmp_path, project,
+                         budget={"max_rounds": 1, "max_cost_usd": 1.0,
+                                 "deadline": time.time() - 10, "max_wall_clock_s": 1},
+                         autonomy={"until_achieved": True})
+    state = goal.read(d)
+    state["created"] = time.time() - 100
+    goal.write(d, state)
+    _status(project, rounds={"attempts_started": 2, "attempts_completed": 2, "attempts_failed": 0},
+            spend={"delegates_usd": 0.7, "orchestrator_usd": 0.2, "reserved_usd": 0.2,
+                   "unknown_cost": False})
+    assert goal.sync_runner(d, cost_usd=0.0)["action"] == "continue"
+    _status(project, rounds={"attempts_started": 2, "attempts_completed": 2, "attempts_failed": 0},
+            spend={"delegates_usd": 0.0, "orchestrator_usd": 0.0, "reserved_usd": 1.0,
+                   "unknown_cost": True})
+    assert goal.sync_runner(d, cost_usd=0.0)["action"] == "continue"
+    state = goal.status(d)
+    assert state["active"] is True and state["stopped_reason"] is None
+    control = _control(project)
+    assert control["pause"] is False and control["stop"] is False
+
+    # Explicit ignore_budgets true with until_achieved false also ignores spec budgets, while the
+    # no-progress policy and explicit user stop remain in force.
+    project2 = _project(tmp_path, "explicit-ignore")
+    d2, _ = _runner_state(tmp_path, project2,
+                          budget={"max_cost_usd": 1.0, "max_rounds": 1,
+                                  "max_no_progress_rounds": 2, "on_no_progress": "stop"},
+                          autonomy={"until_achieved": False, "ignore_budgets": True})
+    _status(project2, rounds={"attempts_started": 2, "attempts_completed": 2,
+                              "attempts_failed": 0},
+            spend={"delegates_usd": 5.0, "orchestrator_usd": 0.0, "reserved_usd": 0.0,
+                   "unknown_cost": False})
+    assert goal.sync_runner(d2, cost_usd=0.0)["action"] == "continue"
+    _status(project2, no_progress_rounds=2)
+    assert goal.sync_runner(d2, cost_usd=0.0)["action"] == "stopped"
+    assert goal.status(d2)["stopped_reason"] == "no_progress"
+
+    project3 = _project(tmp_path, "user-stop")
+    d3, _ = _runner_state(tmp_path, project3, budget={"max_cost_usd": 1.0},
+                          autonomy={"until_achieved": True})
+    control = _control(project3)
+    control.update({"stop": True, "reason": "off"})
+    (project3 / "research" / "control.json").write_text(json.dumps(control), encoding="utf-8")
+    _status(project3, status="stopped", message="off")
+    assert goal.sync_runner(d3, cost_usd=0.0)["action"] == "stopped"
+    assert goal.status(d3)["stopped_reason"] == "off"

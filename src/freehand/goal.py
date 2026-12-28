@@ -36,6 +36,7 @@ ARTIFACT_COPY_LIMIT = 20 * 1024 * 1024
 OUTPUT_TAIL = 2000
 REVIEW_HISTORY_MAX = 5
 DEFAULT_CONTROL = {"version": 1, "revision": 0, "pause": False, "stop": False, "reason": None, "advice": []}
+DEFAULT_RULE = "Do not talk to other competitors."
 DEFAULT_DIRECTIONS = [
     "Measure or analyze the current best to find the main bottleneck.",
     "Change one meaningful component of the artifact to address that bottleneck.",
@@ -234,6 +235,25 @@ def _direction(value: Any, field: str) -> str:
     return str(value)
 
 
+def _rule_key(text: str) -> str:
+    return text.strip().rstrip(".").lower()
+
+
+def _rules(value: Any) -> list[str]:
+    if value is None:
+        return [DEFAULT_RULE]
+    if not isinstance(value, list):
+        raise GoalError("rules must be a list of non-empty strings.")
+    rules: list[str] = []
+    for index, item in enumerate(value):
+        text = _string(item, f"rules[{index}]")
+        assert text is not None
+        rules.append(text)
+    if not any(_rule_key(rule) == _rule_key(DEFAULT_RULE) for rule in rules):
+        rules.append(DEFAULT_RULE)
+    return rules
+
+
 def _command(value: Any, field: str, artifact: str | None, *, optional: bool = False) -> str | None:
     text = _string(value, field, optional=optional)
     if text is None:
@@ -390,6 +410,8 @@ def load_spec(path: str | Path, cwd: Path) -> dict[str, Any]:
             assert text is not None
             directions.append(text)
 
+    rules = _rules(raw.get("rules"))
+
     final_raw = raw.get("final")
     final: dict[str, Any] | None = None
     if final_raw is not None:
@@ -450,7 +472,15 @@ def load_spec(path: str | Path, cwd: Path) -> dict[str, Any]:
         raise GoalError("autonomy.needs_human_pauses must be true or false.")
     else:
         needs_human_pauses = needs_human_raw
-    autonomy = {"until_achieved": until_achieved, "needs_human_pauses": needs_human_pauses}
+    ignore_budgets_raw = autonomy_raw.get("ignore_budgets")
+    if ignore_budgets_raw is None:
+        ignore_budgets = until_achieved
+    elif not isinstance(ignore_budgets_raw, bool):
+        raise GoalError("autonomy.ignore_budgets must be true or false.")
+    else:
+        ignore_budgets = ignore_budgets_raw
+    autonomy = {"until_achieved": until_achieved, "needs_human_pauses": needs_human_pauses,
+                "ignore_budgets": ignore_budgets}
 
     versioning_raw = raw.get("versioning")
     if versioning_raw is None:
@@ -470,8 +500,8 @@ def load_spec(path: str | Path, cwd: Path) -> dict[str, Any]:
     versioning = {"git": git, "branch_prefix": branch_prefix, "push": push}
 
     return {"version": 2, "objective": objective, "brief": brief, "success": success,
-            "budget": budget, "review": review, "directions": directions, "final": final,
-            "runner": runner, "autonomy": autonomy, "versioning": versioning}
+            "budget": budget, "review": review, "directions": directions, "rules": rules,
+            "final": final, "runner": runner, "autonomy": autonomy, "versioning": versioning}
 
 
 def _sha256_file(path: Path) -> str:
@@ -496,6 +526,19 @@ def _needs_human_pauses(state: dict[str, Any]) -> bool:
     autonomy = (state.get("spec") or {}).get("autonomy") or {}
     value = autonomy.get("needs_human_pauses")
     return True if value is None else bool(value)
+
+
+def _ignore_budgets(state: dict[str, Any]) -> bool:
+    autonomy = (state.get("spec") or {}).get("autonomy") or {}
+    value = autonomy.get("ignore_budgets")
+    return _until_achieved(state) if value is None else bool(value)
+
+
+def _spec_rules(spec: dict[str, Any]) -> list[str]:
+    rules = spec.get("rules")
+    if isinstance(rules, list) and rules:
+        return [str(rule) for rule in rules]
+    return [DEFAULT_RULE]
 
 
 # ---- evaluator, validator, fingerprints ------------------------------------------------------------------------
@@ -1369,7 +1412,7 @@ def sync_runner(session_dir: Path, settings: dict[str, Any] | None = None,
                               reason_text)
     budget = (state.get("spec") or {}).get("budget") or {}
     spend = _spend_entry(runner.get("spend"))
-    if spend.get("unknown_cost") and budget.get("max_cost_usd") is not None:
+    if spend.get("unknown_cost") and budget.get("max_cost_usd") is not None and not _ignore_budgets(state):
         return _runner_finish(
             session_dir, state, "paused", "cost_unknown",
             "Goal paused: runner cost is unknown and a cost budget is set.", "runner reported unknown_cost",
@@ -1474,21 +1517,22 @@ def _budget_decision(state: dict[str, Any], cost_usd: float | None) -> tuple[str
     budget = (state.get("spec") or {}).get("budget") or {}
     stops = int(state.get("stops") or 0)
     now = time.time()
-    if budget.get("max_rounds") is not None and stops >= int(budget["max_rounds"]):
-        return "stopped", "max_rounds", f"Goal stopped: reached max rounds ({int(budget['max_rounds'])})."
-    if budget.get("deadline") is not None and now >= float(budget["deadline"]):
-        return "stopped", "deadline", "Goal stopped: deadline reached."
-    if budget.get("max_wall_clock_s") is not None:
-        created = float(state.get("created") or now)
-        if now - created >= float(budget["max_wall_clock_s"]):
-            return ("stopped", "max_wall_clock_s",
-                    f"Goal stopped: wall-clock budget of {float(budget['max_wall_clock_s']):g}s reached.")
-    if budget.get("max_cost_usd") is not None:
-        spent = _spent(state, cost_usd)
-        if spent is not None and spent >= float(budget["max_cost_usd"]):
-            return ("stopped", "max_cost_usd",
-                    f"Goal stopped: cost budget ${float(budget['max_cost_usd']):.2f} reached "
-                    f"(${spent:.2f} spent).")
+    if not _ignore_budgets(state):
+        if budget.get("max_rounds") is not None and stops >= int(budget["max_rounds"]):
+            return "stopped", "max_rounds", f"Goal stopped: reached max rounds ({int(budget['max_rounds'])})."
+        if budget.get("deadline") is not None and now >= float(budget["deadline"]):
+            return "stopped", "deadline", "Goal stopped: deadline reached."
+        if budget.get("max_wall_clock_s") is not None:
+            created = float(state.get("created") or now)
+            if now - created >= float(budget["max_wall_clock_s"]):
+                return ("stopped", "max_wall_clock_s",
+                        f"Goal stopped: wall-clock budget of {float(budget['max_wall_clock_s']):g}s reached.")
+        if budget.get("max_cost_usd") is not None:
+            spent = _spent(state, cost_usd)
+            if spent is not None and spent >= float(budget["max_cost_usd"]):
+                return ("stopped", "max_cost_usd",
+                        f"Goal stopped: cost budget ${float(budget['max_cost_usd']):.2f} reached "
+                        f"(${spent:.2f} spent).")
     npr = budget.get("max_no_progress_rounds")
     if npr is not None and int(state.get("no_progress_rounds") or 0) >= int(npr):
         policy = budget.get("on_no_progress") or "notify"
@@ -1662,6 +1706,7 @@ def _state_summary(state: dict[str, Any]) -> str:
         f"error {last.get('error')})",
         f"No-progress rounds: {state.get('no_progress_rounds', 0)}",
         f"Budget left: {', '.join(remaining) if remaining else 'unlimited'}",
+        f"Rules: {' | '.join(_spec_rules(spec))}",
         f"Directions: {' | '.join(spec.get('directions') or [])}",
         f"Previous reviews ({len(history)}): {recent_reviews or 'none'}",
         f"Pending advice: {state.get('advice')}",
@@ -1753,6 +1798,7 @@ def _runner_state_summary(state: dict[str, Any], status: dict[str, Any]) -> str:
         f"phase: {runner.get('phase') or status.get('phase')}",
         f"Runner message: {runner.get('message') or status.get('message') or ''}",
         f"Runner last error: {runner.get('last_error') or status.get('last_error') or ''}",
+        f"Rules: {' | '.join(_spec_rules(spec))}",
         f"Directions: {' | '.join(spec.get('directions') or [])}",
         f"Previous reviews ({len(history)}): {recent_reviews or 'none'}",
         f"Pending advice: {state.get('advice')}",
@@ -1970,7 +2016,8 @@ def initial_message(text: str, state: dict[str, Any] | None = None) -> str:
         return legacy
     spec = state.get("spec") or {}
     success = spec.get("success") or {}
-    lines = [f"Goal: {text.strip()}"]
+    lines = [f"Goal: {text.strip()}", "", "Rules:"]
+    lines += [f"- {rule}" for rule in _spec_rules(spec)]
     if state.get("brief"):
         lines += ["", "Brief:", str(state["brief"])]
     lines += ["", "Deliverable:"]
@@ -2016,6 +2063,7 @@ def continuation(state: dict[str, Any] | None) -> str:
     last = state.get("last_eval") or {}
     lines = [f"Goal round {next_round}: {objective}"]
     lines.append(f"- Rounds completed: {stops}")
+    lines.append(f"- Rules: {'; '.join(_spec_rules(spec))}")
     metric_key = success.get("metric_key") or "metric"
     if best.get("metric") is not None:
         extra = ""
@@ -3452,6 +3500,7 @@ def report(session_dir: Path, *, write: bool = False) -> str:
         "# Goal report",
         "",
         f"- **Objective:** {_report_inline(text)}",
+        f"- **Rules:** {_report_inline('; '.join(_spec_rules(state.get('spec') or {})))}",
         f"- **Mode:** {_report_inline(mode)}",
         f"- **Status:** {_report_status(state, mode)}",
         f"- **Rounds:** {verification.get('rounds', 0)}",

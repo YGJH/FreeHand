@@ -207,6 +207,7 @@ def test_verify_and_report_session_mode(tmp_path):
 
     text = goal.report(session_dir)
     assert "# Goal report" in text and "raise the score" in text
+    assert f"**Rules:** {goal.DEFAULT_RULE}" in text
     assert "**Mode:** session" in text and "**Verification:** OK" in text
     assert "| 002 | 2 | keep | true | 2.0 |" in text
     assert "**Best:** 2.0 at round 2 (attempt 002)" in text

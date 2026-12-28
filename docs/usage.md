@@ -156,7 +156,8 @@ final gate:
   },
   "review": {"every": 3, "allow_achieved": false, "stall_rounds": 4},
   "directions": ["try a new feature", "tune hyperparameters"],
-  "autonomy": {"until_achieved": false, "needs_human_pauses": true},
+  "rules": ["Do not talk to other competitors."],
+  "autonomy": {"until_achieved": false, "needs_human_pauses": true, "ignore_budgets": false},
   "versioning": {"git": true, "branch_prefix": "goal/", "push": false},
   "final": {"evaluate": "python eval.py --final {artifact}", "metric_key": "accuracy", "direction": "max",
             "target": 0.95, "timeout_s": 300}
@@ -185,15 +186,27 @@ no-progress rounds, so the configured reviewer is asked to steer by the second s
 disables that trigger. Legacy `/goal TEXT` keeps its normal continuation for distinct replies, but consecutive
 effectively identical assistant replies switch to an anti-repeat continuation and increment `repeat_warnings`.
 
-`autonomy` defaults to `{"until_achieved": false, "needs_human_pauses": true}`. With `until_achieved` true,
-non-fatal progress pausing keeps going instead: the no-progress policy (`on_no_progress` `pause` or `stop`) and a
-reviewer `stalled` verdict become a warning and the loop continues, and a reviewer `needs_human` verdict becomes a
-warning plus stored advice instead of a pause. When `needs_human_pauses` is omitted or null it follows
-`until_achieved`, so setting only `until_achieved: true` stops reviewer needs-human pauses; set
-`needs_human_pauses: true` to keep them. Explicit hard budgets (`max_cost_usd`, `deadline`, `max_wall_clock_s`,
-`max_rounds`) still stop or pause the goal, and fatal runner or provider errors still pause or stop it. Omitting
-those hard budgets is how a goal runs until it is achieved. User review and acceptance remain through the
-deterministic target, the optional `final` gate, `/goal done` and the interfaces.
+`rules` defaults to `["Do not talk to other competitors."]`. When the spec sets `rules`, it must be a list of
+non-empty strings; the default rule is appended if no rule already matches it (ignoring case and a trailing
+period). The rules are normalized into the spec snapshot and hash, listed in the initial spec message and each
+continuation, included in reviewer state summaries, and shown in the goal report header.
+
+`autonomy` defaults to `{"until_achieved": false, "needs_human_pauses": true, "ignore_budgets": false}`. With
+`until_achieved` true, non-fatal progress pausing keeps going instead: the no-progress policy (`on_no_progress`
+`pause` or `stop`) and a reviewer `stalled` verdict become a warning and the loop continues, and a reviewer
+`needs_human` verdict becomes a warning plus stored advice instead of a pause. When `needs_human_pauses` is
+omitted or null it follows `until_achieved`, so setting only `until_achieved: true` stops reviewer needs-human
+pauses; set `needs_human_pauses: true` to keep them.
+
+`ignore_budgets` is a boolean that defaults to `until_achieved` when omitted or null. When true, goal runs ignore
+the spec budgets `max_rounds`, `deadline`, `max_wall_clock_s` and `max_cost_usd` completely, so the goal keeps
+going until it is achieved unless the user controls or stops it. The runner supervisor also skips its
+unknown-cost pause in that mode, and the no-progress policy still emits warnings and advice. Set
+`ignore_budgets: false` to honor those hard budgets, which stop or pause the goal. Fatal runner or provider
+errors, stale runners and explicit user controls (`/goal off`, pause, interrupt and control stop) still pause or
+stop the goal. Quota and budget control is left to the user externally; the goal does not stop for ignored spec
+budgets. User review and acceptance remain through the deterministic target, the optional `final` gate,
+`/goal done` and the interfaces.
 
 `versioning` defaults to `{"git": true, "branch_prefix": "goal/", "push": false}`. `git` and `push` are booleans;
 `push: true` is rejected because goal runs keep branches local. `branch_prefix` must be a safe git branch prefix:

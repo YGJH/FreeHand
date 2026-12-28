@@ -120,7 +120,7 @@ def test_terminal_spec_goal_stuck_loop_steers_and_stops_at_max_rounds(isolated_h
     spec["success"]["target"] = 200000.0
     spec["budget"] = {"max_rounds": 3}
     spec["directions"] = ["Fuse the reduction kernels", "Profile and tune the pollers"]
-    spec["autonomy"] = {"until_achieved": True}
+    spec["autonomy"] = {"until_achieved": True, "ignore_budgets": False}
     _write_spec(project, spec)
 
     reply_text = "Score 123,519; sweep, pollers, and all five CPU kernels active."
