@@ -185,9 +185,7 @@ legacy `keep going, don't give up.` line. When no-progress rounds accumulate or 
 matching attempt, and a directive not to repeat the previous reply or approach and to try a meaningfully
 different method or gather new evidence before replying. If `review.stall_rounds` is omitted it defaults to 2
 no-progress rounds, so the configured reviewer is asked to steer by the second stuck round; an explicit null
-disables that trigger. Legacy `/goal TEXT` keeps its normal continuation for distinct replies, but consecutive
-effectively identical assistant replies switch to an anti-repeat continuation and increment `repeat_warnings`.
-
+disables that trigger.
 `rules` defaults to `["Do not talk to other competitors."]`. When the spec sets `rules`, it must be a list of
 non-empty strings; the default rule is appended if no rule already matches it (ignoring case and a trailing
 period). The rules are normalized into the spec snapshot and hash, listed in the initial spec message and each

@@ -171,36 +171,6 @@ def test_terminal_spec_goal_stuck_loop_steers_and_stops_at_max_rounds(isolated_h
         reviewer.close()
 
 
-def test_terminal_legacy_goal_warns_when_replies_repeat(isolated_home, tmp_path):
-    work = tmp_path / "work"
-    work.mkdir()
-    reply_text = "Score 123,519; sweep, pollers, and all five CPU kernels active."
-    main = FakeResponses([[say(reply_text)], [say(reply_text)], [say(reply_text)]])
-    reviewer = FakeChat([{"content": "goal achieved."}])
-    try:
-        session.save_setting("api_base", main.url)
-        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
-                                               "model": "reviewer-model", "auth": "none"})
-        d = session.create(work, interactive=True)
-        app = _interactive(d, work)
-        assert app.handle("/goal terminal task") is None
-        wait_until(lambda: (goal.status(d) or {}).get("achieved") is True and not app.busy,
-                   what="legacy goal achieved")
-        state = goal.status(d)
-        assert state["stops"] == 3 and state["reviews"] == 1 and state["repeat_warnings"] == 1
-        assert len(main.requests) == 3 and len(reviewer.requests) == 1
-        users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
-                 if i.get("role") == "user"]
-        assert "terminal task" in users[0]
-        assert users[1] == goal.KEEP_GOING
-        assert users[2] != goal.KEEP_GOING
-        assert "do not repeat" in users[2].lower()
-        assert "substantively different approach" in users[2]
-    finally:
-        main.close()
-        reviewer.close()
-
-
 def test_load_spec_stall_rounds_defaults_and_explicit_values(isolated_home, tmp_path):
     project = tmp_path / "project"
     project.mkdir()

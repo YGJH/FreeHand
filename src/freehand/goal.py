@@ -2656,20 +2656,6 @@ def review(session_dir: Path, goal_text: str, settings: dict[str, Any] | None = 
 
 # ---- advance --------------------------------------------------------------------------------------------------
 
-def _recent_assistant_replies(session_dir: Path, limit: int = 3) -> list[str]:
-    try:
-        from freehand import export
-        replies: list[str] = []
-        for entry in export.timeline(session_dir):
-            if entry.get("kind") == "assistant":
-                text = " ".join(str(entry.get("text") or "").split())
-                if text:
-                    replies.append(text)
-        return replies[-limit:]
-    except Exception:  # noqa: BLE001 -- a reply-history error must not stop the goal loop
-        return []
-
-
 def _advance_legacy(session_dir: Path, on_review: Callable[[], None] | None,
                     settings: dict[str, Any] | None) -> dict[str, Any]:
     state = read(session_dir)
@@ -2713,20 +2699,10 @@ def _advance_legacy(session_dir: Path, on_review: Callable[[], None] | None,
             if not save(state):
                 return {"action": "none"}
             return {"action": "achieved", "message": ACHIEVED, "detail": detail}
-    replies = _recent_assistant_replies(session_dir)
-    message = KEEP_GOING
-    if len(replies) >= 2 and replies[-1] == replies[-2]:
-        trailing = 1
-        for reply in reversed(replies[:-1]):
-            if reply != replies[-1]:
-                break
-            trailing += 1
-        state["repeat_warnings"] = int(state.get("repeat_warnings") or 0) + 1
-        message = render_prompt("legacy_repeat", count=trailing)
     if not save(state):
         return {"action": "none"}
     notice_detail = detail if detail and state.get("last_review") != "continue" else ""
-    return {"action": "continue", "message": message, "detail": notice_detail}
+    return {"action": "continue", "message": KEEP_GOING, "detail": notice_detail}
 
 
 def _advance_setup(session_dir: Path, state: dict[str, Any], *,
