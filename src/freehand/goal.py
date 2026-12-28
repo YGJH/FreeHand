@@ -1073,51 +1073,34 @@ def setup_prompt(state: dict[str, Any]) -> str:
     lines = [
         f"Goal setup: {text}",
         "",
-        "Create or update the goal contract so Freehand can run this goal autonomously. The user supplied only the "
-        "goal description; you write the evaluator, brief and spec.",
-        "",
-        "Rules:",
-        f"- {DEFAULT_RULE}",
-        "- The evaluator decides progress out of band; candidate-reported scores are never trusted.",
-        "",
+        "Write or update goal/brief.md and goal/spec.json so Freehand can run this goal autonomously.",
+        f"Rules: {DEFAULT_RULE} The evaluator decides progress out of band; candidate-reported scores are never "
+        "trusted.",
     ]
     if existing:
-        lines += [
-            "Existing contract: " + ", ".join(existing) + " already exist; inspect them before writing.",
-            "",
-        ]
+        lines += ["", "Existing contract: " + ", ".join(existing) + " already exist; inspect them before writing."]
     lines += [
-        "Inspect the project and any existing goal/spec.json, goal/brief.md, evaluator or validator files.",
-        "- If the existing evaluator still works for the current target, keep its file unchanged; only update "
-        "the objective, brief and spec where the target changed.",
+        "",
+        "Inspect the project and existing goal files.",
+        "- If the existing evaluator still works for the current target, keep its file unchanged; only update the "
+        "objective, brief and spec where the target changed.",
         "- If the evaluator is missing, broken, or cannot measure the current target, rewrite it.",
         "",
-        "Write or update:",
-        f"- {AUTO_BRIEF_PATH}: the user goal, the artifact, how the metric is evaluated, and the rules including "
-        f"\"{DEFAULT_RULE}\".",
-        f"- {AUTO_SPEC_PATH}: a version 2 goal spec JSON with:",
-        "  - objective: a concise statement of the goal, and brief: \"goal/brief.md\".",
-        "  - success: evaluate (a command that prints a JSON object containing metric_key), metric_key, direction "
-        "(\"max\" or \"min\"), artifact, optional validator, optional target, min_delta, repeats, timeout_s, and "
-        "frozen_files listing at least one evaluator, validator or data file under goal/ (or another path inside "
-        "the project).",
-        f"- rules: [\"{DEFAULT_RULE}\"], so the no-competitor rule stays mandatory.",
+        "Write goal/brief.md (user goal, artifact, metric/evaluation, rules) and a version 2 goal/spec.json with:",
+        "- objective, brief \"goal/brief.md\".",
+        "- success: evaluate (command printing a JSON object containing metric_key), metric_key, direction "
+        "(\"max\" or \"min\"), artifact, optional validator, target, min_delta, repeats, timeout_s, and "
+        "frozen_files listing at least one evaluator, validator or data file under goal/ (or another project path).",
+        f"- rules: [\"{DEFAULT_RULE}\"].",
         "- autonomy: {\"until_achieved\": true, \"needs_human_pauses\": false, \"ignore_budgets\": true}.",
         "- versioning: {\"git\": true, \"branch_prefix\": \"goal/\", \"push\": false}.",
-        "- review: settings as desired.",
-        "- runner: omit this block so the main session runs the goal loop. When a runner block is desired, use the "
-        "built-in `freehand goal runner --spec goal/spec.json --project . --workers N` command (adjust N); the "
-        "normal runner supervision rules apply.",
-        "- Evaluator and validator scripts under goal/ (or other paths inside the project).",
+        "- optional review settings and runner block (`freehand goal runner --spec goal/spec.json --project . "
+        "--workers N`).",
         "",
-        "Evaluator requirements:",
-        "- Deterministic, runs out of band, and prints a JSON object containing the metric key.",
-        "- Does not trust scores reported by the candidate; validates the artifact or output it measures.",
-        "- Run a baseline or self-check on the current project/artifact so the evaluator returns a valid finite "
-        "metric now; create a valid baseline artifact if needed.",
-        "",
-        "When the files are ready, stop. Freehand validates the spec and baseline, freezes the files in "
-        "goal/frozen.json, and starts the goal. If core returns validation errors, fix the files and stop again.",
+        "Evaluator: deterministic, out of band, prints the metric JSON, validates the artifact/output, ignores "
+        "candidate scores, and returns a valid finite baseline metric now (create a baseline artifact if needed).",
+        "Stop when the files are ready. Core validates, freezes goal/frozen.json, and starts the goal. If validation "
+        "returns errors, fix the files and stop again.",
     ]
     return "\n".join(lines)
 
