@@ -288,26 +288,39 @@ def test_failed_attachment_blocks_click_enter_and_queue_without_losing_draft(att
     assert 'bad.txt' not in sent
 
 
-def test_browser_office_document_stays_visible_as_failed_and_blocks_send(attachments):
+def test_browser_binary_document_is_copied_to_the_session_and_sent_by_path(attachments):
     page, model = attachments
+    pdf = b"%PDF-1.4\n"
     page.eval("desktop.pathFor = () => ''; setInput('Read the document'); grow(); "
-              "attach([new File([new Uint8Array([80,75,3,4,0])], 'paper.docx', "
-              "{type:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'})])")
-    page.wait_for("Boolean(document.querySelector('#thumbs .bad'))")
-    assert 'Requires a local file path' in page.eval("$('thumbs').textContent")
-    page.eval("send()")
-    assert page.eval("view.session") is None
-    assert page.eval("input.value") == 'Read the document'
-    assert not model.requests
-    # An error in another conversation must not block this draft.
-    page.eval("keepDraft(); view.session = 'other'; bringDraft(); "
-              "attach([new File([new Uint8Array([0])], 'bad.txt', {type:'text/plain'})])")
-    page.wait_for("Boolean(document.querySelector('#thumbs .bad'))")
-    page.eval("keepDraft(); view.session = null; bringDraft()")
-    click(page, '#thumbs .bad button')
+              "attach([new File([new Uint8Array([37,80,68,70,45,49,46,52,10])], 'paper.pdf', "
+              "{type:'application/pdf'})])")
+    page.wait_for("view.files.length === 1 && !pendingAttachments().length")
+    assert page.eval("view.files[0].upload && view.files[0].data && !view.files[0].path")
+    assert page.eval("view.files[0].name") == 'paper.pdf'
+    assert "Path only" in page.eval("$('thumbs').textContent")
+    assert "type-pdf" in page.eval("document.querySelector('.attachment-type').innerHTML")
     page.eval("send()")
     page.wait_for("document.body.textContent.includes('Read the file reference.')")
-    assert model.requests[0]["input"][0]["content"][0]["text"].endswith('Read the document')
+    sent = model.requests[0]["input"][0]["content"][0]["text"]
+    path = sent.rsplit("\n\n", 1)[-1]
+    if path.startswith('"'): path = json.loads(path)
+    assert path.endswith("/attachments/0001/paper.pdf")
+    assert Path(path).read_bytes() == pdf
+    assert page.eval("document.querySelector('.sent-file-name')?.textContent") == "paper.pdf"
+
+
+def test_browser_oversized_binary_document_blocks_send_without_losing_draft(attachments):
+    page, model = attachments
+    page.eval("desktop.pathFor = () => ''; setInput('Keep the document'); grow(); "
+              "attach([new File([new Uint8Array(20000001)], 'huge.pdf', {type:'application/pdf'})])")
+    page.wait_for("Boolean(document.querySelector('#thumbs .bad'))")
+    assert '20.0 MB' in page.eval("$('thumbs').textContent")
+    page.eval("send()")
+    assert page.eval("view.session") is None
+    assert page.eval("input.value") == 'Keep the document'
+    assert not model.requests
+    click(page, '#thumbs .bad button')
+    assert page.eval("!view.files.length && $('thumbs').hidden")
 
 
 @pytest.mark.parametrize("restore_last", [False, True], ids=["session-url", "last-session"])

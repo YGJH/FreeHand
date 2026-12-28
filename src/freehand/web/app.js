@@ -4711,14 +4711,16 @@ function drawThumbs() {
   view.files.forEach((file, i) => {
     if (file.path) { box.append(localFileCard(file, i)); return; }
     const chip = el("span", "file");
-    const detail = file.upload ? `${file.lines.toLocaleString()} lines, sent by path`
-                               : `${file.text.length.toLocaleString()} characters`;
+    const detail = file.upload
+      ? (file.lines ? `${file.lines.toLocaleString()} lines, sent by path` : "sent by path")
+      : `${file.text.length.toLocaleString()} characters`;
     chip.title = `${file.name} · ${detail}, sent with the message`;
     const type = el("span", "attachment-type");
     type.innerHTML = fileIcon(file.name);
     const label = file.upload ? "Path only" : "Contents";
+    const size = file.size ? fileSize(file.size) : file.upload ? "" : file.text.length + " chars";
     chip.append(type, el("span", "", file.name),
-                el("small", "sub", `${label} · ${file.size ? fileSize(file.size) : file.text.length + " chars"}`));
+                el("small", "sub", `${label}${size ? " · " + size : ""}`));
     const remove = el("button", "", "×");
     remove.type = "button";
     remove.setAttribute("aria-label", `Remove ${file.name}`);
@@ -4808,6 +4810,8 @@ function localFileCard(file, index) {
 
 // A browser cannot tell the page where a binary file lives. Desktop references never read it as text or upload it.
 const TEXT_MAX = 200_000;
+// Binary files without a local path are copied with the session and sent by that path, like long text files.
+const FILE_BYTES_MAX = 20_000_000;
 // Long text files are not pasted into the conversation: a few lines are enough to show what they are.
 const TEXT_LINES = 5;
 const TEXTISH = new RegExp("\\.(txt|md|markdown|rst|log|csv|tsv|json|jsonl|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|"
@@ -4893,6 +4897,15 @@ function textLineCount(text) {
   return body ? body.split(/\r?\n/).length : 0;
 }
 
+function readBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",")[1] || "");
+    reader.onerror = () => reject(new Error("Could not read this file"));
+    reader.readAsDataURL(file);
+  });
+}
+
 // A file that lives on disk goes to the model by its path; its thumbnail (when available) stays in the card.
 function addLocalReference(texts, file, path) {
   if (texts.some((f) => f.path === path)) return;
@@ -4921,27 +4934,24 @@ function attach(files, asPaths = false) {
     if (path && asPaths) { paths.push(path); continue; }
     const image = /^image\/(png|jpeg|gif|webp)$/.test(file.type);
     const text = !/^image\//.test(file.type) && isText(file);
+    const binary = !text && !image;
     if (text && path && file.size > TEXT_MAX) { addLocalReference(texts, file, path); continue; }
-    if (!text && !image) {
-      if (path) { addLocalReference(texts, file, path); continue; }
-      attachmentReads.push({ key, name: file.name, error: "Requires a local file path" });
-      toast(`${file.name}: only images and text files go with a message here. Put it in the project and mention `
-        + "it with @, or attach it as a local file in the desktop app");
-      continue;
-    }
-    const read = { key, name: file.name || "image", image };
+    if (binary && path) { addLocalReference(texts, file, path); continue; }
+    const read = { key, name: file.name || (binary ? "attachment" : "image"), image };
     attachmentReads.push(read);
-    const limit = image ? (view.overview?.image_input_max || 20e6) : TEXT_MAX;
+    const limit = image ? (view.overview?.image_input_max || 20e6) : binary ? FILE_BYTES_MAX : TEXT_MAX;
     if (file.size > limit) { read.error = `Too large · limit ${fileSize(limit)}`; continue; }
     if (image && images.length + pendingAttachments().filter((r) => r.image).length > 8) {
       read.error = "Eight images at most";
       continue;
     }
-    const promise = text ? file.text() : readImage(file, read);
+    const promise = binary ? readBase64(file) : text ? file.text() : readImage(file, read);
     promise.then((data) => {
       if (read.cancelled) return;
       if (text && data.includes("\u0000")) throw new Error("Not a text file");
-      if (text) {
+      if (binary) {
+        texts.push({ name: read.name, size: file.size, mime: file.type, data, upload: true });
+      } else if (text) {
         const lines = textLineCount(data);
         if (lines > TEXT_LINES) {
           // A real path lets the model read the whole file when it needs it; a browser copy is kept with the session.
@@ -5227,7 +5237,8 @@ async function send(mode = "steer") {
     const body = { mode, text: withFiles(text, files.filter((f) => !f.upload)),
                    images: images.map(({ name, data }) => ({ name, data })) };
     const uploads = files.filter((f) => f.upload);
-    if (uploads.length) body.files = uploads.map(({ name, text }) => ({ name, text }));
+    if (uploads.length) body.files = uploads.map(({ name, text, data }) =>
+      text !== undefined ? { name, text } : { name, data });
     const sentSession = view.session, sentState = view.state;
     const { result } = await api(at("message"), body);
     if (view.session !== sentSession) return;

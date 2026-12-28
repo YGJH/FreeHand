@@ -73,6 +73,7 @@ FILES_MAX = 20000              # files looked through for an @ mention
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
 PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
 FILE_TEXT_MAX = 200_000         # browser text files copied into a session for a path reference
+FILE_BYTES_MAX = attachments.INPUT_MAX   # binary files copied the same way (PDF, Office, archives)
 UPLOAD_FILES_MAX = 32
 DEFAULT_PORT = 8080                                   # the address a bookmark can keep; --port changes it
 # the page's own slash commands: a command file or skill of the same name does not take their place
@@ -1423,14 +1424,24 @@ class Handler(BaseHTTPRequestHandler):
             if action == "goal":
                 return c.goal_command(str(data.get("text") or ""))
             if action == "message":
-                uploads = []
+                uploads: list[tuple[str, str | bytes]] = []
                 for item in (data.get("files") or [])[:UPLOAD_FILES_MAX]:
-                    if (not isinstance(item, dict) or not isinstance(item.get("name"), str)
-                            or not isinstance(item.get("text"), str)):
+                    if not isinstance(item, dict) or not isinstance(item.get("name"), str):
                         raise ApiError(400, "A file attachment could not be read.")
-                    if len(item["text"]) > FILE_TEXT_MAX:
-                        raise ApiError(413, f"{item['name'] or 'A file'} is too large to attach.")
-                    uploads.append((item["name"], item["text"]))
+                    if isinstance(item.get("text"), str):
+                        if len(item["text"]) > FILE_TEXT_MAX:
+                            raise ApiError(413, f"{item['name'] or 'A file'} is too large to attach.")
+                        uploads.append((item["name"], item["text"]))
+                    elif isinstance(item.get("data"), str):
+                        try:
+                            raw = base64.b64decode(item["data"], validate=True)
+                        except (binascii.Error, ValueError):
+                            raise ApiError(400, "A file attachment could not be read.") from None
+                        if len(raw) > FILE_BYTES_MAX:
+                            raise ApiError(413, f"{item['name'] or 'A file'} is too large to attach.")
+                        uploads.append((item["name"], raw))
+                    else:
+                        raise ApiError(400, "A file attachment could not be read.")
                 images = []
                 for img in (data.get("images") or [])[:IMAGES_MAX]:
                     try:
@@ -1445,7 +1456,8 @@ class Handler(BaseHTTPRequestHandler):
                 if mode not in ("steer", "queue"):
                     raise ApiError(400, "Message mode must be steer or queue.")
                 text = hub.expand(c, str(data.get("text") or ""))
-                stored = [attachments.store_file(c.dir, name, body) for name, body in uploads]
+                stored = [attachments.store_file(c.dir, name, body) if isinstance(body, str)
+                          else attachments.store_bytes(c.dir, name, body) for name, body in uploads]
                 if stored:
                     quoted = [json.dumps(str(p), ensure_ascii=False) if re.search(r'\s|["\\]', str(p)) else str(p)
                               for p in stored]

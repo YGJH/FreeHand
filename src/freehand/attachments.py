@@ -27,8 +27,8 @@ def read(path: Path) -> bytes:
         return f.read(INPUT_MAX + 1)
 
 
-def store_file(d: Path, name: str, text: str) -> Path:
-    """Keep a browser-attached text file with its session so the model receives a readable path, not its contents."""
+def _store_target(d: Path, name: str) -> Path:
+    """A fresh numbered folder with the file's cleaned name, so a dropped file keeps its extension."""
     safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", str(name)).strip()
     if safe in ("", ".", ".."):
         safe = "attachment"
@@ -43,8 +43,20 @@ def store_file(d: Path, name: str, text: str) -> Path:
             break
         except FileExistsError:
             number += 1
-    path = target / safe
+    return target / safe
+
+
+def store_file(d: Path, name: str, text: str) -> Path:
+    """Keep a browser-attached text file with its session so the model receives a readable path, not its contents."""
+    path = _store_target(d, name)
     path.write_text(text, encoding="utf-8")
+    return path
+
+
+def store_bytes(d: Path, name: str, data: bytes) -> Path:
+    """Keep any other browser-attached file with its session, by path: the model reads it with its own tools."""
+    path = _store_target(d, name)
+    path.write_bytes(data)
     return path
 
 
