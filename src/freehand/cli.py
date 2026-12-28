@@ -882,15 +882,20 @@ def cmd_goal(args: argparse.Namespace) -> int:
         return 0 if result.get("valid") else 1
     if action == "run":
         cwd = Path(getattr(args, "cwd", ".") or ".").resolve()
-        spec = Path(args.spec)
-        if not spec.is_absolute():
-            spec = cwd / spec
-        try:
-            if not cwd.is_dir():
-                raise goal.GoalError(f"Working directory not found: {cwd}")
-            goal.load_spec(spec, cwd)
-        except goal.GoalError as exc:
-            return startup_error(str(exc), "invalid_goal_spec", as_json)
+        auto_text = getattr(args, "auto", None)
+        spec = None
+        if not cwd.is_dir():
+            return startup_error(f"Working directory not found: {cwd}", "invalid_goal_spec", as_json)
+        if auto_text is None:
+            spec = Path(getattr(args, "spec"))
+            if not spec.is_absolute():
+                spec = cwd / spec
+            try:
+                goal.load_spec(spec, cwd)
+            except goal.GoalError as exc:
+                return startup_error(str(exc), "invalid_goal_spec", as_json)
+        elif not goal._goal_text_key(auto_text):
+            return startup_error("Goal description must be non-empty.", "invalid_goal_spec", as_json)
         overrides = _goal_overrides(args)
         trusted = session.trust(cwd) is True
         if not trusted and (session.project_files(cwd) or
@@ -898,19 +903,29 @@ def cmd_goal(args: argparse.Namespace) -> int:
             print(UNTRUSTED_HEADLESS, file=sys.stderr)
         d = session.create(cwd, interactive=False, overrides=overrides)
         try:
-            state = goal.start_spec(d, spec, cwd=cwd, cost_usd=0.0)
+            if auto_text is None:
+                state = goal.start_spec(d, spec, cwd=cwd, cost_usd=0.0)
+            else:
+                state = goal.start_auto(d, auto_text, cwd=cwd, cost_usd=0.0)
         except goal.GoalError as exc:
             shutil.rmtree(d, ignore_errors=True)
             shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
             return startup_error(str(exc), "invalid_goal_spec", as_json)
         if state.get("mode") == "runner":
             return _run_runner_supervisor(d, as_json, resumed=False)
-        first = session.context_block(cwd, project=trusted) + goal.initial_message(state["text"], state) + "\n"
+        if state.get("mode") == "setup":
+            first_body = goal.setup_prompt(state)
+        else:
+            first_body = goal.initial_message(str(state.get("text") or ""), state)
+        first = session.context_block(cwd, project=trusted) + first_body + "\n"
         (d / "task.md").write_text(first, encoding="utf-8")
         console = Console(stderr=True, highlight=False)
         json_out = sys.stdout if as_json else None
         rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=first,
                                       overrides=overrides, goal_mode=True)
+        state = goal.status(d)
+        if state and state.get("mode") == "runner" and state.get("active"):
+            return _run_runner_supervisor(d, as_json, resumed=True)
         if summary and not as_json:
             print(summary, file=sys.stdout if rc == 0 else sys.stderr)
         return rc
@@ -964,7 +979,7 @@ def cmd_goal(args: argparse.Namespace) -> int:
             if resumed is None:
                 return startup_error("No goal is set.", "no_goal", as_json)
             state = resumed
-        message = goal.continuation(state)
+        message = goal.setup_prompt(state) if state.get("mode") == "setup" else goal.continuation(state)
         overrides = _goal_overrides(args)
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
         if bound:
@@ -975,6 +990,9 @@ def cmd_goal(args: argparse.Namespace) -> int:
         rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=message,
                                       overrides={k: v for k, v in overrides.items() if k not in bound},
                                       goal_mode=True)
+        state = goal.status(d)
+        if state and state.get("mode") == "runner" and state.get("active"):
+            return _run_runner_supervisor(d, as_json, resumed=True)
         if summary and not as_json:
             print(summary, file=sys.stdout if rc == 0 else sys.stderr)
         return rc
@@ -1873,7 +1891,10 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("session", nargs="?", metavar="SESSION", help="session ID (unique prefix; default: latest "
                         "session in this directory)")
         if spec:
-            sp.add_argument("--spec", required=True, metavar="PATH", help="goal spec JSON (relative to --cwd)")
+            group = sp.add_mutually_exclusive_group(required=True)
+            group.add_argument("--spec", metavar="PATH", help="goal spec JSON (relative to --cwd)")
+            group.add_argument("--auto", metavar="TEXT",
+                               help="goal description; the model writes the evaluator, brief and spec")
             sp.add_argument("--cwd", metavar="DIR", default=".", help="project directory (default: current directory)")
         sp.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                         help="print JSON on stdout")

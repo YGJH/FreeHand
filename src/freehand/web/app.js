@@ -3382,8 +3382,11 @@ function drawGoal() {
   const parts = [];
   if (goal.achieved) parts.push("Goal achieved");
   else if (goal.active) {
-    parts.push("Goal", `round ${goal.rounds ?? goal.stops ?? 0}`);
-    if (goal.next_review != null) parts.push(`review in ${goal.next_review}`);
+    if (goal.mode === "setup") parts.push("Goal", `setup round ${goal.setup_round ?? goal.setup_rounds ?? 0}`);
+    else {
+      parts.push("Goal", `round ${goal.rounds ?? goal.stops ?? 0}`);
+      if (goal.next_review != null) parts.push(`review in ${goal.next_review}`);
+    }
   } else parts.push("Goal paused");
   if (goal.cost_usd != null) parts.push(`$${Number(goal.cost_usd).toFixed(2)}`);
   if (goal.created) parts.push(duration(Math.max(0, Date.now() / 1000 - goal.created)));
@@ -5283,7 +5286,8 @@ const runShell = async (text) => {
 
 // What typing "/" offers. Each does its thing here, in the page; nothing of it goes to the model.
 const COMMANDS = [
-  ["/goal", "set a persistent goal (/goal TEXT, /goal --spec PATH, /goal pause|resume|done|final|off)", () => {}],
+  ["/goal", "set a persistent goal (/goal TEXT, /goal --spec PATH, /goal --auto TEXT, "
+    + "/goal pause|resume|done|final|off)", () => {}],
   ["/new", "start a new session in this folder", () => clearSession()],
   ["/model", "switch the model", () => pickModelAndEffort()],
   ["/effort", "reasoning effort", () => pickEffort($("model"))],

@@ -94,7 +94,7 @@ sharing.
 | `/theme auto` | follow terminal appearance where supported; run again to recheck the background |
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
-| `/goal` | set a persistent goal (`TEXT` or `--spec PATH`; `/goal pause\|resume\|done\|final\|off`) |
+| `/goal` | set a persistent goal (`TEXT`, `--spec PATH` or `--auto TEXT`; `/goal pause\|resume\|done\|final\|off`) |
 | `/context` | open the model's editable transcript in `$EDITOR` |
 | `/skills` | the skills this folder's sessions are told about |
 | `/add-dir` | add a folder to this project's `@` file completion (optional path argument) |
@@ -215,6 +215,39 @@ the default `goal/`) and no `//`.
 Freehand core validates this block only; branch creation and commits are implemented by the user-level
 goal-runner orchestrator.
 
+**Automatic goal setup.** `/goal --auto TEXT` takes only the goal description. The main model writes or updates
+the evaluator, brief and spec under `goal/` in the project, then stops. Freehand core validates the spec and runs
+the evaluator on the current project/artifact; once it returns a valid finite metric, core freezes the contract
+and starts the goal. The project layout is:
+
+- `goal/spec.json`: the version 2 spec.
+- `goal/brief.md`: the user goal, artifact, metric and rules.
+- Evaluator, validator and data files chosen by the model under `goal/` (or other paths inside the project).
+- `goal/frozen.json`: the core-written manifest with `version` 1, normalized `goal_text` and `goal_hash`,
+  `spec_path`, `spec_hash`, the `frozen` map of frozen file paths to SHA-256 hashes, the baseline result
+  (`valid`, `metric`) and `frozen_at`.
+
+The model instructions include the mandatory rule `Do not talk to other competitors.` and require a
+deterministic out-of-band evaluator that prints a JSON object containing the metric key, validates the artifact or
+output, does not trust candidate-reported scores, and returns a valid finite baseline metric on the current
+project/artifact (creating a baseline artifact if needed). The spec's `success.frozen_files` must list at least one
+evaluator, validator or data file; core does not hardcode evaluator paths. Setup uses `rules` containing the
+no-competitor rule, `autonomy` `{"until_achieved": true, "needs_human_pauses": false, "ignore_budgets": true}` by
+default, `versioning` `{"git": true, "branch_prefix": "goal/", "push": false}` and no `runner` block, so the main
+session runs the goal loop unless the model explicitly includes a runner (which then follows the normal runner
+supervision rules). Frozen files are hashed at start; changing one pauses the goal.
+
+A later `/goal --auto TEXT` with the same normalized goal text reuses the frozen contract unchanged without a
+setup turn when `goal/frozen.json` parses, its `goal_hash` matches, `goal/spec.json` still validates, its
+`spec_hash` matches, every frozen file exists with the recorded SHA-256, and the baseline evaluation still returns
+a valid finite metric. If the goal text changed, the frozen files changed, or the evaluator or baseline no longer
+works, core returns to setup so the model can inspect the existing contract: it keeps the evaluator file unchanged
+when it still measures the current target and only updates `goal/brief.md` and the spec objective or target when
+the goal changed, and rewrites the evaluator when it is missing, broken or cannot measure the current target.
+Freezing after the next validation updates `goal/frozen.json` with the new goal hash, spec hash, file hashes and
+baseline. While setup is pending, `goal status`/`goal resume` and the interfaces report the setup round and
+resend the setup instructions on resume.
+
 **External runner supervision.** A spec may include a `runner` block so an external, detached process drives the
 rounds instead of the model:
 
@@ -250,7 +283,14 @@ terminal and browser interfaces `/goal`
 refreshes runner status when shown, and `/goal pause`, `/goal resume` and `/goal off` update the control file
 without sending a model turn.
 
-**Headless goal runs.** `freehand goal run --spec PATH [--cwd DIR] [--json]` creates a headless session and runs the same loop to achieved, paused or stopped. `freehand goal resume SESSION`, `status [SESSION]`, `pause [SESSION]`, `done [SESSION]`, `final [SESSION]` and `off [SESSION]` inspect or control an existing session's goal. With `SESSION` omitted they use the latest session in the current directory. `--json` prints machine-readable events, and exit codes are 0 for achieved or completed, 2 for errors, 3 for a budget or stopped goal, 4 for a paused goal, and 130 for an interrupt. Model and effort flags apply to `run` and `resume`.
+**Headless goal runs.** `freehand goal run (--spec PATH | --auto TEXT) [--cwd DIR] [--json]` creates a headless
+session and runs the same loop to achieved, paused or stopped. With `--auto` the first model turn writes the goal
+contract, core freezes it and the goal loop continues; a spec with a runner block is supervised headlessly.
+`freehand goal resume SESSION`, `status [SESSION]`, `pause [SESSION]`, `done [SESSION]`, `final [SESSION]` and
+`off [SESSION]` inspect or control an existing session's goal. With `SESSION` omitted they use the latest session
+in the current directory. `--json` prints machine-readable events, and exit codes are 0 for achieved or completed,
+2 for errors, 3 for a budget or stopped goal, 4 for a paused goal, and 130 for an interrupt. Model and effort flags
+apply to `run` and `resume`.
 `freehand goal score --spec PATH --cwd DIR --attempt-dir DIR [--json]` runs the spec's out-of-band evaluator on one attempt directory and prints the verified result.
 `freehand goal verify [SESSION] [--json]` audits a goal offline: it checks the spec snapshot, the append-only
 ledger against the attempt records, deterministic keep/discard selection, artifact copies and hashes, frozen files,

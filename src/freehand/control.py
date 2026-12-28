@@ -874,7 +874,9 @@ class Controller:
                 return {"ok": True, "goal": self.state().get("goal"), "state": self.state(),
                         "message": "Goal resumed."}
             try:
-                result = self.send(goal.continuation(state_raw), [], mode="steer")
+                message = (goal.setup_prompt(state_raw) if state_raw.get("mode") == "setup"
+                           else goal.continuation(state_raw))
+                result = self.send(message, [], mode="steer")
             except Exception:
                 goal.pause(self.dir, reason="turn_failed")
                 raise
@@ -905,6 +907,41 @@ class Controller:
                     "final": result.get("final"), "goal": self.state().get("goal"), "state": self.state()}
         if self.busy:
             raise ControlError("Wait for the current turn to finish before setting a new goal.")
+        if action == "auto":
+            problem = session.credentials_problem(self.agent.cfg)
+            if problem:
+                raise ControlError(problem)
+            try:
+                state_raw = goal.start_auto(self.dir, command["text"], cwd=self.cwd,
+                                            cost_usd=self.agent.meta.get("cost_usd") or 0.0)
+            except goal.GoalError as exc:
+                raise ControlError(str(exc)) from None
+            objective = str(state_raw.get("text") or "")
+            if state_raw.get("mode") == "setup":
+                try:
+                    result = self.send(goal.setup_prompt(state_raw), [], mode="steer")
+                except Exception:
+                    goal.pause(self.dir, reason="turn_failed")
+                    raise
+                state = self.state()
+                self.emit({"type": "goal", "status": "set",
+                           "message": f"Goal setup started: {objective}", "state": state})
+                return {"result": result, "goal": state.get("goal"), "state": state}
+            if state_raw.get("mode") == "runner":
+                attached = bool((state_raw.get("runner") or {}).get("attach_only"))
+                message = "Goal runner attached." if attached else "Goal runner started."
+                state = self.state()
+                self.emit({"type": "goal", "status": "set", "message": message, "state": state})
+                return {"ok": True, "result": "started", "message": message,
+                        "goal": state.get("goal"), "state": state}
+            try:
+                result = self.send(goal.initial_message(objective, state_raw), [], mode="steer")
+            except Exception:
+                goal.pause(self.dir, reason="turn_failed")
+                raise
+            state = self.state()
+            self.emit({"type": "goal", "status": "set", "message": f"Goal set: {objective}", "state": state})
+            return {"result": result, "goal": state.get("goal"), "state": state}
         is_runner = False
         if action == "spec":
             try:
@@ -1013,6 +1050,11 @@ class Controller:
                     self.emit({"type": "goal", "status": decision["action"],
                                "message": decision.get("message") or f"Goal {decision['action']}.",
                                "state": self.state()})
+                    break
+                if decision["action"] == "runner_started":
+                    self.emit({"type": "goal", "status": "runner_started",
+                               "message": decision.get("message") or "Goal runner started.",
+                               "detail": decision.get("detail") or "", "state": self.state()})
                     break
                 if decision["action"] == "continue":
                     if decision.get("detail"):

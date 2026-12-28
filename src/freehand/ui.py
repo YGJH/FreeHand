@@ -2074,6 +2074,12 @@ class Interactive:
                         if decision.get("detail") and decision.get("detail") != decision.get("message"):
                             self.renderer.notice(decision["detail"], "warn")
                         break
+                    if decision["action"] == "runner_started":
+                        self.renderer.notice(decision.get("message") or "Goal runner started.", "ok")
+                        detail = decision.get("detail")
+                        if detail and detail != decision.get("message"):
+                            self.renderer.notice(str(detail), "dim")
+                        break
                     if decision["action"] == "continue":
                         if decision.get("detail"):
                             self.renderer.notice(decision["detail"], "warn")
@@ -2810,7 +2816,7 @@ class Interactive:
                     self.say("Goal resumed.")
                     self.refresh()
                 else:
-                    message = goal.continuation(state)
+                    message = goal.setup_prompt(state) if state.get("mode") == "setup" else goal.continuation(state)
                     self.say("Goal resumed.")
                     self.renderer.user(message)
                     self.start_turn(message)
@@ -2834,6 +2840,31 @@ class Interactive:
                     if result.get("detail") and result.get("detail") != result.get("message"):
                         self.say(str(result["detail"]), "dim")
                     self.refresh()
+            elif action == "auto":
+                problem = session.credentials_problem(self.agent.cfg)
+                if problem:
+                    self.say(problem, "err")
+                    return None
+                try:
+                    state = goal.start_auto(self.dir, command["text"], cwd=self.cwd,
+                                            cost_usd=self.agent.meta.get("cost_usd") or 0.0)
+                except goal.GoalError as exc:
+                    self.say(str(exc), "err")
+                    return None
+                if state.get("mode") == "setup":
+                    message = goal.setup_prompt(state)
+                    self.say(f"Goal setup started: {state.get('text')}")
+                    self.renderer.user(message)
+                    self.start_turn(message)
+                elif state.get("mode") == "runner":
+                    attached = bool((state.get("runner") or {}).get("attach_only"))
+                    self.say("Goal runner attached." if attached else "Goal runner started.")
+                    self.refresh()
+                else:
+                    message = goal.initial_message(str(state.get("text") or ""), state)
+                    self.say(f"Goal set: {state.get('text')}")
+                    self.renderer.user(message)
+                    self.start_turn(message)
             elif action == "spec":
                 is_runner = False
                 try:
@@ -3822,8 +3853,13 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         if json_out is not None:
             renderer.emit({"type": "goal", "status": kind, "message": message, "detail": detail,
                            "state": state})
-        elif kind in ("achieved", "paused", "stopped"):
-            renderer.notice(message or f"Goal {kind}.", "ok" if kind == "achieved" else "warn")
+        elif kind in ("achieved", "runner_started"):
+            default = "Goal runner started." if kind == "runner_started" else f"Goal {kind}."
+            renderer.notice(message or default, "ok")
+            if detail and detail != message:
+                renderer.notice(detail, "dim")
+        elif kind in ("paused", "stopped"):
+            renderer.notice(message or f"Goal {kind}.", "warn")
             if detail and detail != message:
                 renderer.notice(detail, "warn")
         elif detail:
@@ -3859,6 +3895,9 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                 if json_out is None:
                     renderer.notice(f"Goal continuing (round {rounds}).", "dim")
                 continue
+            if action == "runner_started":
+                goal_result.append("runner_started")
+                return 0, status, message or "Goal runner started."
             if action == "achieved":
                 goal_result.append("achieved")
                 return 0, status, message or goal.ACHIEVED
