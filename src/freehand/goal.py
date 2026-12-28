@@ -1271,7 +1271,7 @@ def sync_runner(session_dir: Path, settings: dict[str, Any] | None = None,
             runner["phase"] = status.get("phase")
         if status.get("message") is not None:
             runner["message"] = status.get("message")
-        for key in ("last_error", "ledger_file", "achieved_by", "active_children"):
+        for key in ("last_error", "ledger_file", "achieved_by", "active_children", "git"):
             if key in status:
                 runner[key] = status.get(key)
         rounds = status.get("rounds")
@@ -2167,6 +2167,8 @@ def present(state: dict[str, Any] | None, *, cost_usd: float | None = None,
         out["runner_pid"] = runner.get("pid")
         out["heartbeat_at"] = runner.get("heartbeat_at")
         out["phase"] = runner.get("phase")
+        if isinstance(runner.get("git"), dict):
+            out["git"] = runner.get("git")
     return out
 
 
@@ -2759,7 +2761,7 @@ def advance(session_dir: Path, on_review: Callable[[], None] | None = None,
 # ---- offline audit verification and reporting ------------------------------------------------------------------
 
 _AUDIT_FIELDS = ("attempt", "decision", "valid", "metric", "parent", "fingerprint", "duplicate_of",
-                 "best_improved", "delta", "error")
+                 "best_improved", "delta", "error", "git")
 
 
 def _audit_number(value: Any) -> float | None:
@@ -3395,6 +3397,10 @@ def report(session_dir: Path, *, write: bool = False) -> str:
 
     verification = verify(session_dir)
     mode = verification.get("mode")
+    rows: list[dict[str, Any]] = []
+    ledger_value = verification.get("ledger")
+    if mode in ("session", "runner") and isinstance(ledger_value, str) and ledger_value:
+        rows = _audit_read_ledger(Path(ledger_value), lambda _message: None)
     lines = [
         "# Goal report",
         "",
@@ -3412,6 +3418,15 @@ def report(session_dir: Path, *, write: bool = False) -> str:
                      f"{_report_inline(best.get('round'))} (attempt {_report_inline(best.get('attempt'))})")
     else:
         lines.append("- **Best:** none")
+    runner_git = (state.get("runner") or {}).get("git") if mode == "runner" else None
+    if isinstance(runner_git, dict) and runner_git.get("repo"):
+        best_git = runner_git.get("best") if isinstance(runner_git.get("best"), dict) else {}
+        baseline = _report_inline(runner_git.get("baseline"))
+        git_bit = f"{_report_inline(runner_git.get('repo'))} · baseline {baseline}"
+        if best_git.get("branch"):
+            git_bit += (f" · best {_report_inline(best_git.get('branch'))}"
+                        f"@{_report_inline(best_git.get('commit'))}")
+        lines.append(f"- **Git:** {git_bit}")
     lines.append(f"- **Spend:** {_report_spend(session_dir, state, mode)}")
     lines.append(f"- **Reviews:** {_report_reviews(state)}")
     issues = verification.get("issues") if isinstance(verification.get("issues"), list) else []
@@ -3422,24 +3437,23 @@ def report(session_dir: Path, *, write: bool = False) -> str:
         for issue in issues:
             lines.append(f"  - {_report_inline(issue)}")
 
-    rows: list[dict[str, Any]] = []
-    ledger_value = verification.get("ledger")
-    if mode in ("session", "runner") and isinstance(ledger_value, str) and ledger_value:
-        rows = _audit_read_ledger(Path(ledger_value), lambda _message: None)
-
+    has_git = any(isinstance(row.get("git"), dict) for row in rows)
+    header = ["Attempt", "Round", "Decision", "Valid", "Metric", "Delta", "Duplicate of", "Direction"]
+    if has_git:
+        header.append("Git")
     lines.extend([
         "",
         "## Attempts",
         "",
-        "| Attempt | Round | Decision | Valid | Metric | Delta | Duplicate of | Direction |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join("---" for _ in header) + " |",
     ])
     limit = 200
     for row in rows[:limit]:
         valid_value = row.get("valid")
         valid_text = ("true" if valid_value is True else
                       "false" if valid_value is False else _report_inline(valid_value))
-        lines.append("| " + " | ".join([
+        cells = [
             _report_inline(row.get("attempt")),
             _report_inline(row.get("round")),
             _report_inline(row.get("decision")),
@@ -3448,7 +3462,13 @@ def report(session_dir: Path, *, write: bool = False) -> str:
             _report_inline(row.get("delta")),
             _report_inline(row.get("duplicate_of")),
             _report_inline(row.get("direction")),
-        ]) + " |")
+        ]
+        if has_git:
+            git = row.get("git") if isinstance(row.get("git"), dict) else {}
+            branch = str(git.get("branch") or "-")
+            commit = str(git.get("commit") or "")
+            cells.append(_report_inline(f"{branch}@{commit[:10]}" if commit else branch))
+        lines.append("| " + " | ".join(cells) + " |")
     if len(rows) > limit:
         lines.extend(["", f"_Truncated: showing the first {limit} of {len(rows)} attempts._"])
     elif not rows:

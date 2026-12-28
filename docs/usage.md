@@ -234,6 +234,7 @@ ledger against the attempt records, deterministic keep/discard selection, artifa
 final/reviewer gates and cost fields, exiting 0 when clean and 1 on issues. `freehand goal report [SESSION] [--json]
 [--write]` renders the objective, status, best metric, spend, reviews, verification result and attempts table as
 markdown; `--write` also saves it to `report.md` under the goal run directory (`research/report.md` for runner mode).
+When runner ledger rows carry local git metadata, the report also shows the repo, best branch/commit, and a `Git` column with each attempt branch and commit.
 
 Additional folders are saved in your local Freehand settings for the selected project. The `@` picker inserts
 absolute paths for their files. Other projects have their own lists; the working directory and file preview and

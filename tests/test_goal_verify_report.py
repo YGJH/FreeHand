@@ -365,6 +365,37 @@ def test_verify_runner_detects_status_and_best_artifact_tampering(tmp_path):
                for issue in result2["issues"])
 
 
+def test_report_shows_git_branch_commit_when_ledger_has_git(tmp_path):
+    session_dir, project, _, run_dir = _runner_fixture(tmp_path)
+    ledger_path = run_dir / "ledger.jsonl"
+    rows = [json.loads(line) for line in ledger_path.read_text().splitlines() if line.strip()]
+    commits = {"000": "a" * 40, "001": "b" * 40, "002": "c" * 40, "003": "d" * 40}
+    for row in rows:
+        attempt = row["attempt"]
+        git = {"repo": "research/git/repo.git", "branch": f"goal/attempt-{attempt}",
+               "commit": commits[attempt], "parent": None, "diffstat": "1 file changed"}
+        if attempt == "000":
+            git["branch"] = "goal/baseline"
+        row["git"] = git
+        record_path = run_dir / "attempts" / attempt / "record.json"
+        record = json.loads(record_path.read_text())
+        record["git"] = git
+        record_path.write_text(json.dumps(record), encoding="utf-8")
+    ledger_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    state = goal.status(session_dir)
+    state["runner"]["git"] = {"repo": "research/git/repo.git", "baseline": commits["000"],
+                              "best": {"branch": "goal/best", "commit": commits["002"]}}
+    # status.json is also checked by runner verification for stops/no_progress, not git.
+    goal.write(session_dir, state)
+    result = goal.verify(session_dir)
+    assert result["ok"] is True, result["issues"]
+    text = goal.report(session_dir)
+    assert "**Git:** research/git/repo.git" in text
+    assert "goal/best@" + commits["002"][:10] in text
+    assert "| Git |" in text
+    assert "goal/attempt-001@" + commits["001"][:10] in text
+
+
 def test_goal_cli_verify_and_report_json_write_and_exit_codes(isolated_home, tmp_path, capsys):
     project = _project(tmp_path, "cli")
     spec_path = project / "spec.json"
