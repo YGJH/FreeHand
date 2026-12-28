@@ -662,3 +662,15 @@ def test_zero_budget_prevents_even_the_first_summary(tmp_path):
         assert not server.requests
     finally:
         server.close()
+
+
+def test_apply_goal_default_enables_and_restores_compaction():
+    cfg: dict = {"compaction": dict(c.DEFAULTS)}
+    assert c.apply_goal_default(cfg, True) is True
+    assert cfg["compaction"]["enabled"] is True and cfg["compaction"]["threshold_tokens"] == 150000
+    assert c.apply_goal_default(cfg, True) is False
+    assert c.apply_goal_default(cfg, False) is True
+    assert cfg["compaction"] == c.DEFAULTS
+    explicit = {"compaction": {"enabled": False, "threshold_tokens": 5000}}
+    assert c.apply_goal_default(explicit, True) is False
+    assert explicit["compaction"] == {"enabled": False, "threshold_tokens": 5000}

@@ -999,6 +999,7 @@ class Agent:
             self.prompt = self.prompt.replace("Tool: bash.", "Tools: bash, request_user_input.", 1)
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
+        _compaction.apply_goal_default(self.cfg, _compaction.GOAL_PROMPT_MARKER in self.prompt)
 
     def switch_api(self, model: str, provider: str, *, clear: tuple[str, ...] = (), fresh: bool = False,
                    **settings: Any) -> None:

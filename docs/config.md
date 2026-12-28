@@ -295,6 +295,10 @@ A model may return nothing when no natural follow-up is implied; suggestions are
 
 Context remains model-managed by default: Freehand does not summarize or remove history on a schedule. The one
 exception is a last-resort fallback, described below, for a context that would no longer fit the model's window.
+
+Goal sessions (`/goal`, `freehand goal run` and goal runner workers) enable rolling compaction by default
+with `threshold_tokens: 150000` unless their config sets `compaction` explicitly; leaving goal mode restores the
+normal default.
 To opt into rolling automatic summaries, use **Settings → Context** in the browser or desktop app, or add this
 object to `~/.freehand/config.json` for new sessions:
 

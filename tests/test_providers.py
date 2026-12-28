@@ -902,3 +902,34 @@ def test_responses_prune_transformations_drops_only_removed_reasoning():
         ("reasoning", None),
         ("message", "rs_org"),
     ]
+
+
+def test_chat_resends_only_current_round_reasoning_to_interleaved_vendors():
+    p = providers.Chat()
+
+    class Stub:
+        prompt = "sys"
+        tools = []
+        cfg = {"api_base": "https://api.deepseek.com/v1", "model": "deepseek-flash",
+               "reasoning_effort": "high", "send_reasoning": "auto"}
+        items = [
+            {"role": "user", "content": "first task"},
+            {"role": "assistant", "content": "", "reasoning_content": "old one", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+            {"role": "user", "content": "[harness] turn 2 | context 1,000"},
+            {"role": "assistant", "content": "", "reasoning_content": "old two", "tool_calls": [
+                {"id": "c2", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c2", "content": "ok"},
+            {"role": "user", "content": "second task"},
+            {"role": "assistant", "content": "", "reasoning_content": "current one", "tool_calls": [
+                {"id": "c3", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c3", "content": "ok"},
+            {"role": "user", "content": "[harness] turn 9 | context 2,000"},
+            {"role": "assistant", "content": "", "reasoning_content": "current two", "tool_calls": [
+                {"id": "c4", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+        ]
+
+    msgs = p.body(Stub())["messages"]
+    assistants = [m for m in msgs if m["role"] == "assistant"]
+    assert [m["reasoning_content"] for m in assistants] == ["", "", "current one", "current two"]

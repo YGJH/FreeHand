@@ -742,7 +742,8 @@ def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[s
     return modelmetadata.clean(metadata)
 
 
-def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
+               prompt_mode: str = "normal") -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
     settings = load_settings()
     gw = settings.get("gateway")
@@ -783,6 +784,9 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
         config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
     # Last, once the address is settled: the provider's own key only goes to the provider's own address.
     config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
+    if prompt_mode == "goal":
+        from freehand.runtime import compaction as _compaction
+        _compaction.apply_goal_default(config, True)
     return config
 
 
@@ -813,7 +817,7 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
     if interactive:
         prompt += INTERACTIVE_NOTE
     (d / "prompt.md").write_text(prompt, encoding="utf-8", newline="\n")
-    config = new_config(cwd, interactive=interactive, overrides=overrides)
+    config = new_config(cwd, interactive=interactive, overrides=overrides, prompt_mode=prompt_mode)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
     # a worktree of a project (its own branch and folder) is trusted as the project's main folder is
@@ -848,6 +852,15 @@ def set_goal_prompt(session_dir: Path, goal_mode: bool) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     tmp.write_text(prompt, encoding="utf-8", newline="\n")
     osutil.replace(tmp, path)
+    cfg_path = session_dir / "config.json"
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(cfg, dict):
+        from freehand.runtime import compaction as _compaction
+        if _compaction.apply_goal_default(cfg, goal_mode):
+            _atomic_write_json(cfg_path, cfg)
 
 
 def project_path(info: dict[str, Any]) -> str | None:

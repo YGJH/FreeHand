@@ -1047,8 +1047,15 @@ def setup_prompt(state: dict[str, Any]) -> str:
     existing = [rel for rel in (AUTO_SPEC_PATH, AUTO_BRIEF_PATH) if (cwd / rel).is_file()]
     existing_block = ""
     if existing:
+        stale = ""
+        try:
+            manifest = json.loads((cwd / AUTO_FROZEN_PATH).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = {}
+        if isinstance(manifest, dict) and manifest.get("goal_hash") not in (None, state.get("goal_hash")):
+            stale = " from a different goal (rewrite it for this task)"
         existing_block = ("Existing contract: " + ", ".join(existing)
-                          + " already exist; inspect them before writing.\n")
+                          + " already exist" + stale + "; inspect them before writing.\n")
     return render_prompt("setup", goal=text, rule=DEFAULT_RULE, existing=existing_block)
 
 
@@ -1993,7 +2000,7 @@ def _parse_review_json(text: str) -> dict[str, str]:
 
 
 def _invoke_reviewer(session_dir: Path, input_text: str, *, settings: dict[str, Any] | None = None,
-                     prompt: str = REVIEW_PROMPT, max_tokens: int = 512) -> dict[str, Any]:
+                     prompt: str = REVIEW_PROMPT) -> dict[str, Any]:
     """Shared reviewer call: returns text, error, and the cost accounted on the temporary agent."""
     cfg, problem = reviewer_config(settings)
     if problem:
@@ -2007,7 +2014,7 @@ def _invoke_reviewer(session_dir: Path, input_text: str, *, settings: dict[str, 
             root.mkdir()
             temp_cfg = {**cfg, "workdir": td, "status_line": False, "progress_updates": False,
                         "reasoning_effort": cfg.get("reasoning_effort") or "low",
-                        "max_output_tokens": max_tokens, "request_extra": {},
+                        "max_output_tokens": cfg.get("max_output_tokens"), "request_extra": {},
                         "parallel_tool_calls": False, "stream": cfg.get("stream", True),
                         "stream_idle_timeout_ms": REVIEW_TIMEOUT_S * 1000,
                         "request_max_retries": 1, "stream_max_retries": 1}
@@ -2068,8 +2075,7 @@ def _review_advice_text(outcome: dict[str, Any]) -> str:
 def _review_v2(session_dir: Path, state: dict[str, Any],
                settings: dict[str, Any] | None = None) -> dict[str, Any]:
     input_text = _review_input(session_dir, state)
-    outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT,
-                               max_tokens=1024)
+    outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT)
     base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
             "suggestions": [], "file_state": "", "research_state": "",
             "cost_usd": outcome.get("cost_usd", 0.0), "error": outcome.get("error")}
@@ -2090,8 +2096,7 @@ def _review_v2(session_dir: Path, state: dict[str, Any],
 def _review_runner(session_dir: Path, state: dict[str, Any], status: dict[str, Any],
                    settings: dict[str, Any] | None = None) -> dict[str, Any]:
     input_text = _runner_review_input(session_dir, state, status)
-    outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT,
-                               max_tokens=1024)
+    outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT)
     base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
             "suggestions": [], "file_state": "", "research_state": "",
             "cost_usd": outcome.get("cost_usd", 0.0), "error": outcome.get("error")}

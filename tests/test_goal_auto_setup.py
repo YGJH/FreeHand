@@ -119,9 +119,9 @@ def test_start_auto_fresh_builds_setup_state_prompt_and_presentation(tmp_path):
     assert goal.status(session_dir) == state
 
     prompt = goal.setup_prompt(state)
-    for needle in ("Improve the solver", "Do not talk to other competitors.", "goal/spec.json",
+    for needle in ("Improve the solver", "Research this task", "short goal/brief.md", "goal/spec.json",
                    "goal/brief.md", "goal/frozen.json", "frozen_files", "metric_key", "until_achieved",
-                   "ignore_budgets", "versioning", "keep its file unchanged", "rewrite it"):
+                   "ignore_budgets", "versioning", "reuse an existing evaluator file only if", "rewrite it"):
         assert needle in prompt
     assert "Existing contract" not in prompt
 
@@ -148,6 +148,13 @@ def test_setup_prompt_notes_existing_contract(tmp_path):
     prompt = goal.setup_prompt(state)
     assert "Existing contract" in prompt
     assert "goal/spec.json" in prompt and "goal/brief.md" in prompt
+
+    # A frozen contract for another goal is called out as stale so setup rewrites it.
+    manifest = {"version": 1, "goal_text": "another goal",
+                "goal_hash": hashlib.sha256(b"another goal").hexdigest()}
+    (project / "goal" / "frozen.json").write_text(json.dumps(manifest), encoding="utf-8")
+    stale_prompt = goal.setup_prompt(state)
+    assert "different goal" in stale_prompt and "rewrite it for this task" in stale_prompt
 
 
 @pytest.mark.parametrize("case", ["missing", "invalid_json", "empty_frozen", "failing_evaluator", "bad_metric"])
@@ -412,7 +419,7 @@ def test_terminal_goal_auto_setup_end_to_end(isolated_home, tmp_path):
                  if i.get("role") == "user"]
         assert len(users) == 2
         assert "raise the score to five" in users[0]
-        assert "Do not talk to other competitors." in users[0]
+        assert "Research this task" in users[0]
         assert "goal/spec.json" in users[0] and "goal/frozen.json" in users[0]
         assert "Goal: raise the score to five" in users[1]
         assert "Do not talk to other competitors." in users[1]

@@ -123,7 +123,9 @@ the browser interface. The browser shows the goal's round, next review countdown
 terminal shows them with `/goal`. A `goal_cost_reminder_usd` setting gives a one-time notice when the goal's cost
 passes that amount, without stopping the goal. The reviewer also receives read-only workspace evidence: file list,
 git status/diff summary, and recent command exit codes and output.
-Goal sessions and runner workers use the shorter goal system prompt in `src/freehand/goal_prompts/system.md`;
+Goal sessions also enable rolling context compaction by default (`threshold_tokens: 150000`) unless the session's
+config sets `compaction` explicitly. Goal sessions and runner workers use the shorter goal system prompt in
+`src/freehand/goal_prompts/system.md`;
 normal sessions keep `src/freehand/prompt.md`.
 
 **Spec-driven goal loops.** `/goal --spec PATH` starts a round-based loop from a JSON spec (version 2); it does not
@@ -215,8 +217,10 @@ the default `goal/`) and no `//`.
 Freehand core validates this block only; branch creation and commits are implemented by the built-in
 `freehand goal runner` orchestrator (see [goal-runner.md](goal-runner.md)).
 
-**Automatic goal setup.** `/goal --auto TEXT` takes only the goal description. The main model writes or updates
-the evaluator, brief and spec under `goal/` in the project, then stops. Freehand core validates the spec and runs
+**Automatic goal setup.** `/goal --auto TEXT` takes only the goal description. The main model researches the
+task and the project, then writes or updates a short brief, the evaluator and the spec under `goal/`, then
+stops. A different task text does not reuse the frozen contract; the setup prompt tells the model when the
+existing goal files belong to a different goal. Freehand core validates the spec and runs
 the evaluator on the current project/artifact; once it returns a valid finite metric, core freezes the contract
 and starts the goal. The project layout is:
 

@@ -1839,3 +1839,18 @@ def test_ignore_budgets_hides_spec_limits_from_initial_continuation_and_review(i
         assert "Budget left: 1 rounds, $2.00, 30s, by " in summary
         assert "0 rounds left" in summary and "s wall clock left" in summary
     assert "$2.00 cost left" in goal._runner_state_summary(honored_state, {})
+
+
+def test_reviewer_request_sets_no_output_token_cap(isolated_home, tmp_path):
+    reviewer = FakeChat([{"content": json.dumps({"verdict": "continue", "reason": "ok", "advice": ""})}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "deepseek-flash", "auth": "none"})
+        session_dir = tmp_path / "goal-session"
+        (session_dir / ".state").mkdir(parents=True)
+        outcome = goal._invoke_reviewer(session_dir, "review this", prompt="review prompt")
+        assert outcome["ok"] is True
+        sent = reviewer.requests[0]
+        assert "max_tokens" not in sent and "max_completion_tokens" not in sent
+    finally:
+        reviewer.close()

@@ -770,6 +770,25 @@ def _chat_sends_reasoning(setting: Any, host: str, slug: str, items: list[dict[s
     return interleaved or "openrouter.ai" in host, fill_empty
 
 
+def _chat_text(item: dict[str, Any]) -> str:
+    content = item.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+    return ""
+
+
+def _chat_round_start(items: list[dict[str, Any]]) -> int:
+    """Index of the last real user message; [harness] notes do not start a new reasoning round."""
+    start = -1
+    for index, item in enumerate(items):
+        if (isinstance(item, dict) and item.get("role") == "user"
+                and not _chat_text(item).lstrip().startswith("[harness]")):
+            start = index
+    return start
+
+
 def _chat_effort(effort: Any, host: str, slug: str) -> dict[str, Any]:
     """Use the provider's field names without changing effort levels. `request_extra` overrides these fields."""
     if not effort:
@@ -1017,14 +1036,22 @@ class Chat:
         send_reasoning, fill_empty = _chat_sends_reasoning(cfg.get("send_reasoning", "auto"), host, slug, agent.items)
         mistral = host.endswith("mistral.ai") or slug.startswith(_MISTRAL_MODELS)
         id_map: dict[str, str] = {}
+        items = self.normalize_parts(imagefiles.outgoing(agent, self.name))
+        round_start = _chat_round_start(items) if send_reasoning and fill_empty else -1
         messages: list[dict[str, Any]] = [{"role": "system", "content": agent.prompt}]
-        for it in self.normalize_parts(imagefiles.outgoing(agent, self.name)):
+        for index, it in enumerate(items):
             role = it.get("role")
             if role == "assistant":
                 m = dict(it) if send_reasoning else {
                     k: v for k, v in it.items() if k not in ("reasoning_content", "reasoning", "reasoning_details")}
+                keep_reasoning = send_reasoning and index > round_start
+                if send_reasoning and not keep_reasoning:
+                    for key in ("reasoning_content", "reasoning"):
+                        if key in m:
+                            m[key] = ""
+                    m.pop("reasoning_details", None)
                 has_reasoning = bool(m.get("reasoning_content") or m.get("reasoning") or m.get("reasoning_details"))
-                if not m.get("content") and not m.get("tool_calls") and not (send_reasoning and has_reasoning):
+                if not m.get("content") and not m.get("tool_calls") and not (keep_reasoning and has_reasoning):
                     continue                # nothing to send (a cut-off reply); most APIs reject it
                 if m.get("content") is None:
                     m["content"] = ""       # several OpenAI-compatible gateways reject null assistant content

@@ -1,24 +1,14 @@
 Goal setup: {{goal}}
 
-Write or update goal/brief.md and goal/spec.json so Freehand can run this goal autonomously.
-Rules: {{rule}} The evaluator decides progress out of band; candidate-reported scores are never trusted.
+Research this task in the project first: what counts as done, how it is measured or verified, and what rules apply.
+Write a short goal/brief.md (goal, artifact, metric/evaluation, rules) and goal/spec.json (version 2):
+- objective, brief "goal/brief.md"
+- success: evaluate (prints JSON with metric_key), metric_key, direction, artifact, validator, target, min_delta,
+  timeout_s, frozen_files (at least one evaluator, validator or data file)
+- rules, autonomy {until_achieved: true, needs_human_pauses: false, ignore_budgets: true},
+  versioning {git: true, branch_prefix: "goal/", push: false}, optional review and runner settings
+The evaluator runs out of band and must report a valid finite baseline metric now.
+Base the contract on this task only; reuse an existing evaluator file only if it still measures this task, otherwise
+rewrite it.
 {{existing}}
-Inspect the project and existing goal files.
-- If the existing evaluator still works for the current target, keep its file unchanged; only update the objective,
-  brief and spec where the target changed.
-- If the evaluator is missing, broken, or cannot measure the current target, rewrite it.
-
-Write goal/brief.md (user goal, artifact, metric/evaluation, rules) and a version 2 goal/spec.json with:
-- objective, brief "goal/brief.md".
-- success: evaluate (command printing a JSON object containing metric_key), metric_key, direction ("max" or "min"),
-  artifact, optional validator, target, min_delta, repeats, timeout_s, and frozen_files listing at least one
-  evaluator, validator or data file under goal/ (or another project path).
-- rules: ["{{rule}}"].
-- autonomy: {"until_achieved": true, "needs_human_pauses": false, "ignore_budgets": true}.
-- versioning: {"git": true, "branch_prefix": "goal/", "push": false}.
-- optional review settings and runner block (`freehand goal runner --spec goal/spec.json --project . --workers N`).
-
-Evaluator: deterministic, out of band, prints the metric JSON, validates the artifact/output, ignores candidate scores,
-and returns a valid finite baseline metric now (create a baseline artifact if needed).
-Stop when the files are ready. Core validates, freezes goal/frozen.json, and starts the goal. If validation returns
-errors, fix the files and stop again.
+Stop when the files are ready. Core validates, freezes goal/frozen.json and starts the goal; fix errors, then stop.
