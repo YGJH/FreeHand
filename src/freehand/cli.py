@@ -1067,6 +1067,12 @@ def cmd_goal(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_goal_runner(args: argparse.Namespace) -> int:
+    """Run the built-in parallel /goal worker orchestrator in the foreground."""
+    from freehand import goal_runner
+    return goal_runner.run_from_args(args)
+
+
 def cmd_delegate(args: argparse.Namespace) -> int:
     """Run a sub-agent in an independent session and print its final report."""
     from freehand import subagent
@@ -1931,6 +1937,10 @@ def main(argv: list[str] | None = None) -> int:
     goal_leaf("verify", "audit a goal's ledger, records, artifacts and gates offline")
     rp = goal_leaf("report", "render a markdown audit report for a goal session")
     rp.add_argument("--write", action="store_true", help="write report.md under the goal's run directory")
+    rn = g.add_parser("runner", help="run the built-in parallel /goal worker orchestrator in the foreground")
+    from freehand import goal_runner as goal_runner_cli
+    goal_runner_cli.add_run_arguments(rn)
+    rn.set_defaults(func=cmd_goal_runner)
     commands = set(sub.choices)
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
     args = parse(parser, rest)

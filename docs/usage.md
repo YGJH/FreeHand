@@ -212,8 +212,8 @@ budgets. User review and acceptance remain through the deterministic target, the
 `push: true` is rejected because goal runs keep branches local. `branch_prefix` must be a safe git branch prefix:
 letters, digits, `.`, `_`, `-` and `/`, with no leading `-`, no `..`, no leading `/`, no trailing `/` (except
 the default `goal/`) and no `//`.
-Freehand core validates this block only; branch creation and commits are implemented by the user-level
-goal-runner orchestrator.
+Freehand core validates this block only; branch creation and commits are implemented by the built-in
+`freehand goal runner` orchestrator (see [goal-runner.md](goal-runner.md)).
 
 **Automatic goal setup.** `/goal --auto TEXT` takes only the goal description. The main model writes or updates
 the evaluator, brief and spec under `goal/` in the project, then stops. Freehand core validates the spec and runs
@@ -253,7 +253,7 @@ rounds instead of the model:
 
 ```json
 "runner": {
-  "command": "python research/runner.py",
+  "command": "freehand goal runner --spec goal/spec.json --project . --workers 2 --hours 8",
   "attach_only": false,
   "status_file": "research/status.json",
   "control_file": "research/control.json",
@@ -264,6 +264,11 @@ rounds instead of the model:
   "stale_s": 300
 }
 ```
+
+Freehand ships a parallel worker orchestrator for this protocol as `freehand goal runner`; it takes
+`--spec PATH --project DIR --workers N` plus attempt, budget and delegate flags. See
+[goal-runner.md](goal-runner.md) for its options, spec `runner` block example, local git versioning, ledger rows,
+status/control schema and tests.
 
 `command` is required and the paths are relative to the working directory, defaulting as shown. `ledger_file` is
 read (last 8 entries) as reviewer evidence; the core supervisor does not score it. Freehand creates
@@ -293,6 +298,9 @@ in the current directory. `--json` prints machine-readable events, and exit code
 apply to `run` and `resume`.
 `freehand goal score --spec PATH --cwd DIR --attempt-dir DIR [--json]` runs the spec's out-of-band evaluator on one
 attempt directory and prints the verified result.
+`freehand goal runner --spec PATH [--project DIR] [--workers N] ...` runs the built-in parallel worker
+orchestrator in the foreground and speaks the runner status/control protocol supervised by `freehand goal run`
+and `resume`; see [goal-runner.md](goal-runner.md) for all options and details.
 `freehand goal verify [SESSION] [--json]` audits a goal offline: it checks the spec snapshot, the append-only
 ledger against the attempt records, deterministic keep/discard selection, artifact copies and hashes, frozen files,
 final/reviewer gates and cost fields, exiting 0 when clean and 1 on issues. `freehand goal report [SESSION] [--json]

@@ -1105,8 +1105,9 @@ def setup_prompt(state: dict[str, Any]) -> str:
         "- autonomy: {\"until_achieved\": true, \"needs_human_pauses\": false, \"ignore_budgets\": true}.",
         "- versioning: {\"git\": true, \"branch_prefix\": \"goal/\", \"push\": false}.",
         "- review: settings as desired.",
-        "- runner: omit this block so the main session runs the goal loop; if you include one, the normal runner "
-        "supervision rules apply.",
+        "- runner: omit this block so the main session runs the goal loop. When a runner block is desired, use the "
+        "built-in `freehand goal runner --spec goal/spec.json --project . --workers N` command (adjust N); the "
+        "normal runner supervision rules apply.",
         "- Evaluator and validator scripts under goal/ (or other paths inside the project).",
         "",
         "Evaluator requirements:",
