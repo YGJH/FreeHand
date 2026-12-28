@@ -198,7 +198,7 @@ def test_attachment_reads_stay_with_drafts_and_block_send(page):
     page.eval("keepDraft(); view.session=null; bringDraft()")
     assert page.eval("view.files[0].text") == "text"
     assert not page.eval("$('send').disabled")
-    assert "Contents" in page.eval("$('thumbs').textContent")
+    assert "Path only" in page.eval("$('thumbs').textContent")
     page.eval("$('thumbs').querySelector('button').click(); "
               "attach([{name:'cancel.txt',type:'text/plain',size:1,"
               "text:() => new Promise(resolve => window.readB=resolve)}]); "

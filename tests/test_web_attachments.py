@@ -60,11 +60,13 @@ def test_wechat_drop_is_a_removable_card_and_sends_the_original_reference(attach
     assert page.eval("view.files.length") == 1
     page.eval("attach([new File(['Notes'], 'notes.txt', {type:'text/plain'})])")
     page.wait_for("view.files.length === 2")
+    assert page.eval("view.files[1].path") == PREFIX + "notes.txt"
+    assert page.eval("view.files[1].text === undefined")
     page.eval("send()")
     page.wait_for("document.body.textContent.includes('Read the file reference.')")
     sent = model.requests[0]["input"][0]["content"][0]["text"]
-    assert sent.endswith(f"帮我分析考勤\n\n{PREFIX}{NAME}\n\nnotes.txt:\n```txt\nNotes\n```")
-    assert "spreadsheet bytes" not in sent and "data:image" not in sent
+    assert sent.endswith(f"帮我分析考勤\n\n{PREFIX}{NAME}\n\n{PREFIX}notes.txt")
+    assert "spreadsheet bytes" not in sent and "data:image" not in sent and "Notes" not in sent
     assert page.eval("input.value === '' && view.files.length === 0 && $('thumbs').hidden")
 
 
@@ -197,27 +199,30 @@ def test_office_documents_send_local_references_not_text(attachments, extension,
     assert sent.endswith(f"按批注修改\n\n{PREFIX}{name}")
 
 
-def test_text_mime_types_still_attach_contents_without_a_text_extension(attachments):
+def test_text_mime_types_without_a_text_extension_are_still_read_as_text(attachments):
     page, _ = attachments
+    page.eval("desktop.pathFor = () => ''")
     types = ["text/plain", "application/json", "application/ld+json", "application/xml",
              "application/xhtml+xml", "application/yaml", "application/x-yaml", "application/toml",
              "application/javascript", "application/typescript", "application/x-sh", "application/sql"]
     page.eval(f"attach({json.dumps(types)}.map((type, i) => new File(['contents'], 'file-' + i, {{type}})))")
     page.wait_for(f"view.files.length === {len(types)} && !pendingAttachments().length")
-    assert page.eval("view.files.every(f => f.text === 'contents' && !f.path)")
+    assert page.eval("view.files.every(f => f.upload && f.text === 'contents' && !f.path)")
 
 
-def test_five_line_text_file_still_attaches_its_contents(attachments):
+def test_short_text_file_with_a_local_path_is_sent_as_the_path_only(attachments):
     page, model = attachments
     body = "\n".join(f"line {i}" for i in range(1, 6))
     page.eval(f"attach([new File([{json.dumps(body)}], 'five.txt', {{type:'text/plain'}})])")
     page.wait_for("view.files.length === 1 && !pendingAttachments().length")
-    assert page.eval("view.files[0].text") == body
-    assert not page.eval("view.files[0].path || view.files[0].upload")
+    assert page.eval("view.files[0].path") == PREFIX + "five.txt"
+    assert page.eval("view.files[0].text === undefined")
+    assert page.eval("Boolean(document.querySelector('#thumbs .file-card'))")
     page.eval("send()")
     page.wait_for("document.body.textContent.includes('Read the file reference.')")
     sent = model.requests[0]["input"][0]["content"][0]["text"]
-    assert sent.endswith(f'five.txt:\n```txt\n{body}\n```')
+    assert sent.endswith(PREFIX + "five.txt")
+    assert "line 1" not in sent
 
 
 def test_longer_text_file_with_a_local_path_is_sent_as_the_path_only(attachments):
@@ -258,8 +263,8 @@ def test_longer_text_file_without_a_path_is_copied_to_the_session_and_sent_by_pa
 @pytest.mark.parametrize("failure", ["binary", "unreadable", "large"])
 def test_failed_attachment_blocks_click_enter_and_queue_without_losing_draft(attachments, failure):
     page, model = attachments
-    if failure == "large":                       # a path-less browser file has no path to fall back to
-        page.eval("desktop.pathFor = () => ''")
+    # Path-less browser files are copied by path, so a path would bypass reading their contents.
+    page.eval("desktop.pathFor = () => ''")
     bad = {
         "binary": "new File([new Uint8Array([0])], 'bad.txt', {type:'text/plain'})",
         "unreadable": "{name:'bad.txt',type:'text/plain',size:1,text:async () => {throw Error('Unreadable')}}",
@@ -284,8 +289,12 @@ def test_failed_attachment_blocks_click_enter_and_queue_without_losing_draft(att
     click(page, '#send')
     page.wait_for("document.body.textContent.includes('Read the file reference.')")
     sent = model.requests[0]["input"][0]["content"][0]["text"]
-    assert sent.endswith("Keep my question\n\nnotes.txt:\n```txt\nNotes\n```")
+    path = sent.rsplit("\n\n", 1)[-1]
+    if path.startswith('"'): path = json.loads(path)
+    assert sent.endswith("Keep my question\n\n" + path)
     assert 'bad.txt' not in sent
+    assert path.endswith("/attachments/0001/notes.txt")
+    assert Path(path).read_text(encoding="utf-8") == "Notes"
 
 
 def test_browser_binary_document_is_copied_to_the_session_and_sent_by_path(attachments):
@@ -358,8 +367,8 @@ def test_reloading_a_session_preserves_the_new_conversation_draft(attachments, r
     assert saved() == before
     click(page, "#new")
     assert page.eval("input.value") == "New draft"
-    assert page.eval("view.files.map(f => [f.name, f.text])") == [["sample.txt", "notes"]]
-    page.wait_for("document.querySelector('#thumbs img')?.naturalWidth > 0")
+    assert page.eval("view.files.map(f => [f.name, f.path])") == [["sample.txt", PREFIX + "sample.txt"]]
+    page.wait_for("document.querySelector('#thumbs .image-thumb img')?.naturalWidth > 0")
 
 
 def test_a_draft_saved_in_another_tab_leaves_this_ones_attachments(attachments):
@@ -401,7 +410,7 @@ def test_a_draft_saved_in_another_tab_leaves_this_ones_attachments(attachments):
 
     # nor does a tab that loaded with an attachment bring it back once it is taken off here
     open_other("other.freehandStorage = null; other.location.reload()", "Bravo")
-    page.eval("document.querySelector('#thumbs .file button').click(); saveDrafts()")
+    page.eval("document.querySelector('#thumbs .file-card-remove').click(); saveDrafts()")
     page.wait_for("freehandStorage.flush()")
     assert saved() == [[], ["shot.png"]]
     page.wait_for(f"!other.localStorage.getItem('freehand.draftFiles').includes({json.dumps(one)})")

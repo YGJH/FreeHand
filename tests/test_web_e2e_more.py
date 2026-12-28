@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -412,7 +413,7 @@ def test_try_again_sends_the_images_of_the_message_again(tmp_path, isolated_home
     assert len(bodies) == 2 and all('"input_image"' in json.dumps(b["input"]) for b in bodies)
 
 
-def test_text_files_go_with_a_message_and_other_files_are_refused_or_given_as_paths(tmp_path, isolated_home, page):
+def test_text_and_binary_files_are_copied_to_the_session_and_sent_by_path(tmp_path, isolated_home, page):
     srv = FakeResponses([[say("read it")]])
     notes = tmp_path / "notes.py"
     notes.write_text("print('```')\n")
@@ -423,18 +424,21 @@ def test_text_files_go_with_a_message_and_other_files_are_refused_or_given_as_pa
         doc = page.call("DOM.getDocument")["root"]["nodeId"]
         node = page.call("DOM.querySelector", {"nodeId": doc, "selector": "#file"})["nodeId"]
         page.call("DOM.setFileInputFiles", {"nodeId": node, "files": [str(notes), str(pdf)]})
-        page.wait_for("document.querySelectorAll('#thumbs .file').length === 2")
-        page.wait_for("$('toasts').textContent.includes('only images and text files')")
+        page.wait_for("view.files.length === 2 && !pendingAttachments().length")
+        assert page.eval("view.files.every(f => f.upload && !f.path)")
         send(page, "look at this")
-        page.wait_for("$('notice').textContent.includes('Remove or reattach')")
-        assert not srv.requests
-        assert page.eval("input.value") == "look at this"
-        page.eval("$('thumbs').querySelector('.bad button').click(); send()")
         page.wait_for("document.body.innerText.includes('read it')")
     finally:
         stop(httpd, srv)
     sent = srv.requests[0]["input"][0]["content"][0]["text"]
-    assert sent.endswith("look at this\n\nnotes.py:\n````py\nprint('```')\n````")   # a fence longer than its own
+    marker = "look at this\n\n"
+    assert marker in sent
+    paths = [json.loads(part) if part.startswith('"') else part
+             for part in sent.split(marker, 1)[1].split("\n\n")]
+    by_name = {Path(path).name: Path(path) for path in paths}
+    assert set(by_name) == {"notes.py", "paper.pdf"}
+    assert by_name["notes.py"].read_text() == "print('```')\n"
+    assert by_name["paper.pdf"].read_bytes() == b"%PDF-1.4 binary"
 
 
 def test_older_desktop_bridges_show_file_cards_without_native_previews(tmp_path, isolated_home, page):

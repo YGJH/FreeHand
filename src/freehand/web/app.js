@@ -4808,12 +4808,10 @@ function localFileCard(file, index) {
   return card;
 }
 
-// A browser cannot tell the page where a binary file lives. Desktop references never read it as text or upload it.
+// A browser cannot tell the page where a dropped file lives. Desktop references never read it as text or upload it.
 const TEXT_MAX = 200_000;
-// Binary files without a local path are copied with the session and sent by that path, like long text files.
+// Files without a local path are copied with the session and sent by that path; the model reads them itself.
 const FILE_BYTES_MAX = 20_000_000;
-// Long text files are not pasted into the conversation: a few lines are enough to show what they are.
-const TEXT_LINES = 5;
 const TEXTISH = new RegExp("\\.(txt|md|markdown|rst|log|csv|tsv|json|jsonl|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|"
   + "scss|less|js|mjs|cjs|jsx|ts|tsx|py|rb|go|rs|java|kt|kts|swift|c|h|cc|cpp|hpp|cs|m|mm|php|pl|lua|r|sql|sh|bash|"
   + "zsh|fish|ps1|bat|vue|svelte|tex|bib|diff|patch|proto|graphql|gradle|make|mk|cmake|dockerfile|gitignore|lock)$",
@@ -4935,8 +4933,7 @@ function attach(files, asPaths = false) {
     const image = /^image\/(png|jpeg|gif|webp)$/.test(file.type);
     const text = !/^image\//.test(file.type) && isText(file);
     const binary = !text && !image;
-    if (text && path && file.size > TEXT_MAX) { addLocalReference(texts, file, path); continue; }
-    if (binary && path) { addLocalReference(texts, file, path); continue; }
+    if ((text || binary) && path) { addLocalReference(texts, file, path); continue; }
     const read = { key, name: file.name || (binary ? "attachment" : "image"), image };
     attachmentReads.push(read);
     const limit = image ? (view.overview?.image_input_max || 20e6) : binary ? FILE_BYTES_MAX : TEXT_MAX;
@@ -4952,14 +4949,7 @@ function attach(files, asPaths = false) {
       if (binary) {
         texts.push({ name: read.name, size: file.size, mime: file.type, data, upload: true });
       } else if (text) {
-        const lines = textLineCount(data);
-        if (lines > TEXT_LINES) {
-          // A real path lets the model read the whole file when it needs it; a browser copy is kept with the session.
-          if (path) addLocalReference(texts, file, path);
-          else texts.push({ name: file.name, size: file.size, text: data, lines, upload: true });
-        } else {
-          texts.push({ name: file.name, size: file.size, text: data });
-        }
+        texts.push({ name: file.name, size: file.size, text: data, lines: textLineCount(data), upload: true });
       } else images.push(data);
       draftFiles[key] = texts;
       draftImages[key] = images;
