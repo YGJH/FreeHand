@@ -10,7 +10,8 @@ from freehand import server
 
 @pytest.mark.parametrize("case", [
     "history_race", "project_race", "same_session_race", "stale_events", "clear_history", "clear_stream",
-    "status_order", "stale_failure", "reconnect", "startup_navigation", "startup_menu",
+    "status_order", "stale_failure", "missing_session_restores_current", "reconnect",
+    "startup_navigation", "startup_menu",
     "parallel_user_echo", "duplicate_user_event", "user_history_overlap", "stopping_feedback",
     "overview_order", "overview_poll",
 ])

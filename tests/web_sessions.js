@@ -17,6 +17,7 @@ function browser(render = false) {
   const node = { focus() {}, classList };
   const context = vm.createContext({
     view, input, console, setTimeout, clearTimeout, changedTimer: 0, window: {freehandAuthHeaders: () => ({})},
+    MISSING_SESSION: "That session is not here: deleted, or from another machine.",
     authURL: (path) => `${path}?ticket=test-ticket`, scheduleAssetTicket() {},
     localStorage: { getItem() { return null; }, setItem() {} },
     $: (id) => id === "input" ? input : node,
@@ -49,7 +50,7 @@ function browser(render = false) {
     show(event) { shown.push(event); visible.push(event); if (event.state) view.state = event.state; },
     document: { querySelector() { return null; },
       createDocumentFragment: () => ({ children: [], querySelectorAll: () => [] }) },   // no menu is open over the page
-    dialog: { open: false }, notice() {}, guard: (fn) => (...args) => fn(...args),
+    dialog: { open: false }, notice() {}, toast() {}, guard: (fn) => (...args) => fn(...args),
     addEventListener() {}, backlog: { at: -1 },
     // the page's motion, which this stand-in for it does without
     clipTitle: (text) => String(text || "").split("\n")[0], freshly() {}, settle: (change) => change(),
@@ -379,6 +380,24 @@ const cases = {
     await pending;
     assert.equal(failure, null, "an obsolete request must not show an error over the current session");
     assert.equal(b.view.session, "B");
+  },
+  async missing_session_restores_current() {
+    const b = browser();
+    const old = await b.open("A", true);
+    let failure = null;
+    const pending = b.context.openSession("deleted").catch((err) => { failure = err; });
+    b.request("/api/sessions/deleted?history=recent").reject(
+      Object.assign(new Error("No such session."), {httpStatus: 404, code: "error"}));
+    await tick();
+    // The current conversation is loaded again, with a live stream, instead of being left frozen.
+    b.request("/api/sessions/A?history=recent").resolve(b.data("A", "/work", true));
+    await tick();
+    b.greet(b.streams.at(-1), "A", true);
+    await pending;
+    assert.equal(failure, null);
+    assert.equal(b.view.session, "A");
+    assert.equal(old.closed, true);
+    assert.equal(b.streams.filter((stream) => !stream.closed).length, 1);
   },
   async reconnect() {
     const b = browser();

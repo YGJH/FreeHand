@@ -62,9 +62,14 @@ def test_web_goal_command_continues_until_the_reviewer_achieves_it(isolated_home
                                                "model": "deepseek-v4-pro", "auth": "none"})
         sid = client.request("/api/sessions", {})[1]["id"]
         at = f"/api/sessions/{sid}"
+        events = []
+        client.hub.controller(sid).listeners.append(events.append)
         status, result = client.request(at + "/goal", {"text": "solve the task"})
         assert status == 200 and result["result"] == "started"
         wait_until(lambda: client.request(at)[1]["state"]["goal"]["achieved"] is True, what="goal achieved")
+        # Before each continued turn the page is told the new round, cost and elapsed time.
+        continues = [e for e in events if e.get("type") == "goal" and e.get("status") == "continue"]
+        assert [e["state"]["goal"]["rounds"] for e in continues] == [1, 2]
         state = client.request(at)[1]["state"]
         assert state["goal"]["active"] is False and state["goal"]["reviews"] == 1
         assert state["goal"]["rounds"] == 3 and state["goal"]["next_review"] is None

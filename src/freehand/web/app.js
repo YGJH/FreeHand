@@ -132,6 +132,7 @@ async function api(path, body) {
 const GONE = "Freehand's server cannot be reached. Is `freehand web` still running? What you typed is kept.";
 const STALE = "This page is from a server that has since restarted. Open the address `freehand web` printed "
   + "(running it again prints it); what you typed is kept.";
+const MISSING_SESSION = "That session is not here: deleted, or from another machine.";
 const at = (path) => `/api/sessions/${view.session}/${path}`;
 const withTicket = (path, ticket) => `${path}${path.includes("?") ? "&" : "?"}ticket=${encodeURIComponent(ticket)}`;
 const authURL = (path) => {
@@ -4435,6 +4436,7 @@ function drawOpening(data, opened = false) {
 async function openSession(id, carry = false, onOpen) {
   window.freehandSuggestions?.leave();
   const focusStart = typeof document === "undefined" ? null : document.activeElement;
+  const previous = view.session;
   const load = stopListening();
   const current = () => load === sessionLoad;
   let data;
@@ -4443,6 +4445,13 @@ async function openSession(id, carry = false, onOpen) {
   } catch (err) {
     if (!current()) return false;
     window.freehandSuggestions?.resume();
+    // A stale link to a session that was deleted must not freeze the conversation already open: put it back,
+    // with its live stream, and say what happened without replacing the current view with an error notice.
+    if (err?.httpStatus === 404 && previous && previous !== id) {
+      const restored = await openSession(previous).catch(() => false);
+      if (restored) { toast(MISSING_SESSION); return false; }
+      if (view.session !== previous) return false;     // another conversation was chosen meanwhile
+    }
     throw err;
   }
   if (!current()) return false;
@@ -7880,7 +7889,7 @@ document.addEventListener("visibilitychange", () => {
 
 // A session's address pasted into a tab that has the page open, or Back and Forward, change the hash: that session
 // opens. (The page's own pushState fires no hashchange.)
-const missing = () => { clearSession(); notice("That session is not here: deleted, or from another machine."); };
+const missing = () => { clearSession(); notice(MISSING_SESSION); };
 window.addEventListener("hashchange", () => {
   const id = location.hash.slice(1);
   if (id && id !== view.session) openSession(id).catch(missing);

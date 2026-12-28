@@ -1081,6 +1081,9 @@ class Controller:
                     if decision.get("detail"):
                         self.emit({"type": "goal", "status": "unavailable", "message": decision["detail"],
                                    "state": self.state()})
+                    else:
+                        # Rounds change the goal chip (round, best, cost); tell the page before the next turn.
+                        self.emit({"type": "goal", "status": "continue", "state": self.state()})
                     message, images = decision["message"], []
                     self.emit({"type": "user", "text": message, "images": 0, "n": self.asked_count()})
                     continue
