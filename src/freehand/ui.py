@@ -53,7 +53,8 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")      # offered for a model w
 # the commands as /help groups them; the `/` menu lists them in this order
 COMMAND_GROUPS = [
     ("Conversation", {
-        "/goal": "set a goal to keep working toward until achieved (/goal TEXT, /goal --spec PATH, /goal off)",
+        "/goal": "set a goal to keep working toward until achieved "
+                 "(/goal TEXT, /goal --spec PATH, /goal --auto TEXT, /goal off)",
         "/diff": "file changes since your last message (/diff all: since the first; /diff PATH: one file)",
         "/undo": "put the files back as they were before your last message",
         "/copy": "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)",

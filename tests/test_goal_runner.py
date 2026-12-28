@@ -1533,3 +1533,37 @@ def test_sync_runner_ignore_budgets_skips_spec_budgets_and_unknown_cost(tmp_path
     _status(project3, status="stopped", message="off")
     assert goal.sync_runner(d3, cost_usd=0.0)["action"] == "stopped"
     assert goal.status(d3)["stopped_reason"] == "off"
+
+
+def test_ignore_budgets_hides_spec_limits_from_runner_initial_continuation_and_review(tmp_path):
+    budget = {"max_rounds": 1, "max_cost_usd": 2.0, "max_wall_clock_s": 30,
+              "deadline": time.time() - 5}
+    project = _project(tmp_path, "runner-ignored-text")
+    d, ignored_state = _runner_state(tmp_path, project, budget=budget,
+                                     autonomy={"until_achieved": True})
+    ignored_state["stops"] = 1
+    initial = goal.initial_message(ignored_state["text"], ignored_state)
+    assert "Budget: ignored by autonomy; continue until the goal is achieved." in initial
+    for stale in ("1 rounds", "0 rounds", "$2.00", "30s"):
+        assert stale not in initial
+    cont = goal.continuation(ignored_state)
+    assert "- Budget: ignored by autonomy; run until achieved." in cont
+    for stale in ("Budget remaining", "0 of 1 rounds left", "cost limit", "$2.00"):
+        assert stale not in cont
+    evidence = goal._runner_review_input(d, ignored_state, {})
+    assert "Budget left: ignored by autonomy (user controls externally)" in evidence
+    for stale in ("0 of 1 rounds left", "rounds left", "cost left", "$2.00"):
+        assert stale not in evidence
+
+    project2 = _project(tmp_path, "runner-honored-text")
+    d2, honored_state = _runner_state(tmp_path, project2, budget=budget,
+                                      autonomy={"until_achieved": True, "ignore_budgets": False})
+    honored_state["stops"] = 1
+    initial = goal.initial_message(honored_state["text"], honored_state)
+    assert "Budget: 1 rounds, $2.00, 30s, by " in initial
+    cont = goal.continuation(honored_state)
+    assert "0 of 1 rounds left; cost limit $2.00; " in cont
+    assert "s left of 30s; until " in cont
+    evidence = goal._runner_review_input(d2, honored_state, {})
+    assert "Budget left: 1 rounds, $2.00, 30s, by " in evidence
+    assert "0 rounds left" in evidence and "$2.00 cost left" in evidence

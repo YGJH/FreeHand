@@ -1850,6 +1850,10 @@ def _state_summary(state: dict[str, Any]) -> str:
         elapsed = max(0.0, time.time() - float(state.get("created") or time.time()))
         left = max(0.0, float(budget["max_wall_clock_s"]) - elapsed)
         remaining.append(f"{_duration(left)} wall clock left")
+    if _ignore_budgets(state):
+        budget_left = "ignored by autonomy (user controls externally)"
+    else:
+        budget_left = ", ".join(remaining) if remaining else "unlimited"
     history = state.get("review_history") or []
     recent_reviews = "; ".join(
         f"r{row.get('round')}:{row.get('applied') or row.get('verdict')}" for row in history[-5:])
@@ -1861,7 +1865,7 @@ def _state_summary(state: dict[str, Any]) -> str:
         f"Verified last evaluation: {last.get('metric')} (decision {last.get('decision')}, "
         f"error {last.get('error')})",
         f"No-progress rounds: {state.get('no_progress_rounds', 0)}",
-        f"Budget left: {', '.join(remaining) if remaining else 'unlimited'}",
+        f"Budget left: {budget_left}",
         f"Rules: {' | '.join(_spec_rules(spec))}",
         f"Directions: {' | '.join(spec.get('directions') or [])}",
         f"Previous reviews ({len(history)}): {recent_reviews or 'none'}",
@@ -1934,6 +1938,10 @@ def _runner_state_summary(state: dict[str, Any], status: dict[str, Any]) -> str:
     spent = _spent(state, None) or 0.0
     if budget.get("max_cost_usd") is not None:
         remaining.append(f"${max(0.0, float(budget['max_cost_usd']) - spent):.2f} cost left")
+    if _ignore_budgets(state):
+        budget_left = "ignored by autonomy (user controls externally)"
+    else:
+        budget_left = ", ".join(remaining) if remaining else "unlimited"
     spend = _spend_entry(runner.get("spend"))
     history = state.get("review_history") or []
     recent_reviews = "; ".join(
@@ -1946,7 +1954,7 @@ def _runner_state_summary(state: dict[str, Any], status: dict[str, Any]) -> str:
         f"Verified last evaluation: {last.get('metric')} (decision {last.get('decision')}, "
         f"error {last.get('error')})",
         f"No-progress rounds: {state.get('no_progress_rounds', 0)}",
-        f"Budget left: {', '.join(remaining) if remaining else 'unlimited'}",
+        f"Budget left: {budget_left}",
         f"Spend: runner ${_runner_cost(state):.2f} (delegates ${spend['delegates_usd']:.2f}, "
         f"orchestrator ${spend['orchestrator_usd']:.2f}, reserved ${spend['reserved_usd']:.2f}), "
         f"reviewer ${float(state.get('reviewer_cost_usd') or 0.0):.2f}, total ${spent:.2f}",
@@ -2196,9 +2204,12 @@ def initial_message(text: str, state: dict[str, Any] | None = None) -> str:
             lines.append(f"Baseline: metric {baseline.get('metric')} at attempt 000.")
         else:
             lines.append(f"Baseline: invalid ({baseline.get('error') or 'evaluator failed'}) at attempt 000.")
-    budget_text = ", ".join(_budget_parts(spec.get("budget") or {}))
-    if budget_text:
-        lines.append(f"Budget: {budget_text}.")
+    if _ignore_budgets(state):
+        lines.append("Budget: ignored by autonomy; continue until the goal is achieved.")
+    else:
+        budget_text = ", ".join(_budget_parts(spec.get("budget") or {}))
+        if budget_text:
+            lines.append(f"Budget: {budget_text}.")
     lines += ["", "Work toward this goal until it is achieved. Research, run experiments, summarize the results, "
               "and start the next experiment; do not stop early."]
     return "\n".join(lines)
@@ -2265,7 +2276,9 @@ def continuation(state: dict[str, Any] | None) -> str:
     if budget.get("deadline") is not None:
         remaining.append("until " + time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                                    time.gmtime(float(budget["deadline"]))))
-    if remaining:
+    if _ignore_budgets(state):
+        lines.append("- Budget: ignored by autonomy; run until achieved.")
+    elif remaining:
         lines.append("- Budget remaining: " + "; ".join(remaining))
     directions = spec.get("directions") or DEFAULT_DIRECTIONS
     lines.append(f"- Suggested direction: {directions[stops % len(directions)]}")

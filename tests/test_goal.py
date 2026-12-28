@@ -1692,3 +1692,43 @@ def test_ignore_budgets_defaults_to_until_achieved_and_skips_spec_budgets(isolat
 
     goal.stop(session_dir)
     assert goal.status(session_dir) is None
+
+def test_ignore_budgets_hides_spec_limits_from_initial_continuation_and_review(isolated_home, tmp_path):
+    budget = {"max_rounds": 1, "max_cost_usd": 2.0, "max_wall_clock_s": 30,
+              "deadline": time.time() - 5}
+    _, _, ignored_state, _ = _start(tmp_path, artifact="1.0", name="ignored-text", changes={
+        "budget": budget,
+        "review": {"every": None},
+        "autonomy": {"until_achieved": True},
+    })
+    ignored_state["stops"] = 1
+    initial = goal.initial_message(ignored_state["text"], ignored_state)
+    assert "Budget: ignored by autonomy; continue until the goal is achieved." in initial
+    for stale in ("1 rounds", "0 rounds", "$2.00", "30s", "by 20"):
+        assert stale not in initial
+    cont = goal.continuation(ignored_state)
+    assert "- Budget: ignored by autonomy; run until achieved." in cont
+    for stale in ("Budget remaining", "0 of 1 rounds left", "cost limit", "left of", "$2.00"):
+        assert stale not in cont
+    for summary in (goal._state_summary(ignored_state),
+                    goal._runner_state_summary(ignored_state, {})):
+        assert "Budget left: ignored by autonomy (user controls externally)" in summary
+        for stale in ("rounds left", "cost left", "wall clock left", "$2.00"):
+            assert stale not in summary
+
+    _, _, honored_state, _ = _start(tmp_path, artifact="1.0", name="honored-text", changes={
+        "budget": budget,
+        "review": {"every": None},
+        "autonomy": {"until_achieved": True, "ignore_budgets": False},
+    })
+    honored_state["stops"] = 1
+    initial = goal.initial_message(honored_state["text"], honored_state)
+    assert "Budget: 1 rounds, $2.00, 30s, by " in initial
+    cont = goal.continuation(honored_state)
+    assert "0 of 1 rounds left; cost limit $2.00; " in cont
+    assert "s left of 30s; until " in cont
+    for summary in (goal._state_summary(honored_state),
+                    goal._runner_state_summary(honored_state, {})):
+        assert "Budget left: 1 rounds, $2.00, 30s, by " in summary
+        assert "0 rounds left" in summary and "s wall clock left" in summary
+    assert "$2.00 cost left" in goal._runner_state_summary(honored_state, {})

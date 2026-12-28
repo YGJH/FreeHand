@@ -291,13 +291,15 @@ contract, core freezes it and the goal loop continues; a spec with a runner bloc
 in the current directory. `--json` prints machine-readable events, and exit codes are 0 for achieved or completed,
 2 for errors, 3 for a budget or stopped goal, 4 for a paused goal, and 130 for an interrupt. Model and effort flags
 apply to `run` and `resume`.
-`freehand goal score --spec PATH --cwd DIR --attempt-dir DIR [--json]` runs the spec's out-of-band evaluator on one attempt directory and prints the verified result.
+`freehand goal score --spec PATH --cwd DIR --attempt-dir DIR [--json]` runs the spec's out-of-band evaluator on one
+attempt directory and prints the verified result.
 `freehand goal verify [SESSION] [--json]` audits a goal offline: it checks the spec snapshot, the append-only
 ledger against the attempt records, deterministic keep/discard selection, artifact copies and hashes, frozen files,
 final/reviewer gates and cost fields, exiting 0 when clean and 1 on issues. `freehand goal report [SESSION] [--json]
 [--write]` renders the objective, status, best metric, spend, reviews, verification result and attempts table as
-markdown; `--write` also saves it to `report.md` under the goal run directory (`research/report.md` for runner mode).
-When runner ledger rows carry local git metadata, the report also shows the repo, best branch/commit, and a `Git` column with each attempt branch and commit.
+markdown; `--write` also saves it to `report.md` under the goal run directory (`research/report.md` for runner
+mode). When runner ledger rows carry local git metadata, the report also shows the repo, best branch/commit,
+and a `Git` column with each attempt branch and commit.
 
 Additional folders are saved in your local Freehand settings for the selected project. The `@` picker inserts
 absolute paths for their files. Other projects have their own lists; the working directory and file preview and
