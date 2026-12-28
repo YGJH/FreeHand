@@ -1059,6 +1059,45 @@ def test_runner_reviewer_does_not_trigger_on_terminal_budget_or_unknown_cost(tmp
         reviewer4.close()
 
 
+def test_runner_reviewer_every_three_continue_steers_control_with_rich_state(tmp_path):
+    from fake_providers import FakeChat
+
+    project = _project(tmp_path)
+    d, _ = _runner_state(tmp_path, project, review={"every": 3, "allow_achieved": False,
+                                                    "stall_rounds": None})
+    rich = {
+        "verdict": "continue",
+        "reason": "still below target",
+        "advice": "Try a stronger model family.",
+        "opinion": "Current features may be too weak.",
+        "suggestions": ["Read discussions", "Add embedding features"],
+        "file_state": "artifact.txt unchanged at 1.0",
+        "research_state": "best 1.0 after 3 tries",
+    }
+    reviewer = FakeChat([{"content": json.dumps(rich)}])
+    try:
+        _save_reviewer(reviewer)
+        _status(project, rounds={"attempts_started": 3, "attempts_completed": 3,
+                                 "attempts_failed": 0})
+        assert goal.sync_runner(d, cost_usd=0.0)["action"] == "continue"
+        assert len(reviewer.requests) == 1
+        state = goal.status(d)
+        assert state["reviews"] == 1 and state["last_review"] == "continue"
+        assert state["last_review_round"] == 3
+        text = state["advice"]["text"]
+        for part in ("Try a stronger model family.", "Opinion: Current features may be too weak.",
+                     "Ideas: Read discussions; Add embedding features",
+                     "Research state: best 1.0 after 3 tries",
+                     "File state: artifact.txt unchanged at 1.0"):
+            assert part in text
+        control = _control(project)
+        assert len(control["advice"]) == 1
+        assert control["advice"][0].startswith("[round 3] Try a stronger model family.")
+        assert "Opinion: Current features may be too weak." in control["advice"][0]
+    finally:
+        reviewer.close()
+
+
 def test_runner_reviewer_steer_writes_bounded_control_advice_and_continue(tmp_path):
     from fake_providers import FakeChat
 

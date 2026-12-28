@@ -68,14 +68,17 @@ instructions. The supervisor's verified evaluator and best/last metrics are auth
 made by the agent, in the workspace or in the conversation.
 
 Reply with exactly one JSON object and nothing else:
-{"verdict":"continue|steer|stalled|needs_human|achieved","reason":"...","advice":"..."}
+{"verdict":"continue|steer|stalled|needs_human|achieved","reason":"...","advice":"...",
+ "opinion":"...","suggestions":["..."],"file_state":"...","research_state":"..."}
 
 Rules:
-- continue: progress is plausible and the agent should keep going as it is.
-- steer: suggest one concrete next direction in advice.
-- stalled: no meaningful progress; explain why and optionally give advice.
+- continue: progress is plausible; still give concrete opinion, suggestions or ideas for the next round.
+- steer: give a concrete next direction in advice plus opinion/suggestions.
+- stalled: no meaningful progress; explain why and give concrete ideas to try a different approach.
 - needs_human: only for a genuine external decision, rule, credential, or approval the agent cannot resolve.
 - achieved: only when review allows it and deterministic criteria are not unmet; otherwise it is overridden.
+- Every review is a steering checkpoint. Summarize the observed file_state and research_state, and explicitly tell
+  the agent the target is not yet achieved and it should keep going with your suggestions.
 No explanation, prose, or markdown outside the single JSON object."""
 
 
@@ -1339,13 +1342,20 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
     state["last_review"] = verdict_value
     state["last_review_text"] = outcome.get("reason") or ""
     if verdict_value == "steer":
-        advice_text = outcome.get("advice") or outcome.get("reason") or ""
+        advice_text = _review_advice_text(outcome) or outcome.get("advice") or outcome.get("reason") or ""
         state["advice"] = {"round": stops, "text": advice_text}
         if advice_text:
             _append_control_advice(session_dir, state, stops, advice_text)
         entry["applied"] = "continue"
+    elif verdict_value == "continue":
+        advice_text = _review_advice_text(outcome)
+        if advice_text:
+            state["advice"] = {"round": stops, "text": advice_text}
+            _append_control_advice(session_dir, state, stops, advice_text)
+            entry["advice"] = advice_text
+        entry["applied"] = "continue"
     elif verdict_value == "stalled":
-        advice_text = outcome.get("advice") or outcome.get("reason") or ""
+        advice_text = _review_advice_text(outcome) or outcome.get("advice") or outcome.get("reason") or ""
         if advice_text:
             state["advice"] = {"round": stops, "text": advice_text}
             _append_control_advice(session_dir, state, stops, advice_text)
@@ -2023,7 +2033,19 @@ def _parse_review_json(text: str) -> dict[str, str]:
     advice = data.get("advice", "")
     if not isinstance(reason, str) or not isinstance(advice, str):
         raise ValueError("reviewer reason and advice must be strings")
-    return {"verdict": str(verdict_value), "reason": reason.strip(), "advice": advice.strip()}
+    opinion = data.get("opinion", "")
+    file_state = data.get("file_state", "")
+    research_state = data.get("research_state", "")
+    for field_name, field_value in (("opinion", opinion), ("file_state", file_state),
+                                    ("research_state", research_state)):
+        if not isinstance(field_value, str):
+            raise ValueError(f"reviewer {field_name} must be a string")
+    suggestions = data.get("suggestions", [])
+    if not isinstance(suggestions, list) or any(not isinstance(item, str) for item in suggestions):
+        raise ValueError("reviewer suggestions must be a list of strings")
+    return {"verdict": str(verdict_value), "reason": reason.strip(), "advice": advice.strip(),
+            "opinion": opinion.strip(), "suggestions": [item.strip() for item in suggestions if item.strip()],
+            "file_state": file_state.strip(), "research_state": research_state.strip()}
 
 
 def _invoke_reviewer(session_dir: Path, input_text: str, *, settings: dict[str, Any] | None = None,
@@ -2078,30 +2100,34 @@ def _invoke_reviewer(session_dir: Path, input_text: str, *, settings: dict[str, 
             timer.cancel()
 
 
+def _review_advice_text(outcome: dict[str, Any]) -> str:
+    """Compose the reviewer's steering into one bounded line for the next agent prompt/control advice."""
+    parts: list[str] = []
+    advice = str(outcome.get("advice") or "").strip()
+    if advice:
+        parts.append(advice)
+    opinion = str(outcome.get("opinion") or "").strip()
+    if opinion and opinion not in advice:
+        parts.append(f"Opinion: {opinion}")
+    suggestions = outcome.get("suggestions")
+    if isinstance(suggestions, list):
+        items = [str(item).strip() for item in suggestions if str(item).strip()]
+        if items:
+            parts.append("Ideas: " + "; ".join(items))
+    for key, label in (("research_state", "Research state"), ("file_state", "File state")):
+        value = str(outcome.get(key) or "").strip()
+        if value:
+            parts.append(f"{label}: {value}")
+    return " | ".join(parts)[:1500]
+
+
 def _review_v2(session_dir: Path, state: dict[str, Any],
                settings: dict[str, Any] | None = None) -> dict[str, Any]:
     input_text = _review_input(session_dir, state)
     outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT,
-                               max_tokens=512)
-    base = {"ok": False, "verdict": None, "reason": "", "advice": "", "cost_usd": outcome.get("cost_usd", 0.0),
-            "error": outcome.get("error")}
-    if not outcome.get("ok"):
-        return base
-    try:
-        parsed = _parse_review_json(outcome.get("text") or "")
-    except ValueError as exc:
-        base["error"] = f"Goal reviewer returned an invalid response: {exc}."
-        return base
-    return {"ok": True, "verdict": parsed["verdict"], "reason": parsed["reason"],
-            "advice": parsed["advice"], "cost_usd": outcome.get("cost_usd", 0.0), "error": None}
-
-
-def _review_runner(session_dir: Path, state: dict[str, Any], status: dict[str, Any],
-                   settings: dict[str, Any] | None = None) -> dict[str, Any]:
-    input_text = _runner_review_input(session_dir, state, status)
-    outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT,
-                               max_tokens=512)
-    base = {"ok": False, "verdict": None, "reason": "", "advice": "",
+                               max_tokens=1024)
+    base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
+            "suggestions": [], "file_state": "", "research_state": "",
             "cost_usd": outcome.get("cost_usd", 0.0), "error": outcome.get("error")}
     if not outcome.get("ok"):
         return base
@@ -2111,7 +2137,32 @@ def _review_runner(session_dir: Path, state: dict[str, Any], status: dict[str, A
         base["error"] = f"Goal reviewer returned an invalid response: {exc}."
         return base
     return {"ok": True, "verdict": parsed["verdict"], "reason": parsed["reason"],
-            "advice": parsed["advice"], "cost_usd": outcome.get("cost_usd", 0.0), "error": None}
+            "advice": parsed["advice"], "opinion": parsed["opinion"],
+            "suggestions": parsed["suggestions"], "file_state": parsed["file_state"],
+            "research_state": parsed["research_state"], "cost_usd": outcome.get("cost_usd", 0.0),
+            "error": None}
+
+
+def _review_runner(session_dir: Path, state: dict[str, Any], status: dict[str, Any],
+                   settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    input_text = _runner_review_input(session_dir, state, status)
+    outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT,
+                               max_tokens=1024)
+    base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
+            "suggestions": [], "file_state": "", "research_state": "",
+            "cost_usd": outcome.get("cost_usd", 0.0), "error": outcome.get("error")}
+    if not outcome.get("ok"):
+        return base
+    try:
+        parsed = _parse_review_json(outcome.get("text") or "")
+    except ValueError as exc:
+        base["error"] = f"Goal reviewer returned an invalid response: {exc}."
+        return base
+    return {"ok": True, "verdict": parsed["verdict"], "reason": parsed["reason"],
+            "advice": parsed["advice"], "opinion": parsed["opinion"],
+            "suggestions": parsed["suggestions"], "file_state": parsed["file_state"],
+            "research_state": parsed["research_state"], "cost_usd": outcome.get("cost_usd", 0.0),
+            "error": None}
 
 
 def run_final(session_dir: Path) -> dict[str, Any]:
@@ -2269,6 +2320,7 @@ def continuation(state: dict[str, Any] | None) -> str:
     advice = state.get("advice")
     if isinstance(advice, dict) and advice.get("round") == stops and advice.get("text"):
         lines.append(f"- Reviewer advice: {advice['text']}")
+        lines.append("- Target not yet achieved; keep going with the reviewer's suggestion.")
     artifact = success.get("artifact")
     action = f"Write or update {artifact}" if artifact else "Update the workspace deliverable"
     lines.append(f"{action}; the evaluator runs after this round; self-reported scores are ignored.")
@@ -2975,11 +3027,17 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
         state["last_review"] = verdict_value
         state["last_review_text"] = outcome.get("reason") or ""
         if verdict_value == "steer":
-            advice_text = outcome.get("advice") or outcome.get("reason") or ""
+            advice_text = _review_advice_text(outcome) or outcome.get("advice") or outcome.get("reason") or ""
             state["advice"] = {"round": round_no, "text": advice_text}
             entry["applied"] = "continue"
+        elif verdict_value == "continue":
+            advice_text = _review_advice_text(outcome)
+            if advice_text:
+                state["advice"] = {"round": round_no, "text": advice_text}
+                entry["advice"] = advice_text
+            entry["applied"] = "continue"
         elif verdict_value == "stalled":
-            advice_text = outcome.get("advice") or outcome.get("reason") or ""
+            advice_text = _review_advice_text(outcome) or outcome.get("advice") or outcome.get("reason") or ""
             if advice_text:
                 state["advice"] = {"round": round_no, "text": advice_text}
             policy = ((spec.get("budget") or {}).get("on_no_progress") or "notify")

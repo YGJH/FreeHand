@@ -949,6 +949,47 @@ def test_reviewer_v2_structured_verdicts_triggers_and_cost(isolated_home, tmp_pa
         reviewer.close()
 
 
+def test_reviewer_every_three_steers_with_rich_state_even_on_continue(isolated_home, tmp_path):
+    rich = {
+        "verdict": "continue",
+        "reason": "still below target",
+        "advice": "Try a stronger model family.",
+        "opinion": "Current features may be too weak.",
+        "suggestions": ["Read competition discussions", "Add embedding features"],
+        "file_state": "artifact.txt unchanged at 1.0",
+        "research_state": "best 1.0 after 3 tries",
+    }
+    reviewer = FakeChat([{"content": json.dumps(rich)}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, project, _, _ = _start(tmp_path, artifact="1.0", changes={
+            "success": {"target": 2.0},
+            "review": {"every": 3, "allow_achieved": False, "stall_rounds": None},
+        })
+        decisions = [goal.advance(session_dir) for _ in range(3)]
+        assert len(reviewer.requests) == 1
+        third = decisions[-1]
+        assert third["action"] == "continue"
+        state = goal.status(session_dir)
+        assert state["reviews"] == 1 and state["last_review"] == "continue"
+        assert state["last_review_round"] == 3
+        assert "Try a stronger model family." in state["advice"]["text"]
+        message = third["message"]
+        for part in ("Reviewer advice: Try a stronger model family.",
+                     "Opinion: Current features may be too weak.",
+                     "Ideas: Read competition discussions; Add embedding features",
+                     "Research state: best 1.0 after 3 tries",
+                     "File state: artifact.txt unchanged at 1.0",
+                     "Target not yet achieved; keep going with the reviewer's suggestion."):
+            assert part in message
+        next_decision = goal.advance(session_dir)
+        assert "Reviewer advice" not in next_decision["message"]
+        assert len(reviewer.requests) == 1
+    finally:
+        reviewer.close()
+
+
 def test_reviewer_v2_achieved_override_malformed_unavailable_and_stall_trigger(isolated_home, tmp_path):
     # allow_achieved false: reviewer says achieved, it is overridden because the target is unmet.
     reviewer = FakeChat([
