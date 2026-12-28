@@ -888,6 +888,33 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
     assert "3 of 5 rounds left" in cont
 
 
+def test_reviewer_achieved_stops_goal_mode_by_default(isolated_home, tmp_path):
+    reviewer = FakeChat([{"content": json.dumps({
+        "verdict": "achieved", "reason": "target met", "advice": "", "opinion": "",
+        "suggestions": [], "file_state": "final artifact ready",
+        "research_state": "score reached target"})}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+        spec = _base_spec(_metric_evaluator(project))
+        spec["review"] = {"every": 1, "stall_rounds": None}
+        spec_path = _write_spec(project, spec)
+        session_dir = tmp_path / "session"
+        state = goal.start_spec(session_dir, spec_path, cwd=project)
+        assert state["spec"]["review"]["allow_achieved"] is True
+        decision = goal.advance(session_dir)
+        assert decision["action"] == "achieved"
+        state = goal.status(session_dir)
+        assert state["active"] is False and state["achieved"] is True
+        assert state["achieved_by"] == "reviewer"
+        assert goal.advance(session_dir)["action"] == "none"
+    finally:
+        reviewer.close()
+
+
 def test_reviewer_v2_structured_verdicts_triggers_and_cost(isolated_home, tmp_path):
     script = [
         {"content": '```json\n{"verdict":"steer","reason":"try faster","advice":"use a vector"}\n```'},

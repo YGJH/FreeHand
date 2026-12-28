@@ -212,12 +212,12 @@ def test_load_spec_stall_rounds_defaults_and_explicit_values(isolated_home, tmp_
             spec["review"] = review
         return goal.load_spec(_write_spec(project, spec), project)
 
-    assert load()["review"] == {"every": 3, "allow_achieved": False, "stall_rounds": 2}
-    assert load({})["review"] == {"every": 3, "allow_achieved": False, "stall_rounds": 2}
+    assert load()["review"] == {"every": 3, "allow_achieved": True, "stall_rounds": 2}
+    assert load({})["review"] == {"every": 3, "allow_achieved": True, "stall_rounds": 2}
     disabled = load({"stall_rounds": None})
     assert disabled["review"]["stall_rounds"] is None and disabled["review"]["every"] == 3
     explicit = load({"every": None, "stall_rounds": 3})
-    assert explicit["review"] == {"every": None, "allow_achieved": False, "stall_rounds": 3}
+    assert explicit["review"] == {"every": None, "allow_achieved": True, "stall_rounds": 3}
     for bad in ("2", 0, -1, True):
         with pytest.raises(goal.GoalError):
             load({"stall_rounds": bad})

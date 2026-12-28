@@ -422,7 +422,7 @@ def load_spec(path: str | Path, cwd: Path) -> dict[str, Any]:
         every = None
     else:
         every = _integer(every_raw, "review.every", low=1)
-    allow_achieved = review_raw.get("allow_achieved", False)
+    allow_achieved = review_raw.get("allow_achieved", True)
     if not isinstance(allow_achieved, bool):
         raise GoalError("review.allow_achieved must be true or false.")
     if "stall_rounds" in review_raw:
