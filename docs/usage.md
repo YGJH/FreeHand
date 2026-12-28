@@ -175,6 +175,16 @@ loop, and the reviewer (if configured) returns structured JSON advice (`continue
 `/goal resume` pause and continue from the ledger, `/goal done` marks the goal achieved, `/goal final` runs the
 final gate once, and `/goal off` clears the goal. Interrupting a turn pauses the goal instead of clearing it.
 
+Spec-mode continuations are stateful: each round carries the round number, verified best and last result,
+no-progress count, rotated suggested direction, reviewer advice and budget remaining; they never send the
+legacy `keep going, don't give up.` line. When no-progress rounds accumulate or the deliverable repeats
+(structurally identical artifact), the continuation adds a no-progress warning, a duplicate warning naming the
+matching attempt, and a directive not to repeat the previous reply or approach and to try a meaningfully
+different method or gather new evidence before replying. If `review.stall_rounds` is omitted it defaults to 2
+no-progress rounds, so the configured reviewer is asked to steer by the second stuck round; an explicit null
+disables that trigger. Legacy `/goal TEXT` keeps its normal continuation for distinct replies, but consecutive
+effectively identical assistant replies switch to an anti-repeat continuation and increment `repeat_warnings`.
+
 `autonomy` defaults to `{"until_achieved": false, "needs_human_pauses": true}`. With `until_achieved` true,
 non-fatal progress pausing keeps going instead: the no-progress policy (`on_no_progress` `pause` or `stop`) and a
 reviewer `stalled` verdict become a warning and the loop continues, and a reviewer `needs_human` verdict becomes a
