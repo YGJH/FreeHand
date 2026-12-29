@@ -292,7 +292,9 @@ def test_settings_reads_as_a_preferences_window_of_grouped_rows(page):
     # a run of rows is one card: rounded at its two ends, square where two rows meet
     radii = page.eval("[...document.querySelectorAll('#dialog .pane > .card')].map(c => { "
                       "const s = getComputedStyle(c); return [s.borderTopLeftRadius, s.borderBottomLeftRadius]; })")
-    assert radii == [["16px", "0px"], ["0px", "0px"], ["0px", "16px"], ["16px", "16px"]]
+    assert radii == [["16px", "0px"], ["0px", "0px"], ["0px", "16px"],
+                     ["16px", "0px"], ["0px", "0px"], ["0px", "16px"],
+                     ["16px", "16px"]]
     # on or off is a switch, as the system draws one
     assert page.eval("document.querySelector('#dialog .pane .switch').getAttribute('role')") == "switch"
     # the keys have their own page; a shortcut reads as the system writes it
@@ -308,6 +310,29 @@ def test_settings_reads_as_a_preferences_window_of_grouped_rows(page):
     assert page.eval("$('about').textContent") == ""
     page.eval("document.querySelector('#dialog .settings-close').click()")
     assert not page.eval("dialog.open")
+
+
+def test_goal_review_interval_is_set_and_cleared_in_settings(page):
+    page.eval("view.overview.ready = true")
+    ui.click(page, "#settings")
+    page.wait_for("dialog.open && Boolean(document.querySelector('#dialog .pane .card'))")
+    card = ("[...document.querySelectorAll('#dialog .pane .card')]"
+            ".find(c => c.textContent.startsWith('Goal review interval'))")
+    assert page.eval(f"Boolean({card})")
+    page.eval(f"""(() => {{
+      const node = {card};
+      node.querySelector('input[type=number]').value = '2';
+      [...node.querySelectorAll('button')].find(b => b.textContent === 'Save').click();
+    }})()""")
+    page.wait_for("document.querySelector('#toasts')?.textContent.includes('Goal review interval saved')")
+    assert session.load_settings().get("goal_review_every") == 2
+    page.eval(f"""(() => {{
+      const node = {card};
+      node.querySelector('input[type=number]').value = '';
+      [...node.querySelectorAll('button')].find(b => b.textContent === 'Save').click();
+    }})()""")
+    page.wait_for("document.querySelector('#toasts')?.textContent.includes('Goal review interval cleared')")
+    assert "goal_review_every" not in session.load_settings()
 
 
 def test_the_side_panel_has_its_tabs_in_its_header_and_never_opens_on_an_empty_preview(page):

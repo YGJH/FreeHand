@@ -926,6 +926,29 @@ def test_runner_reviewer_evidence_reads_runner_status_ledger_and_workspace(tmp_p
         reviewer.close()
 
 
+def test_runner_review_every_setting_overrides_spec_cadence(tmp_path):
+    from fake_providers import FakeChat
+
+    project = _project(tmp_path, "setting-cadence")
+    reviewer = FakeChat([{"content": '{"verdict":"continue","reason":"ok","advice":""}'}])
+    try:
+        _save_reviewer(reviewer)
+        session.save_setting("goal_review_every", 3)
+        d, _ = _runner_state(tmp_path, project, review={"every": 1, "allow_achieved": False,
+                                                        "stall_rounds": None})
+        for completed in (1, 2):
+            _status(project, rounds={"attempts_started": completed, "attempts_completed": completed,
+                                     "attempts_failed": 0})
+            assert goal.sync_runner(d, cost_usd=0.0)["action"] == "continue"
+        assert len(reviewer.requests) == 0
+        _status(project, rounds={"attempts_started": 3, "attempts_completed": 3, "attempts_failed": 0})
+        assert goal.sync_runner(d, cost_usd=0.0)["action"] == "continue"
+        assert len(reviewer.requests) == 1
+        assert goal.status(d)["last_review_round"] == 3
+    finally:
+        reviewer.close()
+
+
 def test_runner_reviewer_trigger_schedule_every_and_stall_rounds(tmp_path):
     from fake_providers import FakeChat
 

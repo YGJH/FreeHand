@@ -4,7 +4,8 @@ Two shapes share this module. Legacy `/goal TEXT` counts stops and asks a config
 whether it can say "goal achieved.". A spec-driven goal (`/goal --spec PATH`) freezes a contract and a brief,
 runs an out-of-band evaluator on every round, keeps a durable attempt ledger, and uses deterministic keep/discard
 selection, budgets and lifecycle controls. Its structured reviewer steers the next round by default after every
-round; `review.every` can space reviews out or `null` disables the periodic review."""
+round; `review.every` can space reviews out or `null` disables the periodic review. The Settings value
+`goal_review_every` overrides that cadence for every goal mode when set."""
 from __future__ import annotations
 
 import ast
@@ -33,6 +34,7 @@ KEEP_GOING = read_prompt("legacy_keep_going")
 ACHIEVED = read_prompt("legacy_achieved")
 REVIEW_EVERY = 3
 SPEC_REVIEW_EVERY = 1
+
 REVIEW_TIMEOUT_S = 90
 BRIEF_MAX = 12000
 ARTIFACT_COPY_LIMIT = 20 * 1024 * 1024
@@ -55,6 +57,20 @@ AUTO_FROZEN_PATH = "goal/frozen.json"
 
 REVIEW_PROMPT = read_prompt("reviewer_legacy")
 REVIEW_V2_PROMPT = read_prompt("reviewer_v2")
+
+
+def _review_every(settings: dict[str, Any] | None, state: dict[str, Any]) -> int | None:
+    """The periodic review cadence: the Settings value when set, else the goal's own setting."""
+    data = session.load_settings() if settings is None else settings
+    configured = data.get("goal_review_every")
+    if isinstance(configured, int) and not isinstance(configured, bool) and configured >= 1:
+        return configured
+    if state.get("version") == 2:
+        review = (state.get("spec") or {}).get("review") or {}
+        every = review.get("every", SPEC_REVIEW_EVERY)
+    else:
+        every = REVIEW_EVERY
+    return None if every is None else int(every)
 
 class GoalError(ValueError):
     """A malformed goal command or spec, reported to the person before any model call."""
@@ -1236,13 +1252,13 @@ def _inactive_decision(state: dict[str, Any], action: str) -> dict[str, Any]:
     return {"action": "none"}
 
 
-def _runner_review_trigger(state: dict[str, Any]) -> bool:
+def _runner_review_trigger(state: dict[str, Any], settings: dict[str, Any] | None = None) -> bool:
     review_spec = ((state.get("spec") or {}).get("review") or {})
     stops = int(state.get("stops") or 0)
     last_review_round = int(state.get("last_review_round") or 0)
     if last_review_round == stops:
         return False
-    every = review_spec.get("every", SPEC_REVIEW_EVERY)
+    every = _review_every(settings, state)
     if every and stops >= 1 and stops % int(every) == 0:
         return True
     stall_rounds = review_spec.get("stall_rounds")
@@ -1530,7 +1546,7 @@ def sync_runner(session_dir: Path, settings: dict[str, Any] | None = None,
                                   control=control)
         if kind == "warn":
             detail = (detail + "\n" + budget_message).strip() if detail else budget_message
-    if status and status_value in ("", "running") and _runner_review_trigger(state):
+    if status and status_value in ("", "running") and _runner_review_trigger(state, settings):
         # Persist progress before the reviewer call so callbacks and a slow review see the current round.
         write(session_dir, state)
         return _apply_runner_review(session_dir, state, status, settings, on_review, detail)
@@ -2344,17 +2360,14 @@ def _duration(seconds: float) -> str:
 
 
 def present(state: dict[str, Any] | None, *, cost_usd: float | None = None,
-            now: float | None = None) -> dict[str, Any] | None:
+            now: float | None = None, settings: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """The state plus the values the interfaces show: rounds, next review, cost since the goal began and elapsed."""
     if not state or not state.get("text"):
         return None
     out = dict(state)
     stops = int(state.get("stops") or 0)
     out["rounds"] = stops
-    every = REVIEW_EVERY
-    if state.get("version") == 2:
-        review = (state.get("spec") or {}).get("review") or {}
-        every = review.get("every", SPEC_REVIEW_EVERY)
+    every = _review_every(settings, state)
     out["next_review"] = None if state.get("achieved") or not every else int(every) - (stops % int(every))
     created = state.get("created")
     current = time.time() if now is None else now
@@ -2757,7 +2770,8 @@ def _advance_legacy(session_dir: Path, on_review: Callable[[], None] | None,
     if not save(state):
         return {"action": "none"}
     detail = ""
-    if state["stops"] % REVIEW_EVERY == 0:
+    every = _review_every(settings, state)
+    if every and state["stops"] % int(every) == 0:
         if on_review is not None:
             on_review()
         answer, detail = review(session_dir, str(state.get("text") or ""), settings)
@@ -2966,7 +2980,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             detail = message
 
     review_spec = spec.get("review") or {}
-    every = review_spec.get("every", SPEC_REVIEW_EVERY)
+    every = _review_every(settings, state)
     stall_rounds = review_spec.get("stall_rounds")
     trigger = bool(every and round_no % int(every) == 0)
     if (stall_rounds is not None

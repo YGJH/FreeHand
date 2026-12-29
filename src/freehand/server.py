@@ -630,6 +630,7 @@ class Hub:
                         for n, spec in mcp.servers(s).items()],
                 "skills": session.skills(cwd or auth.home(), project=cwd is not None and session.trust(cwd) is True),
                 "goal_reviewer": s.get("goal_reviewer"), "connection_options": self.connection_options(s),
+                "goal_review_every": s.get("goal_review_every"),
                 "goal_cost_reminder_usd": s.get("goal_cost_reminder_usd"),
                 "instructions": str(user) if user else None, "home": str(auth.home()), "version": __version__,
                 "paths": {"config": str(session.settings_path()), "sessions": str(session.sessions_dir())}}
@@ -1333,6 +1334,17 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, str(exc)) from None
             return {"directories": [str(p) for p in directories]}
         if parts == ["api", "settings"]:
+            if str(data.get("key")) == "goal_review_every":
+                value = data.get("value")
+                if value is None:
+                    kept = session.read_settings()
+                    kept.pop("goal_review_every", None)
+                    session.write_settings(kept)
+                else:
+                    if (isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 10000):
+                        raise ApiError(400, "Enter a whole number of rounds from 1 to 10000.")
+                    session.save_setting("goal_review_every", value)
+                return hub.settings(hub.location(data))
             if str(data.get("key")) == "goal_cost_reminder_usd":
                 value = data.get("value")
                 if value is None:

@@ -247,8 +247,55 @@ def test_goal_reviewer_is_chosen_in_settings_and_goal_is_disabled_when_unset(iso
         assert client.request("/api/settings", {"key": "goal_cost_reminder_usd", "value": True})[0] == 400
         assert client.request("/api/settings", {"key": "goal_cost_reminder_usd", "value": None})[0] == 200
         assert client.request("/api/settings")[1]["goal_cost_reminder_usd"] is None
+        status, shown = client.request("/api/settings", {"key": "goal_review_every", "value": 2})
+        assert status == 200 and shown["goal_review_every"] == 2
+        for bad in (0, -1, 1.5, True, "2"):
+            assert client.request("/api/settings", {"key": "goal_review_every", "value": bad})[0] == 400
+        assert client.request("/api/settings", {"key": "goal_review_every", "value": None})[0] == 200
+        assert client.request("/api/settings")[1]["goal_review_every"] is None
     finally:
         client.close()
+
+
+def test_goal_review_every_setting_controls_legacy_cadence_and_next_review(isolated_home, tmp_path):
+    reviewer = FakeChat([{"content": "keep going, don't give up."},
+                         {"content": "keep going, don't give up."}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "deepseek-v4-pro", "auth": "none"})
+        session.save_setting("goal_review_every", 2)
+        session_dir = tmp_path / "goal-session"
+        (session_dir / ".state").mkdir(parents=True)
+        goal.start(session_dir, "solve the task")
+        assert goal.advance(session_dir)["action"] == "continue"
+        assert len(reviewer.requests) == 0
+        assert goal.present(goal.status(session_dir))["next_review"] == 1
+        assert goal.advance(session_dir)["action"] == "continue"
+        assert len(reviewer.requests) == 1
+        state = goal.status(session_dir)
+        assert state["stops"] == 2 and state["reviews"] == 1
+        assert goal.present(state)["next_review"] == 2
+    finally:
+        reviewer.close()
+
+
+def test_goal_review_every_setting_overrides_spec_review_every(isolated_home, tmp_path):
+    reviewer = FakeChat([{"content": '{"verdict":"continue","reason":"ok","advice":""}'}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session.save_setting("goal_review_every", 2)
+        session_dir, _, _, _ = _start(tmp_path, name="cadence", changes={
+            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None}})
+        assert goal.advance(session_dir)["action"] == "continue"
+        assert len(reviewer.requests) == 0 and goal.status(session_dir)["reviews"] == 0
+        assert goal.advance(session_dir)["action"] == "continue"
+        assert len(reviewer.requests) == 1
+        state = goal.status(session_dir)
+        assert state["stops"] == 2 and state["reviews"] == 1 and state["last_review_round"] == 2
+        assert goal.present(state)["next_review"] == 2
+    finally:
+        reviewer.close()
 
 
 # ---- spec-driven goal loops ------------------------------------------------------------------------------------

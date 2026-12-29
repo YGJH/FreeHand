@@ -117,6 +117,13 @@
     "The agent that checks whether a /goal is achieved. Not set disables /goal mode.":
       "检查 /goal 是否达成的代理。未设置时禁用 /goal 模式。",
     "Goal reviewer saved": "目标审阅代理已保存", "Goal mode disabled": "目标模式已禁用",
+    "Goal review interval": "目标审阅间隔", "Goal review every N rounds": "每 N 轮目标审阅",
+    "Call the goal reviewer every N rounds. Leave blank for the goal's own cadence \
+(every round for spec goals, every 3 rounds for plain /goal).":
+      "每 N 轮调用一次目标审阅代理。留空则使用目标自身的节奏（spec 目标每轮，普通 /goal 每 3 轮）。",
+    "Goal review interval saved": "目标审阅间隔已保存",
+    "Goal review interval cleared": "目标审阅间隔已清除",
+    "Enter a whole number of rounds from 1 to 10000.": "请输入 1 到 10000 之间的整数轮数。",
     "Goal score": "目标分数", "Goal score by round": "每轮目标分数",
     "Waiting for the evaluator setup.": "等待评估器设置完成。",
     "No evaluated rounds yet.": "还没有评估轮次。",

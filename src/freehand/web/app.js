@@ -7133,6 +7133,31 @@ async function openSettings(tab = null, adding = null) {
         goalControls.append(reviewSelect, reviewModel, goalSave);
         pane.append(card("Goal reviewer",
           "The agent that checks whether a /goal is achieved. Not set disables /goal mode.", goalControls));
+        const reviewEveryInput = el("input");
+        reviewEveryInput.type = "number";
+        reviewEveryInput.min = "1";
+        reviewEveryInput.step = "1";
+        reviewEveryInput.value = data.goal_review_every ?? "";
+        reviewEveryInput.placeholder = "e.g. 2";
+        reviewEveryInput.setAttribute("aria-label", "Goal review every N rounds");
+        const reviewEverySave = el("button", "btn", "Save");
+        reviewEverySave.type = "button";
+        reviewEverySave.addEventListener("click", guard(async () => {
+          const raw = reviewEveryInput.value.trim();
+          const value = raw === "" ? null : Number(raw);
+          if (raw !== "" && (!Number.isInteger(value) || value < 1 || value > 10000)) {
+            toast("Enter a whole number of rounds from 1 to 10000.");
+            return;
+          }
+          if (await set("goal_review_every", value)) {
+            toast(raw === "" ? "Goal review interval cleared" : "Goal review interval saved");
+          }
+        }));
+        const reviewEveryControls = el("div", "goal-reviewer-controls");
+        reviewEveryControls.append(reviewEveryInput, reviewEverySave);
+        pane.append(card("Goal review interval",
+          "Call the goal reviewer every N rounds. Leave blank for the goal's own cadence "
+          + "(every round for spec goals, every 3 rounds for plain /goal).", reviewEveryControls));
         const reminderInput = el("input");
         reminderInput.type = "number";
         reminderInput.min = "0";
