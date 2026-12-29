@@ -4736,6 +4736,7 @@ async function openSession(id, carry = false, onOpen) {
       if (ev.type === "sse_limit") {
         stream.close();
         pollStream(id, stream);
+        ready();
         return;
       }
       if (typeof notice === "function" && view.reconnecting) { view.reconnecting = false; notice(""); }
