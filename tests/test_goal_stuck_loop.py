@@ -142,9 +142,10 @@ def test_terminal_spec_goal_stuck_loop_steers_and_stops_at_max_rounds(isolated_h
         assert state["active"] is False and state["stopped_reason"] == "max_rounds"
         assert state["stops"] == 3 and state["no_progress_rounds"] == 3
         assert len(main.requests) == 3 and len(reviewer.requests) == 1
-        users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
-                 if i.get("role") == "user"]
-        continuations = users[1:]
+        users = [e.get("text", "") for e in map(json.loads, (d / "log" / "journal.jsonl")
+                                                  .read_text(encoding="utf-8").splitlines())
+                 if e.get("kind") == "user"]
+        continuations = [text for text in users if text.startswith("Goal round")]
         assert len(continuations) == 2
         for cont in continuations:
             assert cont != goal.KEEP_GOING
@@ -183,10 +184,10 @@ def test_load_spec_stall_rounds_defaults_and_explicit_values(isolated_home, tmp_
             spec["review"] = review
         return goal.load_spec(_write_spec(project, spec), project)
 
-    assert load()["review"] == {"every": 1, "allow_achieved": True, "stall_rounds": 2}
-    assert load({})["review"] == {"every": 1, "allow_achieved": True, "stall_rounds": 2}
+    assert load()["review"] == {"every": 2, "allow_achieved": True, "stall_rounds": 2}
+    assert load({})["review"] == {"every": 2, "allow_achieved": True, "stall_rounds": 2}
     disabled = load({"stall_rounds": None})
-    assert disabled["review"]["stall_rounds"] is None and disabled["review"]["every"] == 1
+    assert disabled["review"]["stall_rounds"] is None and disabled["review"]["every"] == 2
     explicit = load({"every": None, "stall_rounds": 3})
     assert explicit["review"] == {"every": None, "allow_achieved": True, "stall_rounds": 3}
     for bad in ("2", 0, -1, True):

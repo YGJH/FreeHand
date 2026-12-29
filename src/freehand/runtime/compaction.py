@@ -13,6 +13,11 @@ from typing import Any
 
 DEFAULTS = {"enabled": False, "threshold_tokens": None, "reserve_tokens": 16384, "keep_recent_tokens": 20000}
 GOAL_DEFAULTS = {"enabled": True, "threshold_tokens": 150000}
+DEFAULT_TOOL_OUTPUT_MAX_CHARS = 8192
+GOAL_TOOL_OUTPUT_MAX_CHARS = 2048
+GOAL_PRUNE_TRIGGER_TOKENS = 32000
+GOAL_PRUNE_KEEP_TOKENS = 8000
+PRUNED_OUTPUT = "[earlier tool output pruned to save context: {chars} characters omitted]"
 GOAL_PROMPT_MARKER = "Goal mode: follow the current goal"
 PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
 SUFFIX = "\n</summary>"
@@ -38,19 +43,28 @@ SPLIT_FORMAT = ("Summarize the beginning of this user task so the retained later
 
 
 def apply_goal_default(cfg: dict[str, Any], goal_mode: bool) -> bool:
-    """Rolling compaction is on for goal sessions unless the config sets compaction explicitly."""
+    """Goal sessions get shorter tool outputs and rolling compaction unless the config sets them explicitly."""
     goal = {**DEFAULTS, **GOAL_DEFAULTS}
+    changed = False
     current = cfg.get("compaction")
     if goal_mode:
         if current is None or current == DEFAULTS:
             if current != goal:
                 cfg["compaction"] = goal
-                return True
-        return False
-    if current == goal:
-        cfg["compaction"] = dict(DEFAULTS)
-        return True
-    return False
+                changed = True
+        current_tool = cfg.get("tool_output_max_chars")
+        if current_tool is None or current_tool == DEFAULT_TOOL_OUTPUT_MAX_CHARS:
+            if current_tool != GOAL_TOOL_OUTPUT_MAX_CHARS:
+                cfg["tool_output_max_chars"] = GOAL_TOOL_OUTPUT_MAX_CHARS
+                changed = True
+    else:
+        if current == goal:
+            cfg["compaction"] = dict(DEFAULTS)
+            changed = True
+        if cfg.get("tool_output_max_chars") == GOAL_TOOL_OUTPUT_MAX_CHARS:
+            cfg["tool_output_max_chars"] = DEFAULT_TOOL_OUTPUT_MAX_CHARS
+            changed = True
+    return changed
 
 
 class SummaryRequest:
@@ -148,6 +162,49 @@ def text(content: Any) -> str:
         return ""
     return "".join(str(p.get("text") or "") for p in content if isinstance(p, dict)
                    and p.get("type") in ("text", "input_text", "output_text"))
+
+
+def _tool_output_entries(items: list[dict[str, Any]]) -> list[tuple[Any, Any, Any]]:
+    entries: list[tuple[Any, Any, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "function_call_output":
+            entries.append((item, "output", item.get("output")))
+        elif item.get("role") == "tool":
+            entries.append((item, "content", item.get("content")))
+        elif item.get("role") == "user" and isinstance(item.get("content"), list):
+            for block in item["content"]:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    entries.append((block, "content", block.get("content")))
+    return entries
+
+
+def prune_tool_outputs(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, int]:
+    """Replace older tool outputs with a short placeholder; keep the newest output and recent ones in budget."""
+    entries = _tool_output_entries(items)
+    if not entries:
+        return {"pruned": 0, "chars_saved": 0}
+    budget = max(1, int(keep_tokens)) * 4
+    kept_chars = 0
+    pruned = 0
+    saved = 0
+    for index in range(len(entries) - 1, -1, -1):
+        container, key, content = entries[index]
+        raw = text(content)
+        if not raw or raw.startswith(PRUNED_OUTPUT.split("{", 1)[0]):
+            continue
+        size = len(raw)
+        if index == len(entries) - 1 or kept_chars + size <= budget:
+            kept_chars += size
+            continue
+        marker = PRUNED_OUTPUT.format(chars=size)
+        if len(marker) >= size:
+            continue
+        container[key] = marker
+        pruned += 1
+        saved += size - len(marker)
+    return {"pruned": pruned, "chars_saved": saved}
 
 
 def estimate(value: Any) -> int:

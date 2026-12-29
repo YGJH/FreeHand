@@ -664,6 +664,58 @@ def test_zero_budget_prevents_even_the_first_summary(tmp_path):
         server.close()
 
 
+def test_prune_tool_outputs_keeps_latest_and_shortens_older_results_for_each_provider():
+    big = "x" * 20000
+    for items in (
+        [{"type": "function_call_output", "call_id": "c1", "output": "old " + big},
+         {"type": "function_call_output", "call_id": "c2", "output": "recent " + big},
+         {"type": "function_call_output", "call_id": "c3", "output": "latest " + big}],
+        [{"role": "tool", "tool_call_id": "c1", "content": "old " + big},
+         {"role": "tool", "tool_call_id": "c2", "content": "recent " + big},
+         {"role": "tool", "tool_call_id": "c3", "content": "latest " + big}],
+        [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "old " + big}]},
+         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c2", "content": "recent " + big}]},
+         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c3", "content": "latest " + big}]}],
+    ):
+        result = c.prune_tool_outputs(items, keep_tokens=100)
+        assert result["pruned"] == 2 and result["chars_saved"] > 30000
+        texts = [c.text(item.get("output") if item.get("type") == "function_call_output"
+                        else item.get("content") if item.get("role") == "tool" else item["content"][0]["content"])
+                 for item in items]
+        assert texts[0].startswith("[earlier tool output pruned") and texts[1].startswith(
+            "[earlier tool output pruned")
+        assert "latest " in texts[2]
+        assert c.prune_tool_outputs(items, keep_tokens=100) == {"pruned": 0, "chars_saved": 0}
+
+
+def test_goal_mode_prunes_old_tool_outputs_before_compaction(tmp_path):
+    srv = FakeResponses([[say("finished")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        (h / "prompt.md").write_text("Goal mode: follow the current goal.\n", encoding="utf-8")
+        mod = load_runtime(h)
+        a = mod.Agent(h)
+        a.start()
+        a.provider = mod._providers.get(providers.RESPONSES)
+        a.credentials = lambda force_refresh=False: ("test-key", "api_key")
+        a.items = [user("go")]
+        for i in range(40):
+            a.items.append({"type": "function_call", "id": f"fc{i}", "call_id": f"c{i}", "name": "bash",
+                            "arguments": "{}"})
+            a.items.append({"type": "function_call_output", "call_id": f"c{i}", "output": "x" * 4000})
+        a.save_transcript()
+        a.save_meta()
+        assert a.run_turn(interactive=False) == ("done", "finished")
+        outputs = [item["output"] for item in a.items if item.get("type") == "function_call_output"]
+        assert any(out.startswith("[earlier tool output pruned") for out in outputs)
+        assert sum(1 for out in outputs if len(out) == 4000) <= 8
+        events = [json.loads(line) for line in (a.log_dir / "journal.jsonl").read_text().splitlines()]
+        assert any(e.get("kind") == "tool_outputs_pruned" for e in events)
+        assert not any(e.get("purpose") == "compaction" for e in events)
+    finally:
+        srv.close()
+
+
 def test_apply_goal_default_enables_and_restores_compaction():
     cfg: dict = {"compaction": dict(c.DEFAULTS)}
     assert c.apply_goal_default(cfg, True) is True
@@ -671,9 +723,16 @@ def test_apply_goal_default_enables_and_restores_compaction():
     assert c.apply_goal_default(cfg, True) is False
     assert c.apply_goal_default(cfg, False) is True
     assert cfg["compaction"] == c.DEFAULTS
-    explicit = {"compaction": {"enabled": False, "threshold_tokens": 5000}}
+    explicit = {"compaction": {"enabled": False, "threshold_tokens": 5000},
+                "tool_output_max_chars": 4096}
     assert c.apply_goal_default(explicit, True) is False
-    assert explicit["compaction"] == {"enabled": False, "threshold_tokens": 5000}
+    assert explicit == {"compaction": {"enabled": False, "threshold_tokens": 5000},
+                        "tool_output_max_chars": 4096}
+    defaulted = {"compaction": {"enabled": False, "threshold_tokens": 5000}}
+    assert c.apply_goal_default(defaulted, True) is True
+    assert defaulted["tool_output_max_chars"] == c.GOAL_TOOL_OUTPUT_MAX_CHARS
+    assert c.apply_goal_default(defaulted, False) is True
+    assert defaulted["tool_output_max_chars"] == c.DEFAULT_TOOL_OUTPUT_MAX_CHARS
 
 
 def test_manual_compaction_runs_when_automatic_compaction_is_off(tmp_path):

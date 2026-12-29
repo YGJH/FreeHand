@@ -886,6 +886,8 @@ class Controller:
             try:
                 message = (goal.setup_prompt(state_raw) if state_raw.get("mode") == "setup"
                            else goal.continuation(state_raw))
+                if goal.fresh_round_context(self.dir):
+                    self.agent.reset_context()
                 result = self.send(message, [], mode="steer")
             except Exception:
                 goal.pause(self.dir, reason="turn_failed")
@@ -1017,7 +1019,11 @@ class Controller:
         finished = False
         try:
             message: str | None = text
+            fresh = False
             while message:
+                if fresh and goal.fresh_round_context(self.dir):
+                    self.agent.reset_context()
+                fresh = False
                 if not self.turn(message, images, goal_round=goal.round_boundary_active(self.dir)):
                     state_raw = goal.status(self.dir)
                     if state_raw and state_raw.get("active"):
@@ -1091,6 +1097,7 @@ class Controller:
                         # Rounds change the goal chip (round, best, cost); tell the page before the next turn.
                         self.emit({"type": "goal", "status": "continue", "state": self.state()})
                     message, images = decision["message"], []
+                    fresh = True
                     self.emit({"type": "user", "text": message, "images": 0, "n": self.asked_count()})
                     continue
                 finished = True

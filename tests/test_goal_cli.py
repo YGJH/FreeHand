@@ -124,9 +124,14 @@ def test_goal_run_json_end_to_end_hits_target_and_continues_on_same_session(isol
         assert len(main.requests) == 2
         items = json.loads((d / "transcript.json").read_text())["items"]
         users = [i["content"][0]["text"] for i in items if i.get("role") == "user"]
-        assert "reach five" in users[0] and "Baseline: metric 1.0" in users[0]
-        assert "Goal round 2" in users[1]
-        assert "Goal: reach five" in users[0]
+        assert len(users) == 1 and "Goal round 2" in users[0]
+        journal_users = [e.get("text", "") for e in map(json.loads, (d / "log" / "journal.jsonl")
+                                                        .read_text(encoding="utf-8").splitlines())
+                         if e.get("kind") == "user"]
+        assert any("Goal: reach five" in row and "Baseline: metric 1.0" in row for row in journal_users)
+        events = [json.loads(line) for line in
+                  (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert any(e.get("kind") == "goal_context_reset" for e in events)
     finally:
         main.close()
 

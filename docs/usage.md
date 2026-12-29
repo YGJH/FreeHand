@@ -125,14 +125,16 @@ terminal shows them with `/goal`. A `goal_cost_reminder_usd` setting gives a one
 passes that amount, without stopping the goal. The reviewer also receives read-only workspace evidence: file list,
 git status/diff summary, and recent command exit codes and output.
 Goal sessions also enable rolling context compaction by default (`threshold_tokens: 150000`) unless the session's
-config sets `compaction` explicitly. Goal sessions and runner workers use the shorter goal system prompt in
-`src/freehand/goal_prompts/system.md`;
-normal sessions keep `src/freehand/prompt.md`.
-While a goal loop is active, a round ends normally after 100 tool calls or 1,800 seconds of one turn
+config sets `compaction` explicitly. Before summarizing, goal mode prunes older tool outputs to short placeholders
+while keeping recent results (`tool_output_max_chars` defaults to 2048 in goal mode). Goal sessions and runner workers
+use the shorter goal system prompt in `src/freehand/goal_prompts/system.md`;
+normal sessions keep `src/freehand/prompt.md`. Spec goal rounds start from a fresh transcript; the durable goal
+state and journal carry continuity between rounds.
+While a goal loop is active, a round ends normally after 30 tool calls or 600 seconds of one turn
 (`goal_round_tool_calls` and `goal_round_seconds` in the session's `config.json`), so the evaluator and reviewer run
 periodically even while the model keeps issuing tool calls. These are soft thresholds checked after a complete tool
 batch; a running background command defers the boundary, and paused goals, setup, runner mode and ordinary sessions
-are unaffected. Set either key to `0` (or `null` in the config file) to disable it.
+are unaffected. Set either key to `0` to disable it.
 
 **Spec-driven goal loops.** `/goal --spec PATH` starts a round-based loop from a JSON spec (version 2); it does not
 need a configured goal reviewer because an out-of-band evaluator decides every round. The spec contains the
@@ -182,7 +184,7 @@ and each round records `attempts/NNN/record.json`, an artifact copy when small e
 otherwise it is discarded, and invalid runs are counted as no progress. When `target` is reached the optional
 `final` gate runs once; otherwise the goal is achieved by the deterministic check. Budget limits stop or pause the
 loop. The reviewer (if configured) returns structured JSON advice (`continue`, `steer`, `stalled`,
-`needs_human`, `achieved`) and steers the next round; `review.every` defaults to `1`, so every round gets a
+`needs_human`, `achieved`) and steers the next round; `review.every` defaults to `2`, so every second round gets a
 review, and `null` disables periodic reviews while `stall_rounds` can still trigger one. `/goal` shows the verified
 best and last metric, `/goal pause` and
 `/goal resume` pause and continue from the ledger, `/goal done` marks the goal achieved, `/goal final` runs the
@@ -291,7 +293,7 @@ PID (and process group on POSIX) to `pid_file`. The runner writes progress to `s
 reads `pause` and `stop` from the control file. Headless `freehand goal run` and `resume` supervise the runner,
 polling every `poll_s` seconds, pausing when the heartbeat is older than `stale_s`, applying budgets, and ending
 on `achieved`, `paused`, `stopped`, `needs_human` or `error`. The configured goal reviewer also reviews runner
-progress on the spec's `review` schedule (`every` completed rounds, default `1`, or `stall_rounds` no-progress
+progress on the spec's `review` schedule (`every` completed rounds, default `2`, or `stall_rounds` no-progress
 rounds); its
 advice is appended to the control file's `advice` list as `[round N] ...` (newest last, last 4 kept), and reviewer
 cost is included in goal spend. A reviewer `achieved` verdict stops the goal when `review.allow_achieved` is true

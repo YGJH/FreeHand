@@ -209,14 +209,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "bash_timeout_s": 120,
     "cache_keepalive_s": 240,
     "cache_keepalive_max": None,
-    "tool_output_max_chars": 8192,
+    "tool_output_max_chars": _compaction.DEFAULT_TOOL_OUTPUT_MAX_CHARS,
     "tool_output_max_line_chars": 500,
     "shell_output_max_chars": 40000,
     "image_max_bytes": 4000000,
     "status_line": True,
     "max_turns": 1000,
-    "goal_round_tool_calls": 100,
-    "goal_round_seconds": 1800,
+    "goal_round_tool_calls": 30,
+    "goal_round_seconds": 600,
     "max_cost_usd": None,
     "pricing_per_token": None,
     "context_window": None,
@@ -266,9 +266,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "status_line": "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn",
         "max_turns": "maximum loop iterations per run or user message; null = unlimited",
         "goal_round_tool_calls": "goal mode: end the turn normally after this many tool calls so the goal loop can "
-                                 "evaluate the artifact and record a round; null or 0 = no tool-call boundary",
+                                 "evaluate the artifact and record a round; 0 disables the boundary",
         "goal_round_seconds": "goal mode: end the turn normally after this many seconds so the goal loop can "
-                              "evaluate the artifact and record a round; null or 0 = no time boundary",
+                              "evaluate the artifact and record a round; 0 disables the boundary",
         "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
         "pricing_per_token": "USD per token used for the cost shown to you: input, cached_input, output and optionally "
                              "cache_write (default: the input rate); null = the built-in price of the model (a gateway "
@@ -1601,6 +1601,44 @@ class Agent:
         self.journal(kind, **fields)
         self.observe(kind, **fields)
 
+    def prune_goal_context(self) -> bool:
+        """Replace older tool outputs in goal mode with placeholders before considering an LLM summary."""
+        if _compaction.GOAL_PROMPT_MARKER not in self.prompt:
+            return False
+        if _compaction.context_tokens(self) < _compaction.GOAL_PRUNE_TRIGGER_TOKENS:
+            return False
+        result = _compaction.prune_tool_outputs(self.items, _compaction.GOAL_PRUNE_KEEP_TOKENS)
+        if not result["pruned"]:
+            return False
+        self.meta.pop("compaction_usage", None)
+        self.request_ends = []
+        self.context_est = _compaction.context_tokens(self)
+        self.journal("tool_outputs_pruned", pruned=result["pruned"], chars_saved=result["chars_saved"],
+                     estimated_tokens_after=self.context_est)
+        self.save_transcript()
+        self.save_meta()
+        return True
+
+    def reset_context(self) -> bool:
+        """Drop the conversation history between goal rounds while keeping the session's journal and state."""
+        with self._session_lock():
+            self.sync()
+            self.load_transcript_if_edited(when="between turns")
+            dropped = len(self.items)
+            if not dropped:
+                return False
+            self.items = []
+            self.request_ends = []
+            self.edited_pending = False
+            self._edit_tail.clear()
+            self.context_est = None
+            self.meta.pop("compaction_usage", None)
+            self.meta["last_context_tokens"] = 0
+            self.save_transcript()
+            self.save_meta()
+            self.journal("goal_context_reset", items=dropped)
+            return True
+
     def compact_context(self, *, force: bool = False, reason: str | None = None) -> bool:
         opts = _compaction.settings(self.cfg)
         before = _compaction.context_tokens(self)
@@ -2193,6 +2231,10 @@ class Agent:
         elapsed = time.monotonic() - start
         limit_calls = self.cfg.get("goal_round_tool_calls")
         limit_s = self.cfg.get("goal_round_seconds")
+        if limit_calls is None:
+            limit_calls = DEFAULT_CONFIG["goal_round_tool_calls"]
+        if limit_s is None:
+            limit_s = DEFAULT_CONFIG["goal_round_seconds"]
         if (type(limit_calls) is int and limit_calls > 0 and calls >= limit_calls):
             return "tool_calls", calls, round(elapsed, 1)
         if (isinstance(limit_s, (int, float)) and not isinstance(limit_s, bool)
@@ -2249,6 +2291,7 @@ class Agent:
             m["turn"] += 1
             if rollback is None:
                 # The last accepted file can predate queued input or an unverified edit. Compaction replaces the list.
+                self.prune_goal_context()
                 before = self.items, self.edited_pending
                 if self.compact_context():
                     rollback = before

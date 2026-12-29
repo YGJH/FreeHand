@@ -98,13 +98,16 @@ def test_goal_mode_enables_rolling_compaction_unless_configured(isolated_home, t
     session.set_goal_prompt(normal, True)
     cfg = json.loads((normal / "config.json").read_text())
     assert cfg["compaction"]["enabled"] is True and cfg["compaction"]["threshold_tokens"] == 150000
+    assert cfg["tool_output_max_chars"] == 2048
     session.set_goal_prompt(normal, False)
     cfg = json.loads((normal / "config.json").read_text())
     assert cfg["compaction"]["enabled"] is False and cfg["compaction"]["threshold_tokens"] is None
+    assert cfg["tool_output_max_chars"] == 8192
 
     goal_session = session.create(project, interactive=False, prompt_mode="goal")
     cfg = json.loads((goal_session / "config.json").read_text())
     assert cfg["compaction"]["enabled"] is True and cfg["compaction"]["threshold_tokens"] == 150000
+    assert cfg["tool_output_max_chars"] == 2048
 
     session.save_setting("compaction", {"enabled": False, "threshold_tokens": 50000})
     explicit = session.create(project, interactive=False, prompt_mode="goal")

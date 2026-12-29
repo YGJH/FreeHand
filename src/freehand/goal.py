@@ -3,7 +3,7 @@
 Two shapes share this module. Legacy `/goal TEXT` counts stops and asks a configured reviewer every third stop
 whether it can say "goal achieved.". A spec-driven goal (`/goal --spec PATH`) freezes a contract and a brief,
 runs an out-of-band evaluator on every round, keeps a durable attempt ledger, and uses deterministic keep/discard
-selection, budgets and lifecycle controls. Its structured reviewer steers the next round by default after every
+selection, budgets and lifecycle controls. Its structured reviewer steers the next round by default every second
 round; `review.every` can space reviews out or `null` disables the periodic review. The Settings value
 `goal_review_every` overrides that cadence for every goal mode when set."""
 from __future__ import annotations
@@ -33,7 +33,7 @@ from freehand.runtime.compaction import SummaryRequest
 KEEP_GOING = read_prompt("legacy_keep_going")
 ACHIEVED = read_prompt("legacy_achieved")
 REVIEW_EVERY = 3
-SPEC_REVIEW_EVERY = 1
+SPEC_REVIEW_EVERY = 2
 
 REVIEW_TIMEOUT_S = 90
 BRIEF_MAX = 12000
@@ -71,6 +71,7 @@ def _review_every(settings: dict[str, Any] | None, state: dict[str, Any]) -> int
     else:
         every = REVIEW_EVERY
     return None if every is None else int(every)
+
 
 class GoalError(ValueError):
     """A malformed goal command or spec, reported to the person before any model call."""
@@ -3108,6 +3109,13 @@ def round_boundary_active(session_dir: Path) -> bool:
     Setup and runner modes are excluded: setup must finish explicitly and the runner does not drive agent turns."""
     state = read(session_dir)
     return bool(state and state.get("active") and state.get("mode") not in ("setup", "runner"))
+
+
+def fresh_round_context(session_dir: Path) -> bool:
+    """Spec goal rounds start from a fresh transcript; durable state and the journal carry continuity."""
+    state = read(session_dir)
+    return bool(state and state.get("version") == 2 and state.get("active")
+                and state.get("mode") not in ("setup", "runner"))
 
 
 def advance(session_dir: Path, on_review: Callable[[], None] | None = None,

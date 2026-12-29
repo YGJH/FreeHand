@@ -212,8 +212,8 @@ def test_goal_round_boundary_active_excludes_setup_paused_and_runner(isolated_ho
 
 def test_goal_round_defaults_and_validation(isolated_home, tmp_path):
     mod = load_runtime(tmp_path / "s")
-    assert mod.DEFAULT_CONFIG["goal_round_tool_calls"] == 100
-    assert mod.DEFAULT_CONFIG["goal_round_seconds"] == 1800
+    assert mod.DEFAULT_CONFIG["goal_round_tool_calls"] == 30
+    assert mod.DEFAULT_CONFIG["goal_round_seconds"] == 600
 
     for bad in ({"goal_round_tool_calls": -1}, {"goal_round_tool_calls": 1.5}, {"goal_round_tool_calls": True},
                 {"goal_round_seconds": -1}, {"goal_round_seconds": True}):
@@ -227,6 +227,24 @@ def test_goal_round_defaults_and_validation(isolated_home, tmp_path):
         session.read_settings()
     session.settings_path().write_text('{"goal_round_tool_calls": 0, "goal_round_seconds": 0}', encoding="utf-8")
     assert session.read_settings()["goal_round_tool_calls"] == 0
+
+
+def test_goal_round_none_uses_defaults_instead_of_disabling(tmp_path, monkeypatch):
+    srv = FakeResponses([
+        [call("bash", 1, command="true")],
+        [say("finished")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url, goal_round_tool_calls=None, goal_round_seconds=None)
+        mod = load_runtime(h)
+        monkeypatch.setitem(mod.DEFAULT_CONFIG, "goal_round_tool_calls", 1)
+        agent = mod.Agent(h)
+        agent.start()
+        assert agent.submit("go", interactive=False, goal_round=True) == ("replied", "")
+        boundary = [e for e in _journal(h) if e["kind"] == "goal_round_boundary"]
+        assert boundary and boundary[-1]["reason"] == "tool_calls"
+    finally:
+        srv.close()
 
 
 def test_terminal_spec_goal_forces_rounds_while_tool_calls_continue(isolated_home, tmp_path):

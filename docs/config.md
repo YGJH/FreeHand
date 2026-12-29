@@ -47,10 +47,11 @@ replaced by defaults and never written over.
 | `stream_idle_timeout_ms` | milliseconds | `300000` | timeout waiting for response data; a connection that sends only keep-alives gets four times as long |
 | `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
 | `gateway` | an object | none | one service for several model families: see [gateway.md](gateway.md) |
-| `goal_reviewer` | object | none | goal reviewer and steering model: saved connection id + model; steers spec goals every round by default; unset disables legacy `/goal` |
+| `goal_reviewer` | object | none | goal reviewer and steering model: saved connection id + model; steers spec goals every second round by default; unset disables legacy `/goal` |
+| `goal_review_every` | positive integer or `null` | none | review every N rounds; unset uses the goal's own schedule (`review.every`, default 2 for specs; 3 for legacy `/goal`) |
 | `goal_cost_reminder_usd` | number or `null` | none | one-time notice when a goal's cost reaches this USD amount |
-| `goal_round_tool_calls` | non-negative integer or `null` | `100` | active goal loop: end the round normally after this many tool calls so the evaluator runs; `0` or `null` disables it |
-| `goal_round_seconds` | non-negative number or `null` | `1800` | active goal loop: end the round normally after this many seconds for the same reason; `0` or `null` disables it |
+| `goal_round_tool_calls` | non-negative integer or `null` | `30` | active goal loop: end the round normally after this many tool calls so the evaluator runs; `0` disables it; `null` uses the default |
+| `goal_round_seconds` | non-negative number or `null` | `600` | active goal loop: end the round normally after this many seconds for the same reason; `0` disables it; `null` uses the default |
 | `mcp_servers` | `{"<name>": {...}}` | none | MCP servers, written by `freehand mcp add`: see [MCP servers](usage.md#mcp-servers) |
 
 `model`, `api_base`, `api_key_env`, `auth`, `request_extra` and `service_tier` belong to the `provider` in the same
@@ -300,7 +301,8 @@ exception is a last-resort fallback, described below, for a context that would n
 
 Goal sessions (`/goal`, `freehand goal run` and goal runner workers) enable rolling compaction by default
 with `threshold_tokens: 150000` unless their config sets `compaction` explicitly; leaving goal mode restores the
-normal default.
+normal default. Before an automatic summary, goal mode prunes older tool outputs to short placeholders while keeping
+recent results (`tool_output_max_chars` defaults to 2048 in goal mode instead of 8192).
 To opt into rolling automatic summaries, use **Settings → Context** in the browser or desktop app, or add this
 object to `~/.freehand/config.json` for new sessions:
 
@@ -450,7 +452,7 @@ created. Its keys, with one line each, are under `_doc` in `DEFAULT_CONFIG`
 `pricing_per_token`, `context_window`, `tool_output_max_chars`, `tool_output_max_line_chars`,
 `shell_output_max_chars` and `writable_roots`. Edit it between runs to change one session only.
 
-Tool results are capped at `tool_output_max_chars` characters (default 8192) after every line longer than
+Tool results are capped at `tool_output_max_chars` characters (default 8192, or 2048 in goal mode) after every line longer than
 `tool_output_max_line_chars` (default 500) is shortened in the middle. The full output stays under the session's
 `log/outputs/`, named in the truncation note. Set either key to `0` to turn that limit off. Your own `!command`
 output uses `shell_output_max_chars` (default 40000) instead of the tool cap.
@@ -459,13 +461,13 @@ output uses `shell_output_max_chars` (default 40000) instead of the tool cap.
 (default `1000`) get a fresh budget on each resume; interactive sessions default to `null` (no cap). Session turn
 numbers and usage totals remain cumulative. `max_cost_usd` still limits the total cost of the session.
 
-While a goal loop is active and not paused, in setup or in runner mode, `goal_round_tool_calls` (default `100`)
-and `goal_round_seconds` (default `1800`) end the current round normally once either soft threshold is crossed
+While a goal loop is active and not paused, in setup or in runner mode, `goal_round_tool_calls` (default `30`)
+and `goal_round_seconds` (default `600`) end the current round normally once either soft threshold is crossed
 after a complete tool batch, so the goal loop evaluates the artifact, records a round, applies budgets and
 reviews, and starts the next round with its continuation. The boundary is deferred while a background command
 is running and when `max_turns` or `max_cost_usd` is already reached (the hard stop wins). The session's
-`max_turns` alone does not help, because reaching it stops the goal instead. Set either key to `0` (or `null` in
-a config file) to disable that boundary; clearing it in Settings removes the override and restores the default.
+`max_turns` alone does not help, because reaching it stops the goal instead. Set either key to `0` to disable that
+boundary; `null` or clearing it in Settings restores the default.
 
 ## Environment variables
 

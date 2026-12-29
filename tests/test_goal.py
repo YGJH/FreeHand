@@ -1387,9 +1387,12 @@ def test_terminal_goal_spec_end_to_end_baseline_rounds_target_and_invalid_spec(i
         assert len(main.requests) == 2
         users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
                  if i.get("role") == "user"]
-        assert "reach five" in users[0] and "Baseline: metric 1.0" in users[0]
-        assert users[1] != goal.KEEP_GOING
-        assert "Goal round 2" in users[1] and "Verified best: score=2.0" in users[1]
+        assert len(users) == 1 and "Goal round 2" in users[0] and "Verified best: score=2.0" in users[0]
+        journal_lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+        events = list(map(json.loads, journal_lines))
+        journal_users = [e.get("text", "") for e in events if e.get("kind") == "user"]
+        assert any("Baseline: metric 1.0" in row for row in journal_users)
+        assert any(e.get("kind") == "goal_context_reset" for e in events)
         assert len(_ledger(d)) == 3
         before = len(main.requests)
         app.handle("/goal --spec missing.json")
@@ -1490,6 +1493,10 @@ def test_web_goal_spec_end_to_end_target_pause_resume_off(isolated_home, tmp_pat
         state = client.request(at)[1]["state"]
         assert state["goal"]["achieved_by"] == "check" and state["goal"]["rounds"] == 2
         assert state["goal"]["best_metric"] == 5.0 and state["goal"]["last_metric"] == 5.0
+        web_dir = client.hub.controller(sid).dir
+        web_events = [json.loads(line) for line in
+                      (web_dir / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert any(e.get("kind") == "goal_context_reset" for e in web_events)
         assert int(counter.read_text()) == 3 and len(main.requests) == 2
         history = json.dumps(client.request(at)[1]["history"])
         assert "Goal round 2" in history and "Verified best: score=2.0" in history
@@ -1962,20 +1969,20 @@ def test_spec_reviews_and_steers_every_round_by_default(isolated_home, tmp_path)
         spec_path = _write_spec(project, spec)
         session_dir = tmp_path / "session"
         state = goal.start_spec(session_dir, spec_path, cwd=project)
-        assert state["spec"]["review"]["every"] == 1
+        assert state["spec"]["review"]["every"] == 2
         assert len(goal.REVIEW_V2_PROMPT) < 1200
         assert "steer" in goal.REVIEW_V2_PROMPT.lower()
 
         first = goal.advance(session_dir)
         assert first["action"] == "continue"
-        assert "Reviewer advice: Try approach A." in first["message"]
-        assert "Suggested direction:" not in first["message"]
+        assert "Suggested direction: Fallback direction B" in first["message"]
+        assert "Reviewer advice:" not in first["message"] and len(reviewer.requests) == 0
         second = goal.advance(session_dir)
         assert second["action"] == "continue"
-        assert "Reviewer advice: Try approach B." in second["message"]
-        assert len(reviewer.requests) == 2
+        assert "Reviewer advice: Try approach A." in second["message"]
+        assert len(reviewer.requests) == 1
         state = goal.status(session_dir)
-        assert state["reviews"] == 2 and state["last_review_round"] == 2
-        assert state["advice"] == {"round": 2, "text": "Try approach B."}
+        assert state["reviews"] == 1 and state["last_review_round"] == 2
+        assert state["advice"] == {"round": 2, "text": "Try approach A."}
     finally:
         reviewer.close()
