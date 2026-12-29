@@ -64,6 +64,8 @@ On macOS or Linux:
 curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 ```
 
+To install a local checkout on macOS or Linux, run `./install.sh` in its root. It installs the current directory.
+
 On macOS or Linux, you can also install from [PyPI](https://pypi.org/project/freehand-ai/) (Python 3.10+):
 
 ```bash

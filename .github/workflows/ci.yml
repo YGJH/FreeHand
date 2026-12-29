@@ -187,7 +187,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - if: runner.os == 'Linux'
         run: |
-          FREEHAND_INSTALL_SPEC="$PWD" sh install.sh
+          sh install.sh
           ~/.local/bin/freehand --version
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         if: runner.os == 'Windows'

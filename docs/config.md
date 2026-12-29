@@ -475,7 +475,7 @@ a config file) to disable that boundary; clearing it in Settings removes the ove
 | `FREEHAND_NO_UPDATE_CHECK` | set to `1`: no update check and no notice, whatever `update_check` says |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | API keys; any other name can be set with `api_key_env` |
 | `VISUAL`, `EDITOR` | the editor `/context` and Ctrl-G open |
-| `FREEHAND_INSTALL_SPEC` | for `install.sh`: what to install instead of the GitHub source, such as a local checkout |
+| `FREEHAND_INSTALL_SPEC` | for `install.sh`: what to install instead of the local checkout or GitHub source |
 
 An entry of `mcp_servers` is `{"command": "...", "args": [...], "env": {...}}` for a server started as a process,
 or `{"url": "...", "headers": {...}}` for one over HTTP. `${NAME}` in `env` and `headers` values is read from the

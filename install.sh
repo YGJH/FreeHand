@@ -3,11 +3,23 @@
 #
 #   curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 #
-# Freehand is built from its source on GitHub; it is not published on PyPI yet. FREEHAND_INSTALL_SPEC picks something
-# else to install, for example a local checkout. Run it again, or `freehand update`, to upgrade.
+# Freehand is built from its source on GitHub; it is not published on PyPI yet. Run this from a checkout and it
+# installs that checkout; FREEHAND_INSTALL_SPEC picks something else to install. Run it again, or `freehand update`,
+# to upgrade.
 set -eu
 
-spec="${FREEHAND_INSTALL_SPEC:-git+https://github.com/microsoft/FreeHand}"
+script_dir=""
+if [ -f "$0" ]; then
+    script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P)" || script_dir=""
+fi
+if [ -n "${FREEHAND_INSTALL_SPEC:-}" ]; then
+    spec="$FREEHAND_INSTALL_SPEC"
+elif [ -n "$script_dir" ] && [ -f "$script_dir/pyproject.toml" ] \
+    && grep -q '^name = "freehand-ai"' "$script_dir/pyproject.toml" 2>/dev/null; then
+    spec="$script_dir"
+else
+    spec="git+https://github.com/microsoft/FreeHand"
+fi
 caller_path="$PATH"     # the PATH of the shell that ran this, which is where `freehand` is typed next
 
 if ! command -v uv >/dev/null 2>&1; then
@@ -24,7 +36,12 @@ if ! command -v uv >/dev/null 2>&1; then
     export PATH
 fi
 
-uv tool install --upgrade --python 3.12 "$spec"     # warns, with the fix, if the command directory is not on PATH
+if [ -d "$spec" ]; then
+    # Rebuild a local checkout even when its version did not change, so the command runs the current files.
+    uv tool install --reinstall --python 3.12 "$spec"
+else
+    uv tool install --upgrade --python 3.12 "$spec"
+fi     # warns, with the fix, if the command directory is not on PATH
 
 bin_dir="$(uv tool dir --bin 2>/dev/null || echo "$HOME/.local/bin")"
 echo

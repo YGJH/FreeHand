@@ -157,7 +157,7 @@ def test_install_sh_says_how_to_reach_freehand_when_its_directory_is_not_on_path
 
 
 @pytest.mark.skipif(os.name == "nt", reason="install.sh is for macOS and Linux; Windows has install.ps1")
-def test_install_sh_builds_from_the_github_source_unless_told_otherwise(tmp_path):
+def test_install_sh_installs_its_checkout_or_the_github_source_when_piped(tmp_path):
     # Freehand is not on PyPI yet, so the one-line install must not ask uv for a package it cannot find there.
     import os
     import subprocess
@@ -167,14 +167,20 @@ def test_install_sh_builds_from_the_github_source_unless_told_otherwise(tmp_path
     uv = fake / "uv"
     uv.write_text(f'#!/bin/sh\necho "$@" >> "{log}"\n[ "$1 $2" = "tool dir" ] && echo "{tmp_path}"\nexit 0\n')
     uv.chmod(0o755)
-    script = Path(__file__).resolve().parents[1] / "install.sh"
+    root = Path(__file__).resolve().parents[1]
+    script = root / "install.sh"
     env = {k: v for k, v in os.environ.items() if k != "FREEHAND_INSTALL_SPEC"}
-    run = lambda **extra: subprocess.run(["/bin/sh", str(script)], capture_output=True, text=True, check=True,
-                                         env={**env, "PATH": f"{fake}:/usr/bin:/bin", **extra})
-    run()
+    env["PATH"] = f"{fake}:/usr/bin:/bin"
+    def run(*args, env_extra=None, **kwargs):
+        subprocess.run(args, capture_output=True, text=True, check=True,
+                       env={**env, **(env_extra or {})}, **kwargs)
+    run("sh", str(script))
+    assert f"tool install --reinstall --python 3.12 {root}" in log.read_text()
+    log.unlink()
+    run("sh", input=script.read_text(encoding="utf-8"))
     assert "tool install --upgrade --python 3.12 git+https://github.com/microsoft/FreeHand" in log.read_text()
     log.unlink()
-    run(FREEHAND_INSTALL_SPEC=str(tmp_path / "checkout"))
+    run("sh", str(script), env_extra={"FREEHAND_INSTALL_SPEC": str(tmp_path / "checkout")})
     assert f"tool install --upgrade --python 3.12 {tmp_path / 'checkout'}" in log.read_text()
 
 
