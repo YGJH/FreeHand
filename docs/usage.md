@@ -130,7 +130,7 @@ while keeping recent results (`tool_output_max_chars` defaults to 2048 in goal m
 use the shorter goal system prompt in `src/freehand/goal_prompts/system.md`;
 normal sessions keep `src/freehand/prompt.md`. Spec goal rounds start from a fresh transcript; the durable goal
 state and journal carry continuity between rounds.
-While a goal loop is active, a round ends normally after 30 tool calls or 600 seconds of one turn
+While a goal loop is active, a round ends normally after 100 tool calls or 1800 seconds of one turn
 (`goal_round_tool_calls` and `goal_round_seconds` in the session's `config.json`), so the evaluator and reviewer run
 periodically even while the model keeps issuing tool calls. These are soft thresholds checked after a complete tool
 batch; a running background command defers the boundary, and paused goals, setup, runner mode and ordinary sessions
