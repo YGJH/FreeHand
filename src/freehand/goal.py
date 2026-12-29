@@ -880,7 +880,98 @@ def _eval_summary(record: dict[str, Any]) -> dict[str, Any]:
             "error": record.get("error"), "decision": record.get("decision"),
             "best_improved": record.get("best_improved"), "delta": record.get("delta"),
             "fingerprint": record.get("fingerprint"), "duplicate_of": record.get("duplicate_of"),
-            "at": record.get("at")}
+            "elapsed_s": record.get("elapsed_s"), "at": record.get("at")}
+
+
+USAGE_KEYS = ("turn", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
+              "reasoning_tokens", "model_calls", "tool_calls", "bash_calls", "tool_batches",
+              "tool_output_chars", "model_latency_s", "elapsed_s", "cost_usd")
+
+
+def _session_usage(session_dir: Path) -> dict[str, Any]:
+    """The reviewer's factual record of work done: time, model/tool calls, tokens and cost so far."""
+    try:
+        meta = json.loads((session_dir / ".state" / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(meta, dict):
+        return {}
+    usage: dict[str, Any] = {}
+    for key in USAGE_KEYS:
+        value = meta.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            continue
+        usage[key] = round(float(value), 6) if isinstance(value, float) else int(value)
+    if "cost_usd" in usage:
+        usage["cost_known"] = meta.get("cost_known") is not False
+    return usage
+
+
+def _usage_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    if not after:
+        return {}
+    delta: dict[str, Any] = {}
+    for key, value in after.items():
+        if key == "cost_known":
+            delta[key] = value
+            continue
+        old = before.get(key) if isinstance(before, dict) else None
+        if isinstance(old, (int, float)) and not isinstance(old, bool):
+            change = value - old
+            delta[key] = round(change, 6) if isinstance(change, float) else int(change)
+        else:
+            delta[key] = value
+    return delta
+
+
+def _usage_text(usage: dict[str, Any]) -> str:
+    if not isinstance(usage, dict) or not usage:
+        return ""
+    parts: list[str] = []
+    if "input_tokens" in usage:
+        text = f"{int(usage['input_tokens']):,} input"
+        if usage.get("cached_tokens"):
+            text += f" ({int(usage['cached_tokens']):,} cached)"
+        if usage.get("cache_write_tokens"):
+            text += f" ({int(usage['cache_write_tokens']):,} cache write)"
+        parts.append(text)
+    if "output_tokens" in usage:
+        text = f"{int(usage['output_tokens']):,} output"
+        if usage.get("reasoning_tokens"):
+            text += f" ({int(usage['reasoning_tokens']):,} reasoning)"
+        parts.append(text)
+    if "model_calls" in usage:
+        parts.append(f"{int(usage['model_calls'])} model calls")
+    if "tool_calls" in usage:
+        text = f"{int(usage['tool_calls'])} tool calls"
+        if usage.get("bash_calls"):
+            text += f" ({int(usage['bash_calls'])} bash)"
+        parts.append(text)
+    if "model_latency_s" in usage:
+        parts.append(f"model latency {float(usage['model_latency_s']):.1f}s")
+    if "cost_usd" in usage:
+        if usage.get("cost_known") is False:
+            parts.append("cost unknown")
+        else:
+            parts.append(f"cost ${float(usage['cost_usd']):.4f}")
+    return "; ".join(parts)
+
+
+def _stamp_round_usage(session_dir: Path, state: dict[str, Any], record: dict[str, Any]) -> None:
+    """Record wall time and usage deltas for one round, and keep the running totals for the next round."""
+    usage = _session_usage(session_dir)
+    before = state.get("usage_total") if isinstance(state.get("usage_total"), dict) else {}
+    previous_at = state.get("last_round_at") or state.get("created")
+    at = float(record.get("at") or time.time())
+    if previous_at is not None:
+        record["elapsed_s"] = round(max(0.0, at - float(previous_at)), 1)
+    if usage:
+        delta = _usage_delta(before, usage)
+        if delta:
+            record["usage"] = delta
+        state["usage_total"] = usage
+        state["usage_last"] = delta
+    state["last_round_at"] = at
 
 
 def _build_record(session_dir: Path, state: dict[str, Any], cwd: Path, round_no: int, decision: str,
@@ -983,6 +1074,7 @@ def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
         state["best"] = _best_entry(spec["success"], record, attempt_no, 0)
     state["baseline"] = {"attempt": attempt_no, "valid": bool(ev.get("valid")),
                          "metric": ev.get("metric"), "error": ev.get("error"), "at": record["at"]}
+    _stamp_round_usage(session_dir, state, record)
     state["last_eval"] = _eval_summary(record)
     state["no_progress_rounds"] = 0
     _record_ledger(session_dir, record)
@@ -1773,7 +1865,7 @@ def _append_history(state: dict[str, Any], entry: dict[str, Any]) -> None:
 def _ledger_tail(session_dir: Path, limit: int = 8) -> str:
     rows = _ledger_records(session_dir)[-limit:]
     keep = ("attempt", "round", "decision", "valid", "metric", "error", "fingerprint", "duplicate_of",
-            "best_improved", "delta", "frozen_ok", "parent")
+            "best_improved", "delta", "frozen_ok", "parent", "elapsed_s", "usage")
     lines: list[str] = []
     for row in rows:
         compact = {key: row[key] for key in keep if key in row}
@@ -1830,6 +1922,20 @@ def _state_summary(state: dict[str, Any]) -> str:
         f"error {last.get('error')})",
         f"No-progress rounds: {state.get('no_progress_rounds', 0)}",
         f"Budget left: {budget_left}",
+    ]
+    total_text = _usage_text(state.get("usage_total") if isinstance(state.get("usage_total"), dict) else {})
+    if total_text:
+        elapsed = max(0.0, time.time() - float(state.get("created") or time.time()))
+        rows.append(f"Elapsed: {_duration(elapsed)}; tokens and calls so far: {total_text}")
+    last_eval = last if isinstance(last, dict) else {}
+    last_text = _usage_text(state.get("usage_last") if isinstance(state.get("usage_last"), dict) else {})
+    if last_eval.get("elapsed_s") is not None or last_text:
+        prefix = f"Last round: {float(last_eval['elapsed_s']):g}s wall" \
+            if last_eval.get("elapsed_s") is not None else "Last round:"
+        rows.append(f"{prefix}; {last_text}" if last_text else prefix)
+    if state.get("reviewer_cost_usd"):
+        rows.append(f"Reviewer cost so far: ${float(state['reviewer_cost_usd']):.4f}")
+    rows += [
         f"Rules: {' | '.join(_spec_rules(spec))}",
         f"Directions: {' | '.join(spec.get('directions') or [])}",
         f"Previous reviews ({len(history)}): {recent_reviews or 'none'}",
@@ -1863,7 +1969,8 @@ def _runner_ledger_tail(state: dict[str, Any], status: dict[str, Any], limit: in
     except OSError:
         return "(no attempts yet)"
     keep = ("attempt", "round", "worker", "direction", "decision", "valid", "metric", "error",
-            "fingerprint", "duplicate_of", "best_improved", "delta", "parent")
+            "fingerprint", "duplicate_of", "best_improved", "delta", "parent",
+            "elapsed_s", "elapsed_seconds", "usage", "cost_usd", "tokens")
     rows: list[str] = []
     for line in lines[-limit:]:
         try:
@@ -2892,6 +2999,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
               "artifact": None, "validator": None, "evaluation": None,
               "direction": success.get("direction"), "frozen_ok": False, "frozen_changed": changed}
         record = _build_record(session_dir, state, cwd, round_no, "invalid", parent, ev)
+        _stamp_round_usage(session_dir, state, record)
         state["stops"] = round_no
         state["last_eval"] = _eval_summary(record)
         state["no_progress_rounds"] = int(state.get("no_progress_rounds") or 0) + 1
@@ -2929,6 +3037,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
     record = _build_record(session_dir, state, cwd, round_no, decision, parent, ev)
     record["best_improved"] = improved
     record["delta"] = delta
+    _stamp_round_usage(session_dir, state, record)
     if improved and valid and ev.get("metric") is not None:
         state["best"] = _best_entry(success, record, attempt_no, round_no)
     if decision == "keep":

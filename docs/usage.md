@@ -181,9 +181,12 @@ final gate:
 the shell-quoted absolute artifact path; `artifact`, `brief` and `frozen_files` must stay inside the working
 directory, and frozen files are hashed at start (changing one pauses the goal). The baseline runs at attempt `000`
 and each round records `attempts/NNN/record.json`, an artifact copy when small enough, and an append-only
-`ledger.jsonl` under `.state/goal/`. A round is kept only when it improves on the verified best by at least
-`min_delta` (a strict improvement is always required, even when `min_delta` is 0); otherwise it is discarded, and
-invalid runs are counted as no progress. When `target` is reached the optional
+`ledger.jsonl` under `.state/goal/`. Each round record also keeps its wall time (`elapsed_s`) and the usage delta
+for that round (`usage`: input/cached/output/reasoning tokens, model calls, tool calls, model latency and cost);
+the reviewer's state summary shows the totals and the last round so it can judge time and cost alongside progress.
+A round is kept only when it improves on the verified best by at least `min_delta` (a strict improvement is
+always required, even when `min_delta` is 0); otherwise it is discarded, and invalid runs are counted as no
+progress. When `target` is reached the optional
 `final` gate runs once; otherwise the goal is achieved by the deterministic check. Budget limits stop or pause the
 loop. The reviewer (if configured) returns structured JSON advice (`continue`, `steer`, `stalled`,
 `needs_human`, `achieved`) and steers the next round; `review.every` defaults to `2`, so every second round gets a

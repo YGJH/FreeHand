@@ -960,6 +960,58 @@ def test_budgets_rounds_cost_wall_clock_deadline_and_no_progress(isolated_home, 
             assert state["stopped_reason"] == expected_reason and state["active"] is False
 
 
+def test_round_records_wall_time_tokens_calls_and_cost_for_the_reviewer(isolated_home, tmp_path):
+    reviewer = FakeChat([{"content": json.dumps({"verdict": "steer", "reason": "try again",
+                                                 "advice": "Try approach A."})}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, project, _, _ = _start(tmp_path, artifact="1.0", name="usage", changes={
+            "review": {"every": 2, "allow_achieved": False, "stall_rounds": None},
+        })
+        meta = session_dir / ".state" / "meta.json"
+        meta.write_text(json.dumps({
+            "turn": 4, "input_tokens": 1000, "cached_tokens": 600, "output_tokens": 200,
+            "model_calls": 3, "tool_calls": 5, "bash_calls": 5, "model_latency_s": 12.5,
+            "cost_usd": 0.01, "cost_known": True,
+        }), encoding="utf-8")
+        _set_artifact(project, "2.0")
+        goal.advance(session_dir)
+        first = _records(session_dir)[1]
+        assert first["elapsed_s"] >= 0
+        assert first["usage"]["input_tokens"] == 1000 and first["usage"]["cached_tokens"] == 600
+        assert first["usage"]["output_tokens"] == 200 and first["usage"]["tool_calls"] == 5
+        assert abs(first["usage"]["cost_usd"] - 0.01) < 1e-9
+
+        meta.write_text(json.dumps({
+            "turn": 9, "input_tokens": 3000, "cached_tokens": 1800, "output_tokens": 500,
+            "model_calls": 7, "tool_calls": 10, "bash_calls": 10, "model_latency_s": 20.0,
+            "cost_usd": 0.03, "cost_known": True,
+        }), encoding="utf-8")
+        _set_artifact(project, "3.0")
+        goal.advance(session_dir)
+        second = _records(session_dir)[2]
+        assert second["usage"]["input_tokens"] == 2000 and second["usage"]["cached_tokens"] == 1200
+        assert second["usage"]["output_tokens"] == 300 and second["usage"]["tool_calls"] == 5
+        assert second["usage"]["model_calls"] == 4
+        assert abs(second["usage"]["cost_usd"] - 0.02) < 1e-9
+
+        state = goal.status(session_dir)
+        summary = goal._state_summary(state)
+        assert "tokens and calls so far: 3,000 input (1,800 cached); 500 output; 7 model calls; " \
+            "10 tool calls (10 bash)" in summary
+        assert "cost $0.0300" in summary
+        assert "Last round:" in summary and "s wall" in summary
+        assert len(reviewer.requests) == 1
+        sent = json.dumps(reviewer.requests[0])
+        for part in ("tokens and calls so far", "3,000 input (1,800 cached)", "500 output",
+                     "7 model calls", "10 tool calls", "cost $0.0300", "Last round:"):
+            assert part in sent, part
+        assert "elapsed_s" in sent and "usage" in sent
+    finally:
+        reviewer.close()
+
+
 def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isolated_home, tmp_path):
     legacy = ("Goal: finish kaggle\n\n"
               "Work toward this goal until it is achieved. Research, run experiments, summarize the results, and "
