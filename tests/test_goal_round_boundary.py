@@ -212,7 +212,7 @@ def test_goal_round_boundary_active_excludes_setup_paused_and_runner(isolated_ho
 
 def test_goal_round_defaults_and_validation(isolated_home, tmp_path):
     mod = load_runtime(tmp_path / "s")
-    assert mod.DEFAULT_CONFIG["goal_round_tool_calls"] == 100
+    assert mod.DEFAULT_CONFIG["goal_round_tool_calls"] == 300
     assert mod.DEFAULT_CONFIG["goal_round_seconds"] == 1800
 
     for bad in ({"goal_round_tool_calls": -1}, {"goal_round_tool_calls": 1.5}, {"goal_round_tool_calls": True},

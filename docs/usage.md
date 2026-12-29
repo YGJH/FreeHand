@@ -131,7 +131,7 @@ use the shorter goal system prompt in `src/freehand/goal_prompts/system.md`;
 normal sessions keep `src/freehand/prompt.md`. Spec goal rounds keep one working transcript across rounds: the
 first prompt and reviewer-steered rounds carry the full goal contract and advice, while other continuation rounds
 send only the short keep-going line.
-While a goal loop is active, a round ends normally after 100 tool calls or 1800 seconds of one turn
+While a goal loop is active, a round ends normally after 300 tool calls or 1800 seconds of one turn
 (`goal_round_tool_calls` and `goal_round_seconds` in the session's `config.json`), so the evaluator and reviewer run
 periodically even while the model keeps issuing tool calls. These are soft thresholds checked after a complete tool
 batch; a running background command defers the boundary, and paused goals, setup, runner mode and ordinary sessions
@@ -186,7 +186,9 @@ for that round (`usage`: input/cached/output/reasoning tokens, model calls, tool
 the reviewer's state summary shows the totals and the last round so it can judge time and cost alongside progress.
 A round is kept only when it improves on the verified best by at least `min_delta` (a strict improvement is
 always required, even when `min_delta` is 0); otherwise it is discarded, and invalid runs are counted as no
-progress. When `target` is reached the optional
+progress. A round cut by the soft boundary whose artifact is byte-identical to the previous round is marked
+`checkpoint` instead of counting as no progress, so a cut mid-investigation does not trigger stall handling.
+When `target` is reached the optional
 `final` gate runs once; otherwise the goal is achieved by the deterministic check. Budget limits stop or pause the
 loop. The reviewer (if configured) returns structured JSON advice (`continue`, `steer`, `stalled`,
 `needs_human`, `achieved`) and steers the next round; `review.every` defaults to `2`, so every second round gets a

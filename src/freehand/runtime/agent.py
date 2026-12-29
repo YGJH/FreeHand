@@ -215,7 +215,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "image_max_bytes": 4000000,
     "status_line": True,
     "max_turns": 1000,
-    "goal_round_tool_calls": 100,
+    "goal_round_tool_calls": 300,
     "goal_round_seconds": 1800,
     "max_cost_usd": None,
     "pricing_per_token": None,

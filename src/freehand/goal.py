@@ -880,7 +880,8 @@ def _eval_summary(record: dict[str, Any]) -> dict[str, Any]:
             "error": record.get("error"), "decision": record.get("decision"),
             "best_improved": record.get("best_improved"), "delta": record.get("delta"),
             "fingerprint": record.get("fingerprint"), "duplicate_of": record.get("duplicate_of"),
-            "elapsed_s": record.get("elapsed_s"), "at": record.get("at")}
+            "elapsed_s": record.get("elapsed_s"), "checkpoint": record.get("checkpoint"),
+            "at": record.get("at")}
 
 
 USAGE_KEYS = ("turn", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
@@ -955,6 +956,31 @@ def _usage_text(usage: dict[str, Any]) -> str:
         else:
             parts.append(f"cost ${float(usage['cost_usd']):.4f}")
     return "; ".join(parts)
+
+
+def _boundary_reason(session_dir: Path, after: float | None) -> str:
+    """The latest goal round boundary reason after *after*, or "" when the round ended on its own."""
+    path = session_dir / "log" / "journal.jsonl"
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 65536))
+            tail = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    for line in reversed(tail.splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("kind") != "goal_round_boundary":
+            continue
+        ts = event.get("ts")
+        if isinstance(ts, (int, float)) and (after is None or float(ts) >= float(after)):
+            return str(event.get("reason") or "boundary")
+        return ""
+    return ""
 
 
 def _stamp_round_usage(session_dir: Path, state: dict[str, Any], record: dict[str, Any]) -> None:
@@ -2362,8 +2388,9 @@ def continuation(state: dict[str, Any] | None) -> str:
         if last.get("error"):
             last_text += f", error: {last['error']}"
     no_progress = int(state.get("no_progress_rounds") or 0)
-    stuck = (no_progress > 0 or last.get("decision") in ("discard", "invalid")
-             or bool(last.get("duplicate_of")))
+    stuck = (not last.get("checkpoint")
+             and (no_progress > 0 or last.get("decision") in ("discard", "invalid")
+                  or bool(last.get("duplicate_of"))))
     budget = spec.get("budget") or {}
     remaining: list[str] = []
     if not _ignore_budgets(state):
@@ -3037,11 +3064,20 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
     record = _build_record(session_dir, state, cwd, round_no, decision, parent, ev)
     record["best_improved"] = improved
     record["delta"] = delta
+    checkpoint = ""
+    if decision == "discard" and valid and ev.get("fingerprint"):
+        previous = state.get("last_eval") or {}
+        if previous.get("fingerprint") == ev.get("fingerprint"):
+            checkpoint = _boundary_reason(session_dir, state.get("last_round_at"))
+    if checkpoint:
+        record["checkpoint"] = checkpoint
     _stamp_round_usage(session_dir, state, record)
     if improved and valid and ev.get("metric") is not None:
         state["best"] = _best_entry(success, record, attempt_no, round_no)
     if decision == "keep":
         state["no_progress_rounds"] = 0
+    elif checkpoint:
+        pass                              # a cut-in checkpoint with the same artifact is not a failed round
     else:
         state["no_progress_rounds"] = int(state.get("no_progress_rounds") or 0) + 1
     state["stops"] = round_no
@@ -3605,6 +3641,8 @@ def verify(session_dir: Path) -> dict[str, Any]:
                 recomputed_no_progress = 0
                 best = {"attempt": attempt, "round": round_no, "metric": metric,
                         "fingerprint": fingerprint}
+            elif row.get("checkpoint"):
+                pass
             else:
                 recomputed_no_progress += 1
 

@@ -637,6 +637,36 @@ def test_round_selection_min_direction_min_delta(isolated_home, tmp_path):
     assert rec["direction"] == "min"
 
 
+def test_boundary_cut_with_an_unchanged_artifact_is_a_checkpoint_not_no_progress(isolated_home, tmp_path):
+    session_dir, project, _, _ = _start(tmp_path, artifact="5.0", name="checkpoint",
+                                        changes={"review": {"every": None, "allow_achieved": False,
+                                                             "stall_rounds": None}})
+    goal.advance(session_dir)
+    state = goal.status(session_dir)
+    assert state["no_progress_rounds"] == 1 and "checkpoint" not in (_records(session_dir)[1] or {})
+
+    log = session_dir / "log"
+    log.mkdir(parents=True, exist_ok=True)
+    with open(log / "journal.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"kind": "goal_round_boundary", "reason": "seconds",
+                            "ts": state["last_round_at"] + 1}) + "\n")
+    goal.advance(session_dir)
+    record = _records(session_dir)[2]
+    assert record["decision"] == "discard" and record["checkpoint"] == "seconds"
+    state = goal.status(session_dir)
+    assert state["no_progress_rounds"] == 1
+    assert state["last_eval"]["checkpoint"] == "seconds"
+    assert "No-progress warning" not in goal.continuation(state)
+    assert goal.verify(session_dir)["ok"] is True
+
+    # A round that ends on its own without a boundary or an artifact change still counts.
+    (log / "journal.jsonl").write_text("", encoding="utf-8")
+    goal.advance(session_dir)
+    record = _records(session_dir)[3]
+    assert "checkpoint" not in record
+    assert goal.status(session_dir)["no_progress_rounds"] == 2
+
+
 def test_round_selection_min_delta_counts_a_gain_equal_to_the_threshold(isolated_home, tmp_path):
     session_dir, project, _, _ = _start(tmp_path, artifact="123508.0", name="incl",
                                         changes={"success": {"direction": "min", "min_delta": 1.0}})
