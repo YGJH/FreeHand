@@ -213,6 +213,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "image_max_bytes": 4000000,
     "status_line": True,
     "max_turns": 1000,
+    "goal_round_tool_calls": 100,
+    "goal_round_seconds": 1800,
     "max_cost_usd": None,
     "pricing_per_token": None,
     "context_window": None,
@@ -257,6 +259,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
         "status_line": "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn",
         "max_turns": "maximum loop iterations per run or user message; null = unlimited",
+        "goal_round_tool_calls": "goal mode: end the turn normally after this many tool calls so the goal loop can "
+                                 "evaluate the artifact and record a round; null or 0 = no tool-call boundary",
+        "goal_round_seconds": "goal mode: end the turn normally after this many seconds so the goal loop can "
+                              "evaluate the artifact and record a round; null or 0 = no time boundary",
         "max_cost_usd": "the loop stops when the accumulated cost exceeds this; null = unlimited",
         "pricing_per_token": "USD per token used for the cost shown to you: input, cached_input, output and optionally "
                              "cache_write (default: the input rate); null = the built-in price of the model (a gateway "
@@ -974,6 +980,13 @@ class Agent:
             _compaction.validate(data.get("compaction"))
             if "progress_updates" in data and type(data["progress_updates"]) is not bool:
                 raise ValueError("progress_updates must be true or false")
+            for key in ("goal_round_tool_calls", "goal_round_seconds"):
+                value = data.get(key)
+                if value is None:
+                    continue
+                if (isinstance(value, bool) or not isinstance(value, (int, float))
+                        or value != value or value < 0):
+                    raise ValueError(f"{key} must be a number >= 0 or null")
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
             return
@@ -2128,6 +2141,23 @@ class Agent:
         self.save_transcript()
         self.save_meta()
 
+    def _goal_round_due(self, start_calls: int, start: float) -> bool:
+        """Whether a goal round has run long enough that the goal loop should evaluate and start the next one."""
+        calls = int(self.meta.get("tool_calls") or 0) - start_calls
+        elapsed = time.monotonic() - start
+        limit_calls = self.cfg.get("goal_round_tool_calls")
+        limit_s = self.cfg.get("goal_round_seconds")
+        if (isinstance(limit_calls, (int, float)) and not isinstance(limit_calls, bool)
+                and limit_calls > 0 and calls >= limit_calls):
+            reason = "tool_calls"
+        elif (isinstance(limit_s, (int, float)) and not isinstance(limit_s, bool)
+              and limit_s > 0 and elapsed >= limit_s):
+            reason = "seconds"
+        else:
+            return False
+        self.journal("goal_round_boundary", reason=reason, tool_calls=calls, seconds=round(elapsed, 1))
+        return True
+
     def run_turn(self, interactive: bool = False) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
@@ -2139,6 +2169,9 @@ class Agent:
                 self.load_prompt()
         persistent = self.cfg.get("reasoning_effort") == "persistent"
         deadline = latest_deadline(self.items) if persistent and not interactive else None
+        goal_mode = _compaction.GOAL_PROMPT_MARKER in self.prompt
+        round_calls = int(self.meta.get("tool_calls") or 0)
+        round_t0 = time.monotonic()
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
@@ -2390,6 +2423,10 @@ class Agent:
                 if self._has_background():
                     self._wait_background()
                     continue
+                return ("replied" if interactive else "done"), reply
+            # Goal mode: without a periodic round boundary an endless tool-call loop never lets the goal loop run
+            # the evaluator, record a round, or apply its budgets and reviews.
+            if goal_mode and calls and self._goal_round_due(round_calls, round_t0):
                 return ("replied" if interactive else "done"), reply
 
 

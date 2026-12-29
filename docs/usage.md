@@ -127,6 +127,9 @@ Goal sessions also enable rolling context compaction by default (`threshold_toke
 config sets `compaction` explicitly. Goal sessions and runner workers use the shorter goal system prompt in
 `src/freehand/goal_prompts/system.md`;
 normal sessions keep `src/freehand/prompt.md`.
+A goal round ends normally after 100 tool calls or 1,800 seconds of one turn (`goal_round_tool_calls` and
+`goal_round_seconds` in the session's `config.json`), so the evaluator and reviewer run periodically even while the
+model keeps issuing tool calls; `null` or `0` disables either boundary.
 
 **Spec-driven goal loops.** `/goal --spec PATH` starts a round-based loop from a JSON spec (version 2); it does not
 need a configured goal reviewer because an out-of-band evaluator decides every round. The spec contains the
