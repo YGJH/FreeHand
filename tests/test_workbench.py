@@ -396,6 +396,19 @@ def test_state_bad_values_are_transactional():
         workbench.parse_mcp("test", "missing-equals")
 
 
+def test_state_database_uses_wal_and_recovers_when_the_file_is_replaced():
+    path = auth.home() / "workbench.sqlite3"
+    for suffix in ("", "-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    workbench_state.patch({"freehand.drafts": {"A": "x"}})
+    with workbench_state.connect() as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    for suffix in ("", "-wal", "-shm"):
+        path.with_name(path.name + suffix).unlink(missing_ok=True)
+    workbench_state.patch({"freehand.drafts": {"A": "y"}})
+    assert json.loads(workbench_state.read()["freehand.drafts"]) == {"A": "y"}
+
+
 def test_out_of_order_unload_writes_cannot_replace_newer_draft():
     workbench_state.patch({"freehand.drafts": {"A": "new"}}, "tab", 2)
     workbench_state.patch({"freehand.drafts": {"A": "old", "B": "other"}}, "tab", 1)

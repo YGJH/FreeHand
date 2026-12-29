@@ -20,6 +20,9 @@ def connect() -> Iterator[sqlite3.Connection]:
     path = root / "workbench.sqlite3"
     db = sqlite3.connect(path, timeout=10)
     path.chmod(0o600)
+    # WAL lets the bootstrap read and draft saves run together instead of queuing behind every writer.
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=NORMAL")
     db.execute("CREATE TABLE IF NOT EXISTS ui (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     db.execute("CREATE TABLE IF NOT EXISTS revisions (key TEXT, client TEXT, seq INTEGER, PRIMARY KEY (key, client))")
     try:
