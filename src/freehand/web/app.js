@@ -2114,6 +2114,9 @@ function showEvent(ev) {
       add(el("div", "note", ev.note));
       if (ev.state) setState(ev.state);
       break;
+    case "state":
+      if (ev.state) setState(ev.state);
+      break;
     case "context_edit": {
       closeBlocks();
       endGroup();
@@ -5458,6 +5461,7 @@ const COMMANDS = [
   ["/undo", "put the files back as they were before your last message", () => undo()],
   ["/rewind", "go back to before one of your messages", () => pickRewind()],
   ["/context", "look inside the model's context", () => showContext()],
+  ["/compact", "summarize older context into a checkpoint to free tokens", () => compactContext()],
   ["/rename", "give this session a title",
    () => (view.session ? renameSession(view.session, view.state.title) : toast("there is no session yet"))],
   ["/export", "save this session as a web page",
@@ -6498,6 +6502,12 @@ function drawChanges(preserve = true) {
   pane.onscroll = mark;
   mark();
 }
+
+const compactContext = guard(async () => {
+  if (!view.session || !view.state) { toast("no session yet"); return; }
+  if (atWork(view.state)) { toast("this waits until the model is done"); return; }
+  await api(at("compact"), {});
+});
 
 const undo = guard(async () => {
   if (!view.session || !view.state) { toast("no session yet"); return; }

@@ -677,6 +677,8 @@ class Controller:
             self.emit({"type": kind})
         elif kind in ("compaction", "compaction_failed"):
             self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state()})
+        elif kind == "compaction_skipped":
+            self.emit({"type": "compaction", "note": "Nothing to compact.", "state": self.state()})
         elif kind == "transcript_edit":
             self.emit({**edit_event(data, data.get("when") == "between turns"), "state": self.state()})
         elif kind == "delivered":
@@ -1339,6 +1341,38 @@ class Controller:
             raise ControlError("This waits until the model is done.")
 
     # ---- the person's own commands -------------------------------------------------------------------------------- #
+    def compact(self) -> dict[str, Any]:
+        """Summarize older context because the person asked, in a worker thread like a turn."""
+        with self.lock:
+            self.idle()
+            if self.locked_elsewhere():
+                self.elsewhere = True
+                raise ControlError("The model is working on this session in another Freehand window or terminal.")
+            self.agent.reset_cancel()
+            self.stopping = False
+            self.busy = True
+        self.emit({"type": "state", "state": self.state()})
+
+        def work() -> None:
+            problem = None
+            try:
+                self.agent.compact_now()
+            except (Cancelled, KeyboardInterrupt):
+                self.emit({"type": "compaction", "note": "Compaction stopped; the context was not changed.",
+                           "state": self.state()})
+            except SessionBusy:
+                self.elsewhere = True
+                problem = "The model is working on this session in another Freehand window or terminal."
+            except Exception as exc:  # noqa: BLE001  -- a failed summary is shown, not a crash
+                problem = f"Compaction failed: {exc}"
+            finally:
+                with self.lock:
+                    self._finish_work(problem)
+
+        self.worker = threading.Thread(target=work, name="freehand-compact", daemon=True)
+        self.worker.start()
+        return {"started": True}
+
     def shell(self, command: str, share: bool = True) -> dict[str, Any]:
         """`!command`: run in the person's shell, in the working directory; the model gets the output with the next
         message unless *share* is off. The words the model reads are the terminal interface's."""

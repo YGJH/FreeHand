@@ -96,6 +96,7 @@ sharing.
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
 | `/goal` | set a persistent goal (`TEXT`, `--spec PATH` or `--auto TEXT`; `/goal pause\|resume\|done\|final\|off`) |
 | `/context` | open the model's editable transcript in `$EDITOR` |
+| `/compact` | summarize older context into a checkpoint to free tokens (between turns) |
 | `/skills` | the skills this folder's sessions are told about |
 | `/add-dir` | add a folder to this project's `@` file completion (optional path argument) |
 | `/remove-dir` | remove an additional folder from this project's `@` file completion (optional path argument) |
@@ -731,7 +732,9 @@ only that attachment. Keep `image-blobs/` with the transcript when moving a sess
 
 ### Optional fixed-threshold context compaction
 
-By default, the model decides what to keep by editing its own transcript. To enable automatic rolling summaries,
+By default, the model decides what to keep by editing its own transcript. To summarize once now, run `/compact` in the
+terminal or the browser's command menu; it works even when automatic summaries are off and keeps the usual recent
+window. To enable automatic rolling summaries,
 open **Settings → Context** in the browser or desktop app: turn on **Summarize automatically**, set where it
 starts (a token threshold), and choose how much recent context to keep. Save for new conversations, or for the current conversation and
 new defaults. A running turn finishes before the setting changes. Turning it off restores model-managed behavior

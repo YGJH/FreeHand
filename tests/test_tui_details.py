@@ -326,3 +326,25 @@ def test_a_model_name_the_service_does_not_list_is_asked_about_not_saved(tmp_pat
         drv.quit()
     finally:
         srv.close()
+
+
+def test_compact_command_summarizes_between_turns(tmp_path):
+    srv = FakeResponses([[say("Hi.")], [say("checkpoint")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        d = session.create(tmp_path, interactive=True,
+                           overrides={"compaction": {"enabled": False, "keep_recent_tokens": 0}})
+        drv = Driver(d, tmp_path)
+        drv.turn("hello")
+        drv.send("/compact\r")
+        wait_until(lambda: "Context compacted" in drv.out, what="the compaction note")
+        drv.wait_idle()
+        records = [json.loads(line) for line in (d / "log" / "journal.jsonl").read_text().splitlines()]
+        assert [r for r in records if r.get("kind") == "compaction"][-1]["reason"] == "manual"
+        assert [r for r in records if r.get("purpose") == "compaction"]
+        items = json.loads((d / "transcript.json").read_text())
+        items = items["items"] if isinstance(items, dict) else items
+        assert "compacted into the following summary" in items[0]["content"][0]["text"]
+        drv.quit()
+    finally:
+        srv.close()

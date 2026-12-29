@@ -674,3 +674,71 @@ def test_apply_goal_default_enables_and_restores_compaction():
     explicit = {"compaction": {"enabled": False, "threshold_tokens": 5000}}
     assert c.apply_goal_default(explicit, True) is False
     assert explicit["compaction"] == {"enabled": False, "threshold_tokens": 5000}
+
+
+def test_manual_compaction_runs_when_automatic_compaction_is_off(tmp_path):
+    server = FakeResponses([[say("manual checkpoint")]])
+    try:
+        a, _ = agent(tmp_path, server.url, providers.RESPONSES,
+                     compaction={"enabled": False, "keep_recent_tokens": 200})
+        events = []
+        a.observer = lambda kind, data: events.append((kind, data))
+        original = copy.deepcopy(a.items)
+        assert a.compact_now() is True
+        assert len(server.requests) == 1 and not server.requests[0].get("tools")
+        assert c.text(a.items[0]["content"]) == c.PREFIX + "manual checkpoint" + c.SUFFIX
+        archives = list(a.out_dir.glob("compaction-*.json"))
+        assert len(archives) == 1 and json.loads(archives[0].read_text())["items"] == original
+        assert [k for k, _ in events].count("compaction") == 1
+        records = [json.loads(line) for line in (a.log_dir / "journal.jsonl").read_text().splitlines()]
+        assert [r for r in records if r.get("kind") == "compaction"][-1]["reason"] == "manual"
+        assert a.meta["model_calls"] == 1
+    finally:
+        server.close()
+
+
+def test_manual_compaction_skips_when_there_is_nothing_older(tmp_path):
+    server = FakeResponses([])
+    try:
+        a, _ = agent(tmp_path, server.url, providers.RESPONSES,
+                     compaction={"enabled": False, "keep_recent_tokens": 20000})
+        events = []
+        a.observer = lambda kind, data: events.append((kind, data))
+        assert a.compact_now() is False
+        assert not server.requests
+        assert [k for k, _ in events] == ["compaction_skipped"]
+    finally:
+        server.close()
+
+
+def test_controller_compact_runs_between_turns_and_returns_to_idle(tmp_path):
+    from freehand import control, session
+    from freehand.runtime.agent import Agent
+    from repl_driver import wait_until
+
+    server = FakeResponses([[say("manual checkpoint")]])
+    try:
+        session.save_setting("api_base", server.url)
+        d = session.create(tmp_path, interactive=True,
+                           overrides={"compaction": {"enabled": False, "keep_recent_tokens": 200}})
+        seed = Agent(d)
+        seed.start()
+        seed.provider = providers.get(providers.RESPONSES)
+        seed.items = history(providers.RESPONSES)
+        seed.save_transcript()
+        seed.save_meta()
+        ctl = control.Controller(d, tmp_path)
+        seen = []
+        ctl.listeners.append(seen.append)
+        try:
+            assert ctl.compact() == {"started": True}
+            wait_until(lambda: not ctl.busy and not (ctl.worker and ctl.worker.is_alive()), what="compaction")
+            kinds = [e["type"] for e in seen]
+            assert any(e["type"] == "state" and e["state"]["busy"] for e in seen)
+            assert "compaction_start" in kinds and "compaction" in kinds and kinds[-1] == "idle"
+            assert not ctl.state()["busy"]
+            assert c.text(ctl.agent.items[0]["content"]) == c.PREFIX + "manual checkpoint" + c.SUFFIX
+        finally:
+            ctl.closed = True
+    finally:
+        server.close()

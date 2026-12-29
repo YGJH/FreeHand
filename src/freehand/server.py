@@ -1472,6 +1472,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise
             if action == "shell":
                 return c.shell(str(data.get("command") or ""), share=data.get("share") is not False)
+            if action == "compact":
+                return c.compact()
             if action == "revert-files":
                 paths = data.get("paths")
                 if not (isinstance(paths, list) and paths and all(isinstance(p, str) for p in paths)):

@@ -45,7 +45,8 @@ from rich.text import Text
 from freehand import (__version__, attachments, brand, cli, connections, export, goal, hooks, inputs, meter, questions,
                       session, style, tui, updates, usercommands)
 from freehand.runtime import auth, osutil, providers
-from freehand.runtime.agent import (PRICING, Agent, Cancelled, SessionBusy, base_model, image_part, output_limit, plan_signs)
+from freehand.runtime.agent import (PRICING, Agent, Cancelled, SessionBusy, base_model, image_part,
+                                    output_limit, plan_signs)
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots, warm_async
 from freehand.terminal_theme import TerminalTheme
 
@@ -60,6 +61,7 @@ COMMAND_GROUPS = [
         "/copy": "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)",
         "/fork": "copy this conversation into a new session and go on there (also /branch)",
         "/context": "open the model's editable transcript in $EDITOR",
+        "/compact": "summarize older context into a checkpoint to free tokens",
         "/thinking": "show the model's reasoning summaries (full) or leave them out",
         "/export": "save this session as a web page (or Markdown: /export notes.md)",
     }),
@@ -926,6 +928,8 @@ class Renderer:
         elif kind in ("compaction", "compaction_failed"):
             self.notice(compaction_note(data), "warn" if data.get("error") else "dim")
             self.spinner.start("thinking")
+        elif kind == "compaction_skipped":
+            self.notice("Nothing to compact.", "dim")
         elif kind == "transcript_edit":
             self.images_viewed(data) if data.get("viewed") else self.context_edit(data)
         elif kind == "delivered":
@@ -1432,7 +1436,8 @@ class Interactive:
             self._said, self._said_at = "", len(self.agent.items)
         elif kind == "stream" and data.get("event") == "response.output_text.delta":
             self._said += (data.get("data") or {}).get("delta", "")
-        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed"):
+        elif kind in ("retry", "transport_fallback", "compaction_start", "compaction", "compaction_failed",
+                      "compaction_skipped"):
             self._said = ""                               # the call streams the whole reply again
         with self.hold_lock:
             if kind == "transcript_edit" and self.held is None and self.context_edited(data):
@@ -2105,6 +2110,30 @@ class Interactive:
         self.worker = threading.Thread(target=work, name="freehand-turn", daemon=True)
         self.worker.start()
 
+    def compact(self) -> None:
+        """Summarize older context because the person asked; runs off the input thread so Esc can stop it."""
+        self.agent.reset_cancel()
+        self.busy, self.stopping, self.quit_requested = True, False, False
+        self.turn_t0 = time.time()
+        self.renderer.stream_chars = 0
+
+        def work() -> None:
+            try:
+                self.agent.compact_now()
+            except Cancelled:
+                self.renderer.notice("Compaction stopped; the context was not changed.", "dim")
+            except Exception as exc:  # noqa: BLE001  -- a failed summary is shown, not a crash
+                self.renderer.notice(f"Compaction failed: {exc}", "err")
+            finally:
+                self.return_pending()
+                self.stopping = False
+                self.renderer.close_line()
+                self.busy = False
+                self.refresh()
+
+        self.worker = threading.Thread(target=work, name="freehand-compact", daemon=True)
+        self.worker.start()
+
     def return_pending(self) -> None:
         """A failed or stopped turn must leave no invisible messages for the next request."""
         with self.queue_lock:
@@ -2571,8 +2600,9 @@ class Interactive:
         grid.add_row("Credentials", " · ".join(self.credentials()) or Text("none: /login", style="warn"))
         grid.add_row("Context", f"{used:,} tokens" + (f" of {window:,} ({100 * used / window:.0f}%)" if window else ""))
         grid.add_row("This session", f"model calls {m['model_calls']} · tool calls {m['tool_calls']} · tool batches "
-                                     f"{m.get('tool_batches', 0)} · tool output {m.get('tool_output_chars', 0):,} chars "
-                                     f"· context edits {m['transcript_edits']}")
+                                     f"{m.get('tool_batches', 0)} · tool output "
+                                     f"{m.get('tool_output_chars', 0):,} chars · context edits "
+                                     f"{m['transcript_edits']}")
         grid.add_row("Tokens", f"in {m['input_tokens']:,}{cached} · out {m['output_tokens']:,}" +
                      (f" · {cost_text(self.agent)}" if cost_text(self.agent) else ""))
         servers = len(mcp.servers(session.load_settings()))
@@ -2948,6 +2978,8 @@ class Interactive:
                 self.say("The context is unchanged.", "dim")
             else:
                 self.say("Your edits are sent with the next message (an invalid edit is reported and ignored).", "dim")
+        elif cmd == "/compact":
+            self.compact()
         elif cmd == "/skills":
             found = session.skills(self.cwd, self.agent.cfg.get("project_instructions", True) is not False)
             grid = Table.grid(padding=(0, 2))

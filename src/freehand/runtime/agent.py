@@ -1601,7 +1601,7 @@ class Agent:
         self.journal(kind, **fields)
         self.observe(kind, **fields)
 
-    def compact_context(self, *, force: bool = False) -> bool:
+    def compact_context(self, *, force: bool = False, reason: str | None = None) -> bool:
         opts = _compaction.settings(self.cfg)
         before = _compaction.context_tokens(self)
         # Off, compaction is still a last resort at the window's edge: a turn that overflows is lost anyway, and a
@@ -1611,6 +1611,8 @@ class Agent:
             return False
         prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
         if prepared is None:
+            if reason == "manual":
+                self.compaction_event("compaction_skipped", reason="nothing older to summarize")
             return False
         self._check_cancel()
         # A follow-up may change the retained tail without changing the paid summary request at all.
@@ -1621,7 +1623,7 @@ class Agent:
         original, original_cfg = self.items, self.cfg
         last_context, context_est = self.meta["last_context_tokens"], self.context_est
         original_sha = self.transcript_sha
-        reason = "overflow" if force else "threshold" if opts["enabled"] else "fallback"
+        reason = reason or ("overflow" if force else "threshold" if opts["enabled"] else "fallback")
         self.observe("compaction_start", tokens_before=before, reason=reason)
         summary = ""
         try:
@@ -1710,8 +1712,23 @@ class Agent:
         self.save_meta()
         self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
                               old_items=len(original), new_items=len(replacement), archive=str(archive),
-                              reason=reason, fallback=not opts["enabled"])
+                              reason=reason, fallback=not opts["enabled"] and reason != "manual")
         return True
+
+    def compact_now(self) -> bool:
+        """Summarize older context because the person asked, under the session lock."""
+        with self._session_lock():
+            self.sync()
+            self.load_transcript_if_edited(when="between turns")
+            self.reset_cancel()
+            try:
+                compacted = self.compact_context(force=True, reason="manual")
+            except (Cancelled, KeyboardInterrupt):
+                self.interrupted()
+                raise
+            self.save_transcript()
+            self.save_meta()
+            return compacted
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #
     def out_path(self, k: int) -> Path:

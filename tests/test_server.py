@@ -128,6 +128,33 @@ def test_a_session_started_in_the_web_interface_is_told_how_to_show_images(tmp_p
         srv.close()
 
 
+def test_compact_endpoint_summarizes_between_turns(tmp_path, client):
+    srv = FakeResponses([[say("Hello.")], *[[say("checkpoint")] for _ in range(4)]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        status, made = client.request("/api/sessions", {})
+        assert status == 200
+        sid, seen = made["id"], []
+        client.events(sid, seen)
+        assert client.request(f"/api/sessions/{sid}/message", {"text": "hello"})[0] == 200
+        wait_until(lambda: any(e["type"] == "idle" for e in seen), what="the turn to end")
+        c = client.hub.controller(sid)
+        c.agent.cfg["compaction"] = {"enabled": False, "keep_recent_tokens": 0}
+        before = len(seen)
+        assert client.request(f"/api/sessions/{sid}/compact", {}) == (200, {"started": True})
+        wait_until(lambda: any(e["type"] == "idle" for e in seen[before:]), what="compaction to end")
+        later = seen[before:]
+        kinds = [e["type"] for e in later]
+        assert any(e["type"] == "state" and e["state"]["busy"] for e in later)
+        assert "compaction_start" in kinds and "compaction" in kinds and kinds[-1] == "idle"
+        items = json.loads((session.sessions_dir() / sid / "transcript.json").read_text())
+        items = items["items"] if isinstance(items, dict) else items
+        assert "compacted into the following summary" in items[0]["content"][0]["text"]
+    finally:
+        srv.close()
+
+
 def test_a_session_is_created_run_and_read_back_through_the_api(tmp_path, client):
     srv = FakeResponses([[call("bash", 1, command="echo hi > made.txt && cat made.txt")], [say("Made **made.txt**.")],
                          [say("Second answer.")]])
