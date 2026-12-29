@@ -2035,7 +2035,7 @@ def _invoke_reviewer(session_dir: Path, input_text: str, *, settings: dict[str, 
                         "max_output_tokens": cfg.get("max_output_tokens"), "request_extra": {},
                         "parallel_tool_calls": False, "stream": cfg.get("stream", True),
                         "stream_idle_timeout_ms": REVIEW_TIMEOUT_S * 1000,
-                        "request_max_retries": 1, "stream_max_retries": 1}
+                        "request_max_retries": 3, "stream_max_retries": 1}
             (root / "config.json").write_text(json.dumps(temp_cfg), encoding="utf-8")
             (root / "prompt.md").write_text(prompt, encoding="utf-8")
             agent = Agent(root)
@@ -2044,12 +2044,11 @@ def _invoke_reviewer(session_dir: Path, input_text: str, *, settings: dict[str, 
             request = SummaryRequest(agent)
             request.prompt = prompt
             request.items = [agent.provider.user([{"type": "input_text", "text": input_text}])]
-            token, kind = agent.credentials()
             agent._summary_request = request
             timer = threading.Timer(REVIEW_TIMEOUT_S, agent.cancel)
             timer.daemon = True
             timer.start()
-            response = agent._send_once(token, kind)
+            response = agent.call_model()
             try:
                 agent.account(response)
             except Exception:  # noqa: BLE001 -- accounting must not lose the reviewer's answer

@@ -1888,6 +1888,46 @@ def test_ignore_budgets_hides_spec_limits_from_initial_continuation_and_review(i
     assert "$2.00 cost left" in goal._runner_state_summary(honored_state, {})
 
 
+def test_reviewer_retries_transient_500_before_reporting_unavailable(isolated_home, tmp_path):
+    reviewer = FakeChat([
+        ("error", 500, {"error": {"message": "upstream failure"}}),
+        ("error", 500, {"error": {"message": "upstream failure"}}),
+        {"content": json.dumps({"verdict": "steer", "reason": "recovered", "advice": "Try again."})},
+    ])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, _, _, _ = _start(tmp_path, artifact="1.0", name="retry500", changes={
+            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None},
+        })
+        result = goal.advance(session_dir)
+        assert result["action"] == "continue" and "Try again." in result["message"]
+        assert len(reviewer.requests) == 3
+        state = goal.status(session_dir)
+        assert state["reviews"] == 1 and state["reviewer_failures"] == 0
+        assert state["last_review"] == "steer" and state["last_review_round"] == 1
+    finally:
+        reviewer.close()
+
+
+def test_reviewer_persistent_500_stops_after_bounded_retries(isolated_home, tmp_path, monkeypatch):
+    monkeypatch.setattr("freehand.runtime.agent.RETRY_DELAY_S", 0)
+    reviewer = FakeChat([("error", 500, {"error": {"message": "upstream failure"}})] * 4)
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, _, _, _ = _start(tmp_path, artifact="1.0", name="fail500", changes={
+            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None},
+        })
+        result = goal.advance(session_dir)
+        assert result["action"] == "continue" and "HTTP 500" in result.get("detail", "")
+        assert len(reviewer.requests) == 4
+        state = goal.status(session_dir)
+        assert state["reviewer_failures"] == 1 and state["last_review"] == "unavailable"
+    finally:
+        reviewer.close()
+
+
 def test_reviewer_request_sets_no_output_token_cap(isolated_home, tmp_path):
     reviewer = FakeChat([{"content": json.dumps({"verdict": "continue", "reason": "ok", "advice": ""})}])
     try:
