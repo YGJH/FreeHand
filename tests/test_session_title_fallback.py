@@ -78,3 +78,22 @@ def test_edge_case_title_keeps_other_projects_listed_and_forks_without_changing_
     assert session.info(branch)["title"] == f"{expected or 'Untitled'} (branch)"
     assert json.loads((branch / "transcript.json").read_text(encoding="utf-8")) == json.loads(before)
     assert (saved / "transcript.json").read_bytes() == before
+
+
+def test_unchanged_transcript_is_not_reread_for_its_title(tmp_path, monkeypatch):
+    saved = saved_session(tmp_path, "First title")
+    reads, original = [], session._transcript_items
+
+    def counted(d):
+        reads.append(d)
+        return original(d)
+
+    monkeypatch.setattr(session, "_transcript_items", counted)
+    assert session.first_user_text(saved) == "First title"
+    assert session.first_user_text(saved) == "First title"
+    assert len(reads) == 1
+
+    (saved / "transcript.json").write_text(
+        json.dumps({"items": [{"role": "user", "content": "A longer replacement title"}]}), encoding="utf-8")
+    assert session.first_user_text(saved) == "A longer replacement title"
+    assert len(reads) == 2

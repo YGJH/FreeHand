@@ -203,3 +203,11 @@ def test_mistral_medium_35_defaults_fit_without_changing_other_services(tmp_path
     assert cfg["reasoning_effort"] == "none"
     assert session.model_efforts({**cfg, "api_base": "https://gateway.example/v1"}) == list(ui.EFFORTS)
     assert session.model_efforts({**cfg, "api_base": "https://api.cortecs.ai/v1"}) == []
+
+
+def test_the_parsed_model_cache_follows_the_file(tmp_path):
+    path = auth.home() / "models.json"
+    path.write_text('{"models": {"m": {"context_window": 1000}}}', encoding="utf-8")
+    assert session.models_cache()["models"]["m"]["context_window"] == 1000
+    path.write_text('{"models": {"m": {"context_window": 2000}}}', encoding="utf-8")
+    assert session.models_cache()["models"]["m"]["context_window"] == 2000

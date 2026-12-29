@@ -288,10 +288,49 @@ def sync_connection(data: dict[str, Any]) -> None:
         profiles[cid]["config"] = {k: data[k] for k in CONNECTION_SETTINGS if k in data}
 
 
+_models_lock = threading.Lock()
+_models_entry: tuple[tuple[str, int, int, int, int], dict[str, Any]] | None = None
+
+
+def _models_cached() -> dict[str, Any]:
+    """models.json parsed once per file version: the sidebar and the model picker ask for it every few seconds."""
+    global _models_entry
+    path = auth.home() / "models.json"
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    stamp = (str(path), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    with _models_lock:
+        if _models_entry and _models_entry[0] == stamp:
+            return _models_entry[1]
+    try:
+        data = json.loads(osutil.read_text(path))
+        if not isinstance(data, dict):
+            data = {}
+    except (FileNotFoundError, ValueError):
+        data = {}
+    with _models_lock:
+        _models_entry = (stamp, data)
+    return data
+
+
+_efforts_lock = threading.Lock()
+_efforts_entry: tuple[dict[str, Any], dict[str, dict[str, str]]] | None = None
+
+
 def synced_efforts() -> dict[str, dict[str, str]]:
     """The levels a catalog sync stored. Reading them parses all of models.json, megabytes once the catalog is
     synced: who asks about many models reads them once and hands them to model_efforts."""
-    return modelmetadata.clean_efforts(models_cache().get("efforts"))
+    global _efforts_entry
+    data = models_cache()
+    with _efforts_lock:
+        if _efforts_entry and _efforts_entry[0] is data:
+            return _efforts_entry[1]
+    efforts = modelmetadata.clean_efforts(data.get("efforts"))
+    with _efforts_lock:
+        _efforts_entry = (data, efforts)
+    return efforts
 
 
 def model_efforts(config: dict[str, Any], model: str | None = None, *,
@@ -555,11 +594,8 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
 
 
 def models_cache() -> dict[str, Any]:
-    try:
-        data = json.loads(osutil.read_text((auth.home() / "models.json")))
-        return data if isinstance(data, dict) else {}
-    except (FileNotFoundError, ValueError):
-        return {}
+    # Read-only view of the cached document; writers copy what they change (see refresh_models, sync_catalog).
+    return _models_cached()
 
 
 def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSES,
@@ -580,7 +616,7 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
         ]
     with _settings_lock():
         previous = models_cache()
-        known = previous.get("models") or {}               # one cache for every provider: keep the others' entries
+        known = dict(previous.get("models") or {})         # one cache for every provider: keep the others' entries
         for m in models:
             if not m.get("slug"):
                 continue
@@ -662,7 +698,7 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
         return 0
     with _settings_lock():
         cache = models_cache()
-        known = cache.get("models") if isinstance(cache.get("models"), dict) else {}
+        known = dict(cache.get("models")) if isinstance(cache.get("models"), dict) else {}
         for slug, entry in updates.items():
             prev = known.get(slug) if isinstance(known.get(slug), dict) else {}
             known[slug] = {**prev, **entry}
@@ -910,8 +946,31 @@ def _transcript_items(d: Path) -> list[dict[str, Any]]:
     return [it for it in items if isinstance(it, dict)]
 
 
+_title_lock = threading.Lock()
+_title_cache: dict[Path, tuple[tuple[int, int, int, int], str]] = {}
+
+
 def first_user_text(d: Path) -> str:
     """The person's first words in the session, without the context block that precedes them."""
+    path = d / "transcript.json"
+    try:
+        st = path.stat()
+    except OSError:
+        return ""
+    stamp = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    with _title_lock:
+        hit = _title_cache.get(d)
+        if hit and hit[0] == stamp:
+            return hit[1]
+    text = _first_user_text(d)
+    with _title_lock:
+        if len(_title_cache) > 4096:
+            _title_cache.clear()
+        _title_cache[d] = (stamp, text)
+    return text
+
+
+def _first_user_text(d: Path) -> str:
     for it in _transcript_items(d):
         if it.get("role") == "user":
             content = it.get("content") or []
