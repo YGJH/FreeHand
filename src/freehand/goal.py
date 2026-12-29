@@ -2244,6 +2244,8 @@ def continuation(state: dict[str, Any] | None) -> str:
         last_text = f"{last.get('decision')}"
         if last.get("metric") is not None:
             last_text += f", metric {last['metric']}"
+        if isinstance(last.get("delta"), (int, float)):
+            last_text += f", delta {float(last['delta']):+g}"
         if last.get("error"):
             last_text += f", error: {last['error']}"
     no_progress = int(state.get("no_progress_rounds") or 0)
@@ -2275,9 +2277,12 @@ def continuation(state: dict[str, Any] | None) -> str:
     action = f"Write or update {artifact}" if artifact else "Update the workspace deliverable"
     action_line = f"{action}; the evaluator runs after this round; self-reported scores are ignored."
     direction_text = "" if advice_text else directions[stops % len(directions)]
+    min_delta = float(success.get("min_delta", 1e-9))
+    accept_text = f"strict improvement of at least {min_delta:g} ({direction})"
     rendered = render_prompt(
         "continuation", round=stops + 1, objective=objective, stops=stops,
         rules="; ".join(_spec_rules(spec)), best_text=best_text, last_text=last_text,
+        accept_text=accept_text,
         no_progress=no_progress, stuck=stuck, duplicate_of=last.get("duplicate_of") or "",
         budget_text=budget_text, direction=direction_text,
         advice_text=advice_text, action_line=action_line,
@@ -2914,9 +2919,10 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             improved = True
         else:
             best_metric = float(best["metric"])
-            improved = (metric > best_metric + min_delta if direction == "max"
-                        else metric < best_metric - min_delta)
             delta = metric - best_metric
+            # min_delta is the minimum gain that counts: keep when the strict improvement is at least that much.
+            improved = (delta > 0 and delta >= min_delta if direction == "max"
+                        else delta < 0 and -delta >= min_delta)
         decision = "keep" if improved else "discard"
     record = _build_record(session_dir, state, cwd, round_no, decision, parent, ev)
     record["best_improved"] = improved

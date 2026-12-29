@@ -2,6 +2,7 @@ Goal round {{round}}: {{objective}}
 - Rounds completed: {{stops}}
 - Rules: {{rules}}
 - Verified best: {{best_text}}
+- Acceptance: keep only a {{accept_text}} over the verified best.
 {{#if last_text}}- Last round: {{last_text}}
 {{/if}}- No-progress rounds: {{no_progress}}
 {{#if stuck}}

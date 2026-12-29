@@ -637,6 +637,46 @@ def test_round_selection_min_direction_min_delta(isolated_home, tmp_path):
     assert rec["direction"] == "min"
 
 
+def test_round_selection_min_delta_counts_a_gain_equal_to_the_threshold(isolated_home, tmp_path):
+    session_dir, project, _, _ = _start(tmp_path, artifact="123508.0", name="incl",
+                                        changes={"success": {"direction": "min", "min_delta": 1.0}})
+    _set_artifact(project, "123507.0")
+    goal.advance(session_dir)
+    rec = _records(session_dir)[1]
+    assert rec["decision"] == "keep" and rec["metric"] == 123507.0
+    assert rec["delta"] == -1.0 and rec["best_improved"] is True
+    assert goal.status(session_dir)["best"]["metric"] == 123507.0
+
+    _set_artifact(project, "123507.0")
+    goal.advance(session_dir)
+    rec = _records(session_dir)[2]
+    assert rec["decision"] == "discard" and rec["delta"] == 0.0
+
+    max_dir, max_project, _, _ = _start(tmp_path, artifact="100.0", name="maxes",
+                                        changes={"success": {"direction": "max", "min_delta": 1.0}})
+    _set_artifact(max_project, "100.5")
+    goal.advance(max_dir)
+    assert _records(max_dir)[1]["decision"] == "discard"
+    _set_artifact(max_project, "101.0")
+    goal.advance(max_dir)
+    rec = _records(max_dir)[2]
+    assert rec["decision"] == "keep" and rec["delta"] == 1.0
+
+    zero_dir, zero_project, _, _ = _start(tmp_path, artifact="5.0", name="zero",
+                                          changes={"success": {"direction": "max", "min_delta": 0}})
+    _set_artifact(zero_project, "5.0")
+    goal.advance(zero_dir)
+    assert _records(zero_dir)[1]["decision"] == "discard"
+    _set_artifact(zero_project, "5.1")
+    goal.advance(zero_dir)
+    assert _records(zero_dir)[2]["decision"] == "keep"
+
+    default_dir, default_project, _, _ = _start(tmp_path, artifact="1.0", name="tolerance")
+    _set_artifact(default_project, "1.000000000001")
+    goal.advance(default_dir)
+    assert _records(default_dir)[1]["decision"] == "discard"
+
+
 def test_structural_dedup_py_ignores_comments_and_docstrings(isolated_home, tmp_path):
     project = tmp_path / "project"
     project.mkdir()
@@ -957,6 +997,7 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
     assert "Goal round 1" in cont and "Rounds completed: 0" in cont
     assert f"- Rules: {goal.DEFAULT_RULE}" in cont
     assert "Verified best: score=1.0 (max)" in cont and "Direction A" in cont
+    assert "Acceptance: keep only a strict improvement of at least 1e-09 (max)" in cont
     assert "5 of 5 rounds left" in cont and "self-reported scores are ignored" in cont
     state["stops"] = 1
     state["best"]["metric"] = 2.5
@@ -965,7 +1006,7 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
     state["advice"] = {"round": 1, "text": "Vectorize the inner loop."}
     cont = goal.continuation(state)
     assert "Goal round 2" in cont and "Verified best: score=2.5 (max) (delta +1.5)" in cont
-    assert "Last round: keep, metric 2.5" in cont and "Suggested direction:" not in cont
+    assert "Last round: keep, metric 2.5, delta +1.5" in cont and "Suggested direction:" not in cont
     assert "Reviewer advice: Vectorize the inner loop." in cont
     assert "4 of 5 rounds left" in cont
     state["stops"] = 2

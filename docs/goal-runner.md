@@ -283,10 +283,10 @@ final message precedence is `achieved` > `interrupted`/control stop > `all_worke
    failure count even when the candidate evaluates invalid.
 5. **Score and select:** scores with `freehand goal score --spec <abs spec> --cwd <work> --attempt-dir <abs
    attempt dir> --json` (outer timeout `attempt_timeout + 60`), writes `eval.json`, commits the attempt worktree
-   when versioning is enabled, and keeps a valid metric only when it beats the current best by `min_delta` in the
-   spec direction (or when there is no best yet). Ledger entries record attempt, round, worker, parent, direction,
-   decision (`keep|discard|invalid`), valid, metric, error, raw metric delta, fingerprint, `duplicate_of` from
-   earlier ledger fingerprints, `best_improved`, artifact path/sha256, delegate
+   when versioning is enabled, and keeps a valid metric only when it beats the current best by at least `min_delta`
+   in the spec direction (or when there is no best yet; equal metrics never count). Ledger entries record attempt,
+   round, worker, parent, direction, decision (`keep|discard|invalid`), valid, metric, error, raw metric delta,
+   fingerprint, `duplicate_of` from earlier ledger fingerprints, `best_improved`, artifact path/sha256, delegate
    session/status/cost/summary (sanitized), elapsed seconds, timestamp and `git` metadata. `record.json` mirrors
    the entry with the evaluation artifact metadata.
 6. **Target and stop:** a kept valid metric reaching `success.target` (`>=` for max, `<=` for min) sets

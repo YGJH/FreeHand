@@ -180,8 +180,9 @@ final gate:
 the shell-quoted absolute artifact path; `artifact`, `brief` and `frozen_files` must stay inside the working
 directory, and frozen files are hashed at start (changing one pauses the goal). The baseline runs at attempt `000`
 and each round records `attempts/NNN/record.json`, an artifact copy when small enough, and an append-only
-`ledger.jsonl` under `.state/goal/`. A round is kept only when it strictly beats the verified best by `min_delta`;
-otherwise it is discarded, and invalid runs are counted as no progress. When `target` is reached the optional
+`ledger.jsonl` under `.state/goal/`. A round is kept only when it improves on the verified best by at least
+`min_delta` (a strict improvement is always required, even when `min_delta` is 0); otherwise it is discarded, and
+invalid runs are counted as no progress. When `target` is reached the optional
 `final` gate runs once; otherwise the goal is achieved by the deterministic check. Budget limits stop or pause the
 loop. The reviewer (if configured) returns structured JSON advice (`continue`, `steer`, `stalled`,
 `needs_human`, `achieved`) and steers the next round; `review.every` defaults to `2`, so every second round gets a
@@ -190,14 +191,14 @@ best and last metric, `/goal pause` and
 `/goal resume` pause and continue from the ledger, `/goal done` marks the goal achieved, `/goal final` runs the
 final gate once, and `/goal off` clears the goal. Interrupting a turn pauses the goal instead of clearing it.
 
-Spec-mode continuations are stateful: each round carries the round number, verified best and last result,
-no-progress count, reviewer steering advice (or the rotated suggested direction when there is no reviewer advice)
-and budget remaining; they never send the legacy `keep going, don't give up.` line. When no-progress rounds
-accumulate or the deliverable repeats (structurally identical artifact), the continuation adds a no-progress
-warning, a duplicate warning naming the matching attempt, and a directive not to repeat the previous reply or
-approach and to try a meaningfully different method or gather new evidence before replying. If `review.stall_rounds` is omitted it defaults to 2
-no-progress rounds, so the configured reviewer is asked to steer by the second stuck round; an explicit null
-disables that trigger.
+Spec-mode continuations are stateful: each round carries the round number, verified best, the acceptance
+threshold (`min_delta` and direction), last result, no-progress count, reviewer steering advice (or the rotated
+suggested direction when there is no reviewer advice) and budget remaining; they never send the legacy
+`keep going, don't give up.` line. When no-progress rounds accumulate or the deliverable repeats (structurally
+identical artifact), the continuation adds a no-progress warning, a duplicate warning naming the matching
+attempt, and a directive not to repeat the previous reply or approach and to try a meaningfully different method
+or gather new evidence before replying. If `review.stall_rounds` is omitted it defaults to 2 no-progress rounds,
+so the configured reviewer is asked to steer by the second stuck round; an explicit null disables that trigger.
 `rules` defaults to `["Do not talk to other competitors."]`. When the spec sets `rules`, it must be a list of
 non-empty strings; the default rule is appended if no rule already matches it (ignoring case and a trailing
 period). The rules are normalized into the spec snapshot and hash, listed in the initial spec message and each
