@@ -63,7 +63,7 @@ def _interactive(d: Path, cwd: Path):
                           console=Console(file=io.StringIO(), width=120))
 
 
-def test_continuation_warns_on_no_progress_duplicate_and_rotates_directions(isolated_home, tmp_path):
+def test_continuation_warns_on_no_progress_and_duplicate_only_with_reviewer_advice(isolated_home, tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     (project / "artifact.txt").write_text("1.0", encoding="utf-8")
@@ -74,9 +74,13 @@ def test_continuation_warns_on_no_progress_duplicate_and_rotates_directions(isol
     session_dir = tmp_path / "session"
     state = goal.start_spec(session_dir, spec_path, cwd=project)
 
+    assert goal.continuation(state) == goal.KEEP_GOING
     state["stops"] = 2
     state["no_progress_rounds"] = 2
     state["last_eval"] = {"decision": "discard", "metric": 1.0, "duplicate_of": "000", "error": None}
+    assert goal.continuation(state) == goal.KEEP_GOING
+
+    state["advice"] = {"round": 2, "text": "Try a different method."}
     cont = goal.continuation(state)
     assert cont != goal.KEEP_GOING
     assert "No-progress warning: 2 consecutive round(s) did not improve the verified metric." in cont
@@ -84,23 +88,23 @@ def test_continuation_warns_on_no_progress_duplicate_and_rotates_directions(isol
     assert "Do not repeat your previous reply or the same approach." in cont
     assert "substantively different" in cont
     assert "make a concrete change" in cont and "investigation step" in cont
-    assert "Suggested direction: Switch algorithm" in cont
+    assert "Reviewer advice: Try a different method." in cont
 
     state["stops"] = 3
     state["last_eval"] = {"decision": "discard", "metric": 1.0, "duplicate_of": None, "error": None}
+    state["advice"] = {"round": 3, "text": "Try another method."}
     cont2 = goal.continuation(state)
-    assert "Suggested direction: Profile the bottleneck" in cont2
     assert "Duplicate deliverable" not in cont2
+    assert "Reviewer advice: Try another method." in cont2
     assert cont2 != cont
-
-    state["stops"] = 4
-    cont3 = goal.continuation(state)
-    assert "Suggested direction: Switch algorithm" in cont3
 
     clean = dict(state)
     clean["stops"] = 1
     clean["no_progress_rounds"] = 0
     clean["last_eval"] = {"decision": "keep", "metric": 2.5, "delta": 1.5, "error": None}
+    clean.pop("advice", None)
+    assert goal.continuation(clean) == goal.KEEP_GOING
+    clean["advice"] = {"round": 1, "text": "Keep going."}
     fresh = goal.continuation(clean)
     assert "No-progress warning" not in fresh
     assert "Duplicate deliverable" not in fresh
@@ -146,16 +150,13 @@ def test_terminal_spec_goal_stuck_loop_steers_and_stops_at_max_rounds(isolated_h
                                                   .read_text(encoding="utf-8").splitlines())
                  if e.get("kind") == "user"]
         continuations = [text for text in users if text.startswith("Goal round")]
-        assert len(continuations) == 2
-        for cont in continuations:
-            assert cont != goal.KEEP_GOING
-            assert "Goal round" in cont
-            assert "No-progress warning:" in cont
-            assert "Do not repeat your previous reply" in cont
-        assert "Suggested direction: Profile and tune the pollers" in continuations[0]
-        assert "Suggested direction:" not in continuations[1]
-        assert "Duplicate deliverable: the last artifact is structurally identical to attempt 000." in continuations[0]
-        assert "Reviewer advice: Read competition discussions and try a different algorithm." in continuations[1]
+        assert len(continuations) == 1
+        assert users.count(goal.KEEP_GOING) == 1
+        cont = continuations[0]
+        assert "No-progress warning:" in cont
+        assert "Do not repeat your previous reply" in cont
+        assert "Duplicate deliverable: the last artifact is structurally identical to attempt 000." in cont
+        assert "Reviewer advice: Read competition discussions and try a different algorithm." in cont
 
         ledger = [json.loads(line) for line in
                   (d / ".state" / "goal" / "ledger.jsonl").read_text().splitlines() if line.strip()]
@@ -166,7 +167,8 @@ def test_terminal_spec_goal_stuck_loop_steers_and_stops_at_max_rounds(isolated_h
         assert all(row["decision"] == "discard" for row in attempts)
         assert not any(row["best_improved"] for row in attempts)
         requested = [json.dumps(request) for request in main.requests]
-        assert all("No-progress warning:" in body for body in requested[1:])
+        assert goal.KEEP_GOING in requested[1]
+        assert "No-progress warning:" in requested[2]
         assert "Read competition discussions and try a different algorithm." in requested[2]
     finally:
         main.close()

@@ -2048,11 +2048,7 @@ class Interactive:
             try:
                 message: str | None = text
                 attached = images or []
-                fresh = False
                 while message:
-                    if fresh and goal.fresh_round_context(self.dir):
-                        self.agent.reset_context()
-                    fresh = False
                     self._goal_round = goal.round_boundary_active(self.dir)
                     if not self.send(message, attached):
                         state = goal.status(self.dir)
@@ -2100,7 +2096,6 @@ class Interactive:
                         if decision.get("detail"):
                             self.renderer.notice(decision["detail"], "warn")
                         message = decision["message"]
-                        fresh = True
                         self.renderer.user(message)
                         continue
                     finished = True
@@ -2868,8 +2863,6 @@ class Interactive:
                     self.agent.load_prompt()
                     message = goal.setup_prompt(state) if state.get("mode") == "setup" else goal.continuation(state)
                     self.say("Goal resumed.")
-                    if goal.fresh_round_context(self.dir):
-                        self.agent.reset_context()
                     self.renderer.user(message)
                     self.start_turn(message)
             elif action == "done":
@@ -3889,8 +3882,7 @@ JSON_SCHEMA = 1          # of the events `-p --json` prints; raised when an even
 
 
 def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, message: str | None = None,
-                 overrides: dict[str, Any] | None = None, goal_mode: bool = False,
-                 fresh_context: bool = False) -> tuple[int, str]:
+                 overrides: dict[str, Any] | None = None, goal_mode: bool = False) -> tuple[int, str]:
     """Run a session without the interface. A new one works on its task.md; with *message* an earlier one gets that
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies. With
     *goal_mode* the session keeps taking turns while the /goal loop asks for one."""
@@ -3933,15 +3925,11 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         elif detail:
             renderer.notice(detail, "warn")
 
-    def run_goal_loop(agent: Agent, first: str, fresh_context: bool = False) -> tuple[int, str, str]:
+    def run_goal_loop(agent: Agent, first: str) -> tuple[int, str, str]:
         pending = first
         settings = session.load_settings()
         rc = 0
-        fresh = fresh_context
         while True:
-            if fresh and goal.fresh_round_context(session_dir):
-                agent.reset_context()
-            fresh = False
             status, summary = agent.submit(pending, on_cancel=stopped, interactive=False,
                                            goal_round=goal.round_boundary_active(session_dir))
             if status not in ("replied", "done"):
@@ -3964,7 +3952,6 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             goal_event(action, message, detail)
             if action == "continue":
                 pending = str(decision.get("message") or goal.KEEP_GOING)
-                fresh = True
                 rounds = int((goal.status(session_dir) or {}).get("stops") or 0)
                 if json_out is None:
                     renderer.notice(f"Goal continuing (round {rounds}).", "dim")
@@ -4022,7 +4009,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                 status, summary = agent.submit(message, on_cancel=stopped, interactive=False)
                 rc = 1 if status in ("error", "stopped_usage_limit") else 0
             else:
-                rc, status, summary = run_goal_loop(agent, message, fresh_context)
+                rc, status, summary = run_goal_loop(agent, message)
     except SessionBusy as exc:
         return startup_error(str(exc), "session_busy")
     except KeyboardInterrupt:

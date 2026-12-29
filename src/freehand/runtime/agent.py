@@ -1619,26 +1619,6 @@ class Agent:
         self.save_meta()
         return True
 
-    def reset_context(self) -> bool:
-        """Drop the conversation history between goal rounds while keeping the session's journal and state."""
-        with self._session_lock():
-            self.sync()
-            self.load_transcript_if_edited(when="between turns")
-            dropped = len(self.items)
-            if not dropped:
-                return False
-            self.items = []
-            self.request_ends = []
-            self.edited_pending = False
-            self._edit_tail.clear()
-            self.context_est = None
-            self.meta.pop("compaction_usage", None)
-            self.meta["last_context_tokens"] = 0
-            self.save_transcript()
-            self.save_meta()
-            self.journal("goal_context_reset", items=dropped)
-            return True
-
     def compact_context(self, *, force: bool = False, reason: str | None = None) -> bool:
         opts = _compaction.settings(self.cfg)
         before = _compaction.context_tokens(self)

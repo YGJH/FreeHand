@@ -2221,9 +2221,15 @@ def initial_message(text: str, state: dict[str, Any] | None = None) -> str:
 def continuation(state: dict[str, Any] | None) -> str:
     if not state or state.get("version") != 2:
         return KEEP_GOING
+    stops = int(state.get("stops") or 0)
+    advice = state.get("advice")
+    advice_text = ""
+    if isinstance(advice, dict) and advice.get("round") == stops and advice.get("text"):
+        advice_text = str(advice["text"])
+    if not advice_text:
+        return KEEP_GOING
     spec = state.get("spec") or {}
     success = spec.get("success") or {}
-    stops = int(state.get("stops") or 0)
     direction = str(success.get("direction") or "max")
     objective = " ".join(str(state.get("text") or spec.get("objective") or "").split())
     if len(objective) > 200:
@@ -2269,10 +2275,6 @@ def continuation(state: dict[str, Any] | None) -> str:
     budget_text = ("ignored by autonomy; run until achieved." if _ignore_budgets(state)
                    else "; ".join(remaining))
     directions = spec.get("directions") or DEFAULT_DIRECTIONS
-    advice = state.get("advice")
-    advice_text = ""
-    if isinstance(advice, dict) and advice.get("round") == stops and advice.get("text"):
-        advice_text = str(advice["text"])
     artifact = success.get("artifact")
     action = f"Write or update {artifact}" if artifact else "Update the workspace deliverable"
     action_line = f"{action}; the evaluator runs after this round; self-reported scores are ignored."
@@ -3115,13 +3117,6 @@ def round_boundary_active(session_dir: Path) -> bool:
     Setup and runner modes are excluded: setup must finish explicitly and the runner does not drive agent turns."""
     state = read(session_dir)
     return bool(state and state.get("active") and state.get("mode") not in ("setup", "runner"))
-
-
-def fresh_round_context(session_dir: Path) -> bool:
-    """Spec goal rounds start from a fresh transcript; durable state and the journal carry continuity."""
-    state = read(session_dir)
-    return bool(state and state.get("version") == 2 and state.get("active")
-                and state.get("mode") not in ("setup", "runner"))
 
 
 def advance(session_dir: Path, on_review: Callable[[], None] | None = None,

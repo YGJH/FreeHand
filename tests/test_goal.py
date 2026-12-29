@@ -993,12 +993,7 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
                  "Work toward this goal until it is achieved."):
         assert part in message
 
-    cont = goal.continuation(state)
-    assert "Goal round 1" in cont and "Rounds completed: 0" in cont
-    assert f"- Rules: {goal.DEFAULT_RULE}" in cont
-    assert "Verified best: score=1.0 (max)" in cont and "Direction A" in cont
-    assert "Acceptance: keep only a strict improvement of at least 1e-09 (max)" in cont
-    assert "5 of 5 rounds left" in cont and "self-reported scores are ignored" in cont
+    assert goal.continuation(state) == goal.KEEP_GOING
     state["stops"] = 1
     state["best"]["metric"] = 2.5
     state["last_eval"] = {"decision": "keep", "metric": 2.5, "delta": 1.5, "error": None}
@@ -1006,13 +1001,13 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
     state["advice"] = {"round": 1, "text": "Vectorize the inner loop."}
     cont = goal.continuation(state)
     assert "Goal round 2" in cont and "Verified best: score=2.5 (max) (delta +1.5)" in cont
-    assert "Last round: keep, metric 2.5, delta +1.5" in cont and "Suggested direction:" not in cont
+    assert "Last round: keep, metric 2.5, delta +1.5" in cont
+    assert f"- Rules: {goal.DEFAULT_RULE}" in cont
+    assert "Acceptance: keep only a strict improvement of at least 1e-09 (max)" in cont
     assert "Reviewer advice: Vectorize the inner loop." in cont
     assert "4 of 5 rounds left" in cont
     state["stops"] = 2
-    cont = goal.continuation(state)
-    assert "Reviewer advice" not in cont and "Direction A" in cont
-    assert "3 of 5 rounds left" in cont
+    assert goal.continuation(state) == goal.KEEP_GOING
 
 
 def test_reviewer_achieved_stops_goal_mode_by_default(isolated_home, tmp_path):
@@ -1428,12 +1423,12 @@ def test_terminal_goal_spec_end_to_end_baseline_rounds_target_and_invalid_spec(i
         assert len(main.requests) == 2
         users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
                  if i.get("role") == "user"]
-        assert len(users) == 1 and "Goal round 2" in users[0] and "Verified best: score=2.0" in users[0]
+        assert "Goal:" in users[0] and goal.KEEP_GOING in users
         journal_lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
         events = list(map(json.loads, journal_lines))
         journal_users = [e.get("text", "") for e in events if e.get("kind") == "user"]
         assert any("Baseline: metric 1.0" in row for row in journal_users)
-        assert any(e.get("kind") == "goal_context_reset" for e in events)
+        assert not any(e.get("kind") == "goal_context_reset" for e in events)
         assert len(_ledger(d)) == 3
         before = len(main.requests)
         app.handle("/goal --spec missing.json")
@@ -1482,7 +1477,7 @@ def test_terminal_goal_pause_resume_off_lifecycle(isolated_home, tmp_path):
                    what="terminal resumed goal runs another round")
         users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
                  if i.get("role") == "user"]
-        assert "Goal round 3" in users[-1]
+        assert users[-1] == goal.KEEP_GOING
 
         assert app.handle("/goal off") is None
         assert goal.status(d) is None
@@ -1537,10 +1532,10 @@ def test_web_goal_spec_end_to_end_target_pause_resume_off(isolated_home, tmp_pat
         web_dir = client.hub.controller(sid).dir
         web_events = [json.loads(line) for line in
                       (web_dir / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
-        assert any(e.get("kind") == "goal_context_reset" for e in web_events)
+        assert not any(e.get("kind") == "goal_context_reset" for e in web_events)
         assert int(counter.read_text()) == 3 and len(main.requests) == 2
         history = json.dumps(client.request(at)[1]["history"])
-        assert "Goal round 2" in history and "Verified best: score=2.0" in history
+        assert goal.KEEP_GOING in history
         # Invalid specs fail cleanly before any model call.
         before = len(main.requests)
         status, error = client.request(at + "/goal", {"text": "--spec missing.json"})
@@ -1830,6 +1825,7 @@ def test_rules_are_normalized_snapshotted_and_shown_in_every_spec_message(isolat
         "Keep experiments in the workspace.", "Be concise.", goal.DEFAULT_RULE]
     initial = goal.initial_message(state["text"], state)
     assert "Rules:\n- Keep experiments in the workspace.\n- Be concise.\n- " + goal.DEFAULT_RULE in initial
+    state["advice"] = {"round": 0, "text": "Keep the contract."}
     cont = goal.continuation(state)
     assert ("- Rules: Keep experiments in the workspace.; Be concise.; " + goal.DEFAULT_RULE) in cont
     assert "Rules: Keep experiments in the workspace. | Be concise. | " + goal.DEFAULT_RULE in \
@@ -1908,6 +1904,7 @@ def test_ignore_budgets_hides_spec_limits_from_initial_continuation_and_review(i
     assert "Budget: ignored by autonomy; continue until the goal is achieved." in initial
     for stale in ("1 rounds", "0 rounds", "$2.00", "30s", "by 20"):
         assert stale not in initial
+    ignored_state["advice"] = {"round": 1, "text": "Keep going."}
     cont = goal.continuation(ignored_state)
     assert "- Budget: ignored by autonomy; run until achieved." in cont
     for stale in ("Budget remaining", "0 of 1 rounds left", "cost limit", "left of", "$2.00"):
@@ -1926,6 +1923,7 @@ def test_ignore_budgets_hides_spec_limits_from_initial_continuation_and_review(i
     honored_state["stops"] = 1
     initial = goal.initial_message(honored_state["text"], honored_state)
     assert "Budget: 1 rounds, $2.00, 30s, by " in initial
+    honored_state["advice"] = {"round": 1, "text": "Keep going."}
     cont = goal.continuation(honored_state)
     assert "0 of 1 rounds left; cost limit $2.00; " in cont
     assert "s left of 30s; until " in cont
@@ -2016,7 +2014,7 @@ def test_spec_reviews_and_steers_every_round_by_default(isolated_home, tmp_path)
 
         first = goal.advance(session_dir)
         assert first["action"] == "continue"
-        assert "Suggested direction: Fallback direction B" in first["message"]
+        assert first["message"] == goal.KEEP_GOING
         assert "Reviewer advice:" not in first["message"] and len(reviewer.requests) == 0
         second = goal.advance(session_dir)
         assert second["action"] == "continue"

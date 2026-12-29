@@ -991,7 +991,7 @@ def cmd_goal(args: argparse.Namespace) -> int:
         json_out = sys.stdout if as_json else None
         rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=message,
                                       overrides={k: v for k, v in overrides.items() if k not in bound},
-                                      goal_mode=True, fresh_context=goal.fresh_round_context(d))
+                                      goal_mode=True)
         state = goal.status(d)
         if state and state.get("mode") == "runner" and state.get("active"):
             return _run_runner_supervisor(d, as_json, resumed=True)

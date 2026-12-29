@@ -417,9 +417,10 @@ def test_terminal_goal_auto_setup_end_to_end(isolated_home, tmp_path):
         assert len(main.requests) == 2
         users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
                  if i.get("role") == "user"]
-        assert len(users) == 1 and "Goal: raise the score to five" in users[0]
-        assert "Do not talk to other competitors." in users[0]
-        assert "Frozen files" in users[0] and "goal/evaluate.py" in users[0]
+        goal_users = [text for text in users if "Goal: raise the score to five" in text]
+        assert len(goal_users) == 1
+        assert "Do not talk to other competitors." in goal_users[0]
+        assert "Frozen files" in goal_users[0] and "goal/evaluate.py" in goal_users[0]
         journal_users = [e.get("text", "") for e in map(json.loads, (d / "log" / "journal.jsonl")
                                                         .read_text(encoding="utf-8").splitlines())
                          if e.get("kind") == "user"]
@@ -478,7 +479,7 @@ def test_cli_goal_run_auto_end_to_end_ignores_budget_and_achieves(isolated_home,
         assert [row["metric"] for row in _ledger(d)] == [1.0, 2.0, 5.0]
         users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
                  if i.get("role") == "user"]
-        assert len(users) == 1 and "Goal round 2" in users[0]
+        assert any("raise the score to five" in user for user in users) and goal.KEEP_GOING in users
         journal_users = [e.get("text", "") for e in map(json.loads, (d / "log" / "journal.jsonl")
                                                         .read_text(encoding="utf-8").splitlines())
                          if e.get("kind") == "user"]

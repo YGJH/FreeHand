@@ -128,8 +128,9 @@ Goal sessions also enable rolling context compaction by default (`threshold_toke
 config sets `compaction` explicitly. Before summarizing, goal mode prunes older tool outputs to short placeholders
 while keeping recent results (`tool_output_max_chars` defaults to 2048 in goal mode). Goal sessions and runner workers
 use the shorter goal system prompt in `src/freehand/goal_prompts/system.md`;
-normal sessions keep `src/freehand/prompt.md`. Spec goal rounds start from a fresh transcript; the durable goal
-state and journal carry continuity between rounds.
+normal sessions keep `src/freehand/prompt.md`. Spec goal rounds keep one working transcript across rounds: the
+first prompt and reviewer-steered rounds carry the full goal contract and advice, while other continuation rounds
+send only the short keep-going line.
 While a goal loop is active, a round ends normally after 100 tool calls or 1800 seconds of one turn
 (`goal_round_tool_calls` and `goal_round_seconds` in the session's `config.json`), so the evaluator and reviewer run
 periodically even while the model keeps issuing tool calls. These are soft thresholds checked after a complete tool
@@ -191,18 +192,18 @@ best and last metric, `/goal pause` and
 `/goal resume` pause and continue from the ledger, `/goal done` marks the goal achieved, `/goal final` runs the
 final gate once, and `/goal off` clears the goal. Interrupting a turn pauses the goal instead of clearing it.
 
-Spec-mode continuations are stateful: each round carries the round number, verified best, the acceptance
-threshold (`min_delta` and direction), last result, no-progress count, reviewer steering advice (or the rotated
-suggested direction when there is no reviewer advice) and budget remaining; they never send the legacy
-`keep going, don't give up.` line. When no-progress rounds accumulate or the deliverable repeats (structurally
-identical artifact), the continuation adds a no-progress warning, a duplicate warning naming the matching
-attempt, and a directive not to repeat the previous reply or approach and to try a meaningfully different method
-or gather new evidence before replying. If `review.stall_rounds` is omitted it defaults to 2 no-progress rounds,
-so the configured reviewer is asked to steer by the second stuck round; an explicit null disables that trigger.
+Spec-mode continuations are short by default: the initial spec message and reviewer-steered rounds carry the
+goal contract, verified best, acceptance threshold (`min_delta` and direction), last result, budget remaining and
+reviewer advice; ordinary continuation rounds send only `keep going, don't give up.` The working transcript is
+kept across rounds, so the agent retains its earlier work and experiment state while older tool outputs are pruned
+and compaction applies. On reviewer-steered rounds, accumulated no-progress rounds or a repeated deliverable also
+add a no-progress warning, a duplicate warning naming the matching attempt, and a directive not to repeat the
+previous reply or approach. If `review.stall_rounds` is omitted it defaults to 2 no-progress rounds, so the
+configured reviewer is asked to steer by the second stuck round; an explicit null disables that trigger.
 `rules` defaults to `["Do not talk to other competitors."]`. When the spec sets `rules`, it must be a list of
 non-empty strings; the default rule is appended if no rule already matches it (ignoring case and a trailing
-period). The rules are normalized into the spec snapshot and hash, listed in the initial spec message and each
-continuation, included in reviewer state summaries, and shown in the goal report header.
+period). The rules are normalized into the spec snapshot and hash, listed in the initial spec message and
+reviewer-steered continuations, included in reviewer state summaries, and shown in the goal report header.
 
 `autonomy` defaults to `{"until_achieved": false, "needs_human_pauses": true, "ignore_budgets": false}`. With
 `until_achieved` true, non-fatal progress pausing keeps going instead: the no-progress policy (`on_no_progress`
