@@ -76,6 +76,24 @@ def test_tool_output_default_cap_is_8192_chars_and_zero_disables_it(tmp_path):
     assert "chars truncated" not in whole and "2000\n[exit 0" in whole
 
 
+def test_round_journal_records_batch_size_and_tool_output_size(tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="printf aaaa"), call("bash", 2, command="printf bbbbbb")],
+                         [say("done")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    outputs = [i["output"] for i in transcript(h) if i.get("type") == "function_call_output"]
+    total = sum(len(o) for o in outputs)
+    events = [json.loads(line) for line in (h / "log" / "journal.jsonl").read_text().splitlines()]
+    rounds = [e for e in events if e["kind"] == "round"]
+    assert [(e["tool_calls"], e["tool_output_chars"]) for e in rounds] == [(2, total)]
+    m = meta(h)
+    assert (m["tool_batches"], m["tool_output_chars"]) == (1, total)
+    assert f"2 tool calls, {total} chars output" in (h / "log" / "harness.log").read_text()
+
+
 def test_loop_runs_bash_then_finishes_and_carries_reasoning(tmp_path):
     srv = FakeResponses([
         [say("Let me create the file."), call("bash", 1, command="echo hello > hello.txt && cat hello.txt && ls")],

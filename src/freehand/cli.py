@@ -837,7 +837,8 @@ def _run_runner_supervisor(d: Path, as_json: bool, *, resumed: bool = False) -> 
     if not summary:
         summary = goal.describe(shown).replace("\n", " · ") if shown else ""
     meta = session.info(d).get("meta") or {}
-    usage = {k: int(meta.get(k) or 0) for k in ("model_calls", "tool_calls", "input_tokens",
+    usage = {k: int(meta.get(k) or 0) for k in ("model_calls", "tool_calls", "tool_batches",
+                                                "tool_output_chars", "input_tokens",
                                                 "cached_tokens", "cache_write_tokens", "output_tokens")}
     usage["cost_usd"] = float(meta.get("cost_usd") or 0.0)
     if as_json:

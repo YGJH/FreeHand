@@ -2570,8 +2570,9 @@ class Interactive:
         grid.add_row("Account", plan_text(self.agent))
         grid.add_row("Credentials", " · ".join(self.credentials()) or Text("none: /login", style="warn"))
         grid.add_row("Context", f"{used:,} tokens" + (f" of {window:,} ({100 * used / window:.0f}%)" if window else ""))
-        grid.add_row("This session", f"model calls {m['model_calls']} · tool calls {m['tool_calls']} · context edits "
-                                     f"{m['transcript_edits']}")
+        grid.add_row("This session", f"model calls {m['model_calls']} · tool calls {m['tool_calls']} · tool batches "
+                                     f"{m.get('tool_batches', 0)} · tool output {m.get('tool_output_chars', 0):,} chars "
+                                     f"· context edits {m['transcript_edits']}")
         grid.add_row("Tokens", f"in {m['input_tokens']:,}{cached} · out {m['output_tokens']:,}" +
                      (f" · {cost_text(self.agent)}" if cost_text(self.agent) else ""))
         servers = len(mcp.servers(session.load_settings()))
@@ -2981,7 +2982,8 @@ class Interactive:
             cost = f" · {cost_text(self.agent)}" if cost_text(self.agent) else ""
             calls = m["model_calls"]
             self.say(f"This session: {calls} model call{'s' * (calls != 1)} · in {m['input_tokens']:,}{cached} · "
-                     f"out {m['output_tokens']:,}{cost}")
+                     f"out {m['output_tokens']:,}{cost} · {m.get('tool_batches', 0)} tool batches, "
+                     f"{m.get('tool_output_chars', 0):,} chars of tool output")
             if m.get("auth") == "chatgpt":           # the plan's limits are ChatGPT's to show
                 self.say(f"Your ChatGPT plan's usage: {auth.USAGE_URL}", "dim")
         elif cmd == "/login":
@@ -3997,7 +3999,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     if json_out is not None:
         result = {"type": "result", "status": status, "summary": summary,
                   "session": str(session_dir), "model": agent.cfg.get("model"),
-                  "usage": {k: meta.get(k) for k in ("model_calls", "tool_calls", "input_tokens", "cached_tokens",
+                  "usage": {k: meta.get(k) for k in ("model_calls", "tool_calls", "tool_batches",
+                                                     "tool_output_chars", "input_tokens", "cached_tokens",
                                                      "cache_write_tokens", "output_tokens", "cost_usd")}}
         if goal_mode:
             if goal_result and goal_result[-1]:

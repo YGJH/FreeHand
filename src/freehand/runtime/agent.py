@@ -808,7 +808,7 @@ class Agent:
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
             "cost_usd": 0.0,
             "last_context_tokens": 0, "model_latency_s": 0.0, "throttle_waits": 0, "throttle_wait_s": 0.0,
-            "tool_calls": 0, "bash_calls": 0, "patches": 0, "images": 0,
+            "tool_calls": 0, "bash_calls": 0, "tool_batches": 0, "tool_output_chars": 0, "patches": 0, "images": 0,
             "restarts": 0, "crashes": 0, "transcript_edits": 0, "config_reloads": 0, "prompt_reloads": 0,
             "src_hash": "", "transcript_sha": "", "version": VERSION, "cost_known": True,
             "session_id": uuid.uuid4().hex, "auth": None,
@@ -2387,6 +2387,7 @@ class Agent:
                 self.notes.append(f"[harness] the model response was cut off: {json.dumps(resp.get('incomplete_details'))}")
             if reply:
                 self.journal("assistant", text=reply)
+            round_chars = 0
             for k, call in enumerate(calls, 1):
                 self._check_cancel()
                 name = call.get("name")
@@ -2419,6 +2420,7 @@ class Agent:
                         self.journal("tool_error", tool=name, error=result[:3000])
                     if self._last_tool_bg is not None:
                         bg_job, self._last_tool_bg = self._last_tool_bg, None
+                round_chars += len(result)
                 self.items.append(self.provider.tool_result(call.get("call_id"), result))
                 if bg_job is not None:
                     self.observe("tool_background", job=bg_job["id"], pid=bg_job["pid"], name=name, args=args,
@@ -2426,6 +2428,10 @@ class Agent:
                                  elapsed=round(now() - bg_job["t1"], 1))
                 else:
                     self.observe("tool_end", name=name, args=args, result=result)
+            if calls:
+                m["tool_batches"] += 1
+                m["tool_output_chars"] += round_chars
+                self.journal("round", tool_calls=len(calls), tool_output_chars=round_chars, items=len(self.items))
             # The next disposable session imports the new tool output too. Keep this estimate out of billing.
             if calls and self.cfg.get("provider") == _providers.COPILOT:
                 self.context_est = m["last_context_tokens"] + _compaction.estimate(self.items[response_start:])
@@ -2441,7 +2447,8 @@ class Agent:
                 self.append_note(self.status_line())
             self.save_transcript()
             self.save_meta()
-            self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
+            self.log(self.status_line()[10:]
+                     + f" | {len(calls)} tool calls, {round_chars} chars output | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
                 if self._has_background():
