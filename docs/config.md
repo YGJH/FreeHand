@@ -447,8 +447,13 @@ repository, and the model never sees its output. The boolean `status_line` of a 
 Each session directory has a `config.json` with the settings it runs with, copied from the above when it is
 created. Its keys, with one line each, are under `_doc` in `DEFAULT_CONFIG`
 ([`runtime/agent.py`](../src/freehand/runtime/agent.py)): among them `max_turns`, `max_cost_usd`,
-`pricing_per_token`, `context_window`, `tool_output_max_chars` and `writable_roots`. Edit it between runs to change
-one session only.
+`pricing_per_token`, `context_window`, `tool_output_max_chars`, `tool_output_max_line_chars`,
+`shell_output_max_chars` and `writable_roots`. Edit it between runs to change one session only.
+
+Tool results are capped at `tool_output_max_chars` characters (default 8192) after every line longer than
+`tool_output_max_line_chars` (default 500) is shortened in the middle. The full output stays under the session's
+`log/outputs/`, named in the truncation note. Set either key to `0` to turn that limit off. Your own `!command`
+output uses `shell_output_max_chars` (default 40000) instead of the tool cap.
 
 `max_turns` limits agent loop iterations per run or user message, not across the whole session. Headless sessions
 (default `1000`) get a fresh budget on each resume; interactive sessions default to `null` (no cap). Session turn

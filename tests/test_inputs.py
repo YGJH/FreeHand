@@ -447,3 +447,19 @@ def test_find_images_handles_multi_extension_and_apostrophe_edge_cases(tmp_path)
     ]
     assert problems == []
     assert inputs.find_images(r"foo\\ bar.png", tmp_path) == ([], [])
+
+
+def test_person_shell_output_uses_its_own_cap_not_the_tool_cap(tmp_path):
+    from freehand import control, session
+    c = control.Controller(session.create(tmp_path, interactive=True), tmp_path)
+    c.closed = True
+    try:
+        c.agent.cfg["tool_output_max_chars"] = 100
+        c.agent.cfg["shell_output_max_chars"] = 4000
+        whole = c.shell("seq 1 600", share=False)
+        assert whole["output"].endswith("600") and "chars truncated" not in whole["output"]
+        c.agent.cfg["shell_output_max_chars"] = 1000
+        capped = c.shell("seq 1 600", share=False)
+        assert "chars truncated" in capped["output"]
+    finally:
+        c.closed = True

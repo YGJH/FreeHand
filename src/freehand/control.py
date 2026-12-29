@@ -22,7 +22,7 @@ from typing import Any, Callable, NamedTuple
 from freehand import attachments, connections, export, goal, hooks, inputs, questions, session, ui
 from freehand.runtime import imagefiles, osutil, providers
 from freehand.runtime.agent import (Agent, Cancelled, LONG_CONTEXT_ABOVE, PRICING, SessionBusy, base_model,
-                                    cached_pricing, image_part, plan_signs)
+                                    cached_pricing, image_part, output_limit, plan_signs)
 from freehand.snapshots import SnapshotError, Snapshots
 from freehand.suggestions import Suggestions
 
@@ -1361,7 +1361,7 @@ class Controller:
 
         try:
             self.emit({"type": "shell_start", "command": command})
-            rc, output = inputs.run_shell(command, self.cwd, int(self.agent.cfg.get("tool_output_max_chars") or 40000),
+            rc, output = inputs.run_shell(command, self.cwd, output_limit(self.agent.cfg, "shell_output_max_chars"),
                                           started=started)
         finally:
             with self.lock:

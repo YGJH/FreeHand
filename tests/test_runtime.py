@@ -45,6 +45,37 @@ def test_truncate_middle_keeps_head_and_tail(tmp_path):
     assert mod.truncate_middle("short", 50, None) == "short"
 
 
+def test_long_tool_output_lines_are_folded_and_the_full_output_stays_on_disk(tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="yes a | head -n 1200 | tr -d '\\n'")], [say("done")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    out = next(i for i in transcript(h) if i.get("type") == "function_call_output")["output"]
+    assert "…[700 chars omitted]…" in out
+    assert "1 lines shortened, 700 chars omitted" in out
+    assert "a" * 1200 not in out
+    assert "a" * 1200 in (h / "log" / "outputs" / "t001_c1.txt").read_text()
+
+
+def test_tool_output_default_cap_is_8192_chars_and_zero_disables_it(tmp_path):
+    def run(config):
+        srv = FakeResponses([[call("bash", 1, command="seq 1 2000")], [say("done")]])
+        try:
+            h = make_session(tmp_path / str(len(config)), srv.url, **config)
+            assert load_runtime(h).Agent(h).run() == 0
+            return h, next(i for i in transcript(h) if i.get("type") == "function_call_output")["output"]
+        finally:
+            srv.close()
+
+    h, out = run({})
+    assert "chars truncated; full output:" in out and len(out) < 8500
+    assert "seq 1 2000" in (h / "log" / "outputs" / "t001_c1.txt").read_text() and "\n2000" in out
+    _, whole = run({"tool_output_max_chars": 0})
+    assert "chars truncated" not in whole and "2000\n[exit 0" in whole
+
+
 def test_loop_runs_bash_then_finishes_and_carries_reasoning(tmp_path):
     srv = FakeResponses([
         [say("Let me create the file."), call("bash", 1, command="echo hello > hello.txt && cat hello.txt && ls")],

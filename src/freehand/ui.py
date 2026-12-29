@@ -45,7 +45,7 @@ from rich.text import Text
 from freehand import (__version__, attachments, brand, cli, connections, export, goal, hooks, inputs, meter, questions,
                       session, style, tui, updates, usercommands)
 from freehand.runtime import auth, osutil, providers
-from freehand.runtime.agent import PRICING, Agent, Cancelled, SessionBusy, base_model, image_part, plan_signs
+from freehand.runtime.agent import (PRICING, Agent, Cancelled, SessionBusy, base_model, image_part, output_limit, plan_signs)
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots, warm_async
 from freehand.terminal_theme import TerminalTheme
 
@@ -1964,7 +1964,7 @@ class Interactive:
         command = text[1:].strip() if share else text[2:].strip()
         if not command:
             return
-        limit = int(self.agent.cfg.get("tool_output_max_chars") or 40000)
+        limit = output_limit(self.agent.cfg, "shell_output_max_chars")
         procs: list[Any] = []
         try:
             if self.prompt is None:                       # no screen to keep alive (a test, a pipe)

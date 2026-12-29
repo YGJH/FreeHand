@@ -209,7 +209,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "bash_timeout_s": 120,
     "cache_keepalive_s": 240,
     "cache_keepalive_max": None,
-    "tool_output_max_chars": 40000,
+    "tool_output_max_chars": 8192,
+    "tool_output_max_line_chars": 500,
+    "shell_output_max_chars": 40000,
     "image_max_bytes": 4000000,
     "status_line": True,
     "max_turns": 1000,
@@ -255,7 +257,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "cache_keepalive_max": "most refreshes during one command; null = as many as cost less than writing the "
                                "context again at the model's prices",
         "tool_output_max_chars": "a tool result longer than this is truncated in the middle in the transcript; "
-                                 "the full text is saved under log/outputs/",
+                                 "the full text is saved under log/outputs/; 0 = no limit",
+        "tool_output_max_line_chars": "a single output line longer than this is shortened in the middle before the "
+                                      "whole result is limited; 0 = keep long lines whole",
+        "shell_output_max_chars": "output of your own !command longer than this is truncated in the middle for "
+                                  "display; 0 = no limit",
         "image_max_bytes": "largest image file attached from the person's message (pasted, dropped or named)",
         "status_line": "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn",
         "max_turns": "maximum loop iterations per run or user message; null = unlimited",
@@ -561,6 +567,12 @@ def user_message(parts: list[dict[str, Any]]) -> dict[str, Any]:
     return {"type": "message", "role": "user", "content": parts}
 
 
+def output_limit(cfg: dict[str, Any], key: str) -> int:
+    """A character limit from config, falling back to DEFAULT_CONFIG; 0 turns that limit off."""
+    value = cfg.get(key)
+    return int(DEFAULT_CONFIG[key] if value is None else value)
+
+
 def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
     if limit <= 0 or len(text) <= limit:
         return text
@@ -569,6 +581,26 @@ def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
     removed = len(text) - head - tail
     where = f"; full output: {full_path}" if full_path else ""
     return text[:head] + f"\n…[{removed} chars truncated{where}]…\n" + text[-tail:]
+
+
+def shorten_long_lines(text: str, limit: int) -> str:
+    """Middle-truncate every line longer than *limit*, naming the folded lines and omitted characters."""
+    if limit <= 0:
+        return text
+    lines = text.split("\n")
+    folded = omitted = 0
+    for i, line in enumerate(lines):
+        if len(line) <= limit:
+            continue
+        head = limit // 2
+        tail = limit - head
+        cut = len(line) - head - tail
+        folded += 1
+        omitted += cut
+        lines[i] = line[:head] + f"…[{cut} chars omitted]…" + line[-tail:]
+    if not folded:
+        return text
+    return "\n".join(lines) + f"\n…[{folded} lines shortened, {omitted} chars omitted]…"
 
 
 class ModelError(Exception):
@@ -1777,7 +1809,8 @@ class Agent:
         extra = {"background": True, "job": job} if background else {}
         self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1),
                      chars=len(text), output=str(outfile), **extra)
-        shown = truncate_middle(text, int(self.cfg.get("tool_output_max_chars") or 40000), str(outfile))
+        text = shorten_long_lines(text, output_limit(self.cfg, "tool_output_max_line_chars"))
+        shown = truncate_middle(text, output_limit(self.cfg, "tool_output_max_chars"), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 
