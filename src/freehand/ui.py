@@ -2044,6 +2044,7 @@ class Interactive:
                 message: str | None = text
                 attached = images or []
                 while message:
+                    self._goal_round = goal.round_boundary_active(self.dir)
                     if not self.send(message, attached):
                         state = goal.status(self.dir)
                         if state and state.get("active"):
@@ -2204,7 +2205,8 @@ class Interactive:
                 self.agent.save_meta()
 
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped,
+                                                goal_round=getattr(self, "_goal_round", False))
         except (Cancelled, KeyboardInterrupt):
             self.agent.tools_gate = None
             self._said = ""
@@ -3894,7 +3896,8 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         settings = session.load_settings()
         rc = 0
         while True:
-            status, summary = agent.submit(pending, on_cancel=stopped, interactive=False)
+            status, summary = agent.submit(pending, on_cancel=stopped, interactive=False,
+                                           goal_round=goal.round_boundary_active(session_dir))
             if status not in ("replied", "done"):
                 state = goal.status(session_dir)
                 if state and state.get("active"):

@@ -3086,6 +3086,13 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
     return result
 
 
+def round_boundary_active(session_dir: Path) -> bool:
+    """Whether an active goal loop owns the next turn and may end it at a round boundary.
+    Setup and runner modes are excluded: setup must finish explicitly and the runner does not drive agent turns."""
+    state = read(session_dir)
+    return bool(state and state.get("active") and state.get("mode") not in ("setup", "runner"))
+
+
 def advance(session_dir: Path, on_review: Callable[[], None] | None = None,
             settings: dict[str, Any] | None = None, *, cost_usd: float | None = None) -> dict[str, Any]:
     """After a normal stop: evaluate the round, decide, and return what the interface should do next."""

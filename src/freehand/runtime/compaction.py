@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from typing import Any
 
 DEFAULTS = {"enabled": False, "threshold_tokens": None, "reserve_tokens": 16384, "keep_recent_tokens": 20000}
@@ -72,6 +73,24 @@ class SummaryRequest:
         else:
             # In particular, the active HTTP stream must remain reachable by Agent.cancel().
             setattr(self.agent, name, value)
+
+
+GOAL_ROUND_KEYS = ("goal_round_tool_calls", "goal_round_seconds")
+
+
+def validate_goal_round(data: dict[str, Any]) -> None:
+    """Validate the goal round boundary limits; null or 0 disables a boundary."""
+    for key in GOAL_ROUND_KEYS:
+        if key not in data or data[key] is None:
+            continue
+        value = data[key]
+        if key == "goal_round_tool_calls":
+            if type(value) is not int or not 0 <= value <= 2**53 - 1:
+                raise ValueError(f"{key} must be a non-negative integer or null")
+            continue
+        if (isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                or not 0 <= value <= 2**53 - 1):
+            raise ValueError(f"{key} must be a finite non-negative number or null")
 
 
 def validate(value: Any) -> dict[str, Any]:

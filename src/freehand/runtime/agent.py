@@ -980,13 +980,7 @@ class Agent:
             _compaction.validate(data.get("compaction"))
             if "progress_updates" in data and type(data["progress_updates"]) is not bool:
                 raise ValueError("progress_updates must be true or false")
-            for key in ("goal_round_tool_calls", "goal_round_seconds"):
-                value = data.get(key)
-                if value is None:
-                    continue
-                if (isinstance(value, bool) or not isinstance(value, (int, float))
-                        or value != value or value < 0):
-                    raise ValueError(f"{key} must be a number >= 0 or null")
+            _compaction.validate_goal_round(data)
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
             return
@@ -2093,10 +2087,12 @@ class Agent:
                 self.save_meta()
 
     def submit(self, text: str, images: list[dict[str, Any]] | None = None, clear_cancel: bool = True,
-               on_cancel: Callable[[], None] | None = None, *, interactive: bool = True) -> tuple[str, str]:
+               on_cancel: Callable[[], None] | None = None, *, interactive: bool = True,
+               goal_round: bool = False) -> tuple[str, str]:
         """Add the person's message (and any images) and run one turn. Returns (status, summary or reply
         text). A turn the person stops is tidied here (*on_cancel*, by default interrupted()) before Cancelled or
-        KeyboardInterrupt goes on to the caller."""
+        KeyboardInterrupt goes on to the caller. With *goal_round* the turn is one round of an active goal loop,
+        so *goal_round_tool_calls* and *goal_round_seconds* can end it normally for evaluation."""
         with self._session_lock():
             try:
                 self.sync()                 # first, so that a stop before the turn began tidies the session as it is
@@ -2111,7 +2107,7 @@ class Agent:
                 self.save_transcript()
                 if self.edited_pending:
                     self.save_meta()
-                status, summary = self.run_turn(interactive=interactive)
+                status, summary = self.run_turn(interactive=interactive, goal_round=goal_round)
                 if status == "done":  # A headless follow-up still replies within a resumable session.
                     status = "replied"
             except (Cancelled, KeyboardInterrupt):
@@ -2141,35 +2137,30 @@ class Agent:
         self.save_transcript()
         self.save_meta()
 
-    def _goal_round_due(self, start_calls: int, start: float) -> bool:
-        """Whether a goal round has run long enough that the goal loop should evaluate and start the next one."""
+    def _goal_round_boundary(self, start_calls: int, start: float) -> tuple[str, int, float] | None:
+        """The round boundary reason and counts once a goal round has run long enough, or None."""
         calls = int(self.meta.get("tool_calls") or 0) - start_calls
         elapsed = time.monotonic() - start
         limit_calls = self.cfg.get("goal_round_tool_calls")
         limit_s = self.cfg.get("goal_round_seconds")
-        if (isinstance(limit_calls, (int, float)) and not isinstance(limit_calls, bool)
-                and limit_calls > 0 and calls >= limit_calls):
-            reason = "tool_calls"
-        elif (isinstance(limit_s, (int, float)) and not isinstance(limit_s, bool)
+        if (type(limit_calls) is int and limit_calls > 0 and calls >= limit_calls):
+            return "tool_calls", calls, round(elapsed, 1)
+        if (isinstance(limit_s, (int, float)) and not isinstance(limit_s, bool)
               and limit_s > 0 and elapsed >= limit_s):
-            reason = "seconds"
-        else:
-            return False
-        self.journal("goal_round_boundary", reason=reason, tool_calls=calls, seconds=round(elapsed, 1))
-        return True
+            return "seconds", calls, round(elapsed, 1)
+        return None
 
-    def run_turn(self, interactive: bool = False) -> tuple[str, str]:
+    def run_turn(self, interactive: bool = False, goal_round: bool = False) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
-        condition is reached."""
+        condition is reached. A *goal_round* turn also ends normally once a goal round boundary is reached."""
         # A session can move between an interactive interface and a headless script.
         if self._interactive != interactive:
             self._interactive = interactive
             if self.user_input is not None:
                 self.load_prompt()
         persistent = self.cfg.get("reasoning_effort") == "persistent"
-        deadline = latest_deadline(self.items) if persistent and not interactive else None
-        goal_mode = _compaction.GOAL_PROMPT_MARKER in self.prompt
+        deadline = latest_deadline(self.items) if persistent and (not interactive or goal_round) else None
         round_calls = int(self.meta.get("tool_calls") or 0)
         round_t0 = time.monotonic()
         # Keep session-wide turn numbers while giving each run its own loop budget.
@@ -2424,10 +2415,19 @@ class Agent:
                     self._wait_background()
                     continue
                 return ("replied" if interactive else "done"), reply
-            # Goal mode: without a periodic round boundary an endless tool-call loop never lets the goal loop run
-            # the evaluator, record a round, or apply its budgets and reviews.
-            if goal_mode and calls and self._goal_round_due(round_calls, round_t0):
-                return ("replied" if interactive else "done"), reply
+            # An endless tool-call loop would never let an active goal loop evaluate a round. Only goal-loop
+            # callers opt in, and a running background command or a hard stop takes precedence.
+            if calls and goal_round:
+                boundary = self._goal_round_boundary(round_calls, round_t0)
+                if boundary is not None and not self._has_background():
+                    if self.meta["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
+                        continue
+                    if self._budget_stop():
+                        continue
+                    self._check_cancel()
+                    reason, count, seconds = boundary
+                    self.journal("goal_round_boundary", reason=reason, tool_calls=count, seconds=seconds)
+                    return ("replied" if interactive else "done"), reply
 
 
 def main() -> int:

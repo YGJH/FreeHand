@@ -385,8 +385,11 @@ def validate_advanced(values: dict) -> None:
         elif key == "stream_idle_timeout_ms":
             require(type(value) is int and 1 <= value <= 86400000, f"{key} must be 1–86400000 milliseconds.")
         elif key in ("goal_round_tool_calls", "goal_round_seconds"):
-            require(type(value) in (int, float) and 0 <= value <= 10_000_000,
-                    f"{key} must be 0 or a positive number.")
+            from freehand.runtime.compaction import validate_goal_round
+            try:
+                validate_goal_round({key: value})
+            except ValueError as exc:
+                require(False, str(exc))
         elif key == "unbounded_connection_retries":
             require(type(value) is bool, f"{key} must be true or false.")
         else:

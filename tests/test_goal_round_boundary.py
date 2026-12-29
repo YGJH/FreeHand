@@ -1,23 +1,23 @@
-"""Goal mode ends a turn after a bounded number of tool calls or seconds so the goal loop can evaluate the round."""
+"""Goal mode ends a round after a bounded number of tool calls or seconds so the goal loop can evaluate it."""
 from __future__ import annotations
 
 import io
 import json
 import sys
+import threading
+import time
 from pathlib import Path
+
+import pytest
 
 from fakes import FakeResponses, call, load_runtime, make_session, meta, say
 from repl_driver import wait_until
-from freehand import goal, session
+from freehand import goal, session, workbench
 
 
 def _journal(h: Path) -> list[dict]:
     lines = (h / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
     return [json.loads(line) for line in lines if line.strip()]
-
-
-def _goal_prompt(h: Path) -> None:
-    (h / "prompt.md").write_text("Goal mode: follow the current goal.\n", encoding="utf-8")
 
 
 def _write_script(project: Path, name: str, body: str) -> str:
@@ -68,7 +68,7 @@ def _interactive(d: Path, cwd: Path):
                           console=Console(file=io.StringIO(), width=120))
 
 
-def test_goal_mode_ends_the_turn_at_the_tool_call_boundary(tmp_path):
+def test_goal_round_ends_at_the_tool_call_boundary(tmp_path):
     srv = FakeResponses([
         [call("bash", 1, command="true")],
         [call("bash", 2, command="true")],
@@ -76,23 +76,22 @@ def test_goal_mode_ends_the_turn_at_the_tool_call_boundary(tmp_path):
     ])
     try:
         h = make_session(tmp_path, srv.url, goal_round_tool_calls=2)
-        _goal_prompt(h)
         mod = load_runtime(h)
-        assert mod.Agent(h).run() == 0
+        agent = mod.Agent(h)
+        agent.start()
+        assert agent.submit("go", interactive=False, goal_round=True) == ("replied", "")
         m = meta(h)
-        assert m["status"] == "done" and m["tool_calls"] == 2 and len(srv.requests) == 2
+        assert m["tool_calls"] == 2 and len(srv.requests) == 2
         boundary = [e for e in _journal(h) if e["kind"] == "goal_round_boundary"]
         assert boundary and boundary[-1]["reason"] == "tool_calls" and boundary[-1]["tool_calls"] == 2
         # The next round resumes the same session normally.
-        agent = mod.Agent(h)
-        agent.start()
-        assert agent.submit("continue") == ("replied", "finished")
+        assert agent.submit("continue", interactive=False, goal_round=True) == ("replied", "finished")
         assert len(srv.requests) == 3
     finally:
         srv.close()
 
 
-def test_goal_mode_ends_the_turn_at_the_time_boundary(tmp_path):
+def test_goal_round_ends_at_the_time_boundary(tmp_path):
     srv = FakeResponses([
         [call("bash", 1, command="sleep 0.2")],
         [call("bash", 2, command="true")],
@@ -100,17 +99,18 @@ def test_goal_mode_ends_the_turn_at_the_time_boundary(tmp_path):
     ])
     try:
         h = make_session(tmp_path, srv.url, goal_round_tool_calls=None, goal_round_seconds=0.05)
-        _goal_prompt(h)
-        assert load_runtime(h).Agent(h).run() == 0
-        m = meta(h)
-        assert m["status"] == "done" and m["tool_calls"] == 1 and len(srv.requests) == 1
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        assert agent.submit("go", interactive=False, goal_round=True) == ("replied", "")
+        assert meta(h)["tool_calls"] == 1 and len(srv.requests) == 1
         boundary = [e for e in _journal(h) if e["kind"] == "goal_round_boundary"]
         assert boundary and boundary[-1]["reason"] == "seconds"
     finally:
         srv.close()
 
 
-def test_round_boundary_only_applies_to_goal_mode(tmp_path):
+def test_round_boundary_requires_the_goal_loop_opt_in(tmp_path):
     srv = FakeResponses([
         [call("bash", 1, command="true")],
         [call("bash", 2, command="true")],
@@ -118,18 +118,115 @@ def test_round_boundary_only_applies_to_goal_mode(tmp_path):
     ])
     try:
         h = make_session(tmp_path, srv.url, goal_round_tool_calls=1, goal_round_seconds=0.0001)
-        assert load_runtime(h).Agent(h).run() == 0
-        m = meta(h)
-        assert m["status"] == "done" and m["tool_calls"] == 2 and len(srv.requests) == 3
+        (h / "prompt.md").write_text("Goal mode: follow the current goal.\n", encoding="utf-8")
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        # A goal prompt alone (runner workers, paused goals, a direct resume) does not force a boundary.
+        assert agent.submit("go", interactive=False) == ("replied", "finished")
+        assert meta(h)["tool_calls"] == 2 and len(srv.requests) == 3
         assert not [e for e in _journal(h) if e["kind"] == "goal_round_boundary"]
     finally:
         srv.close()
 
 
-def test_goal_mode_applies_default_round_boundary(tmp_path):
+def test_goal_round_boundary_waits_for_background_jobs(tmp_path):
+    srv = FakeResponses([
+        [call("bash", 1, command="echo begun; sleep 0.6; echo finished")],
+        [say("Answer while running.")],
+        [call("bash", 2, command="true"), say("Now done")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url, goal_round_tool_calls=1, goal_round_seconds=None,
+                         mid_tool_steering=True)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+
+        def steer() -> None:
+            time.sleep(0.15)
+            agent.queue_message("what is the plan?")
+
+        threading.Thread(target=steer, daemon=True).start()
+        assert agent.submit("go", interactive=True, goal_round=True) == ("replied", "Now done")
+        boundary = [e for e in _journal(h) if e["kind"] == "goal_round_boundary"]
+        assert boundary and boundary[-1]["tool_calls"] == 2
+        # The background job finished and its result was delivered before the boundary ended the round.
+        assert len(srv.requests) == 3
+        assert "background job 1 finished" in json.dumps(srv.requests[2]["input"])
+    finally:
+        srv.close()
+
+
+def test_parallel_tool_calls_all_finish_before_the_boundary(tmp_path):
+    srv = FakeResponses([
+        [call("bash", 1, command="echo one"), call("bash", 2, command="echo two")],
+        [say("finished")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url, goal_round_tool_calls=1)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        assert agent.submit("go", interactive=False, goal_round=True) == ("replied", "")
+        assert meta(h)["tool_calls"] == 2 and len(srv.requests) == 1
+        assert agent.submit("continue", interactive=False, goal_round=True) == ("replied", "finished")
+        outputs = [i for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"]
+        assert [o["call_id"] for o in outputs] == ["call_bash_1", "call_bash_2"]
+    finally:
+        srv.close()
+
+
+def test_max_turns_still_stops_before_a_coincident_boundary(tmp_path):
+    srv = FakeResponses([
+        [call("bash", 1, command="true")],
+        [say("should not be requested")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url, goal_round_tool_calls=1, max_turns=1)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        assert agent.submit("go", interactive=False, goal_round=True) == ("stopped_max_turns",
+                                                                           "max_turns=1 reached")
+        assert len(srv.requests) == 1
+        assert not [e for e in _journal(h) if e["kind"] == "goal_round_boundary"]
+    finally:
+        srv.close()
+
+
+def test_goal_round_boundary_active_excludes_setup_paused_and_runner(isolated_home, tmp_path):
+    d = tmp_path / "session"
+    assert goal.round_boundary_active(d) is False
+    goal.write(d, {"active": True, "version": 2, "mode": "setup", "text": "x"})
+    assert goal.round_boundary_active(d) is False
+    goal.write(d, {"active": False, "version": 2, "text": "x"})
+    assert goal.round_boundary_active(d) is False
+    goal.write(d, {"active": True, "version": 2, "mode": "runner", "text": "x"})
+    assert goal.round_boundary_active(d) is False
+    goal.write(d, {"active": True, "version": 2, "text": "x"})
+    assert goal.round_boundary_active(d) is True
+    goal.write(d, {"active": True, "text": "legacy goal"})
+    assert goal.round_boundary_active(d) is True
+
+
+def test_goal_round_defaults_and_validation(isolated_home, tmp_path):
     mod = load_runtime(tmp_path / "s")
     assert mod.DEFAULT_CONFIG["goal_round_tool_calls"] == 100
     assert mod.DEFAULT_CONFIG["goal_round_seconds"] == 1800
+
+    for bad in ({"goal_round_tool_calls": -1}, {"goal_round_tool_calls": 1.5}, {"goal_round_tool_calls": True},
+                {"goal_round_seconds": -1}, {"goal_round_seconds": True}):
+        session.settings_path().write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(session.SettingsError):
+            session.read_settings()
+        with pytest.raises(workbench.WorkbenchError):
+            workbench.validate_advanced(bad)
+    session.settings_path().write_text('{"goal_round_seconds": Infinity}', encoding="utf-8")
+    with pytest.raises(session.SettingsError):
+        session.read_settings()
+    session.settings_path().write_text('{"goal_round_tool_calls": 0, "goal_round_seconds": 0}', encoding="utf-8")
+    assert session.read_settings()["goal_round_tool_calls"] == 0
 
 
 def test_terminal_spec_goal_forces_rounds_while_tool_calls_continue(isolated_home, tmp_path):
@@ -169,3 +266,27 @@ def test_terminal_spec_goal_forces_rounds_while_tool_calls_continue(isolated_hom
         assert len(boundary) == 2 and all(e["tool_calls"] == 2 for e in boundary)
     finally:
         main.close()
+
+
+def test_interactive_goal_round_keeps_persistent_deadline_across_boundary(tmp_path, monkeypatch):
+    deadline = {"type": "reasoning_deadline", "id": "rd_1", "deadline": "2026-12-08T14:00:00Z",
+                "reason": "activated"}
+    srv = FakeResponses([
+        [deadline, call("bash", 1, command="true")],
+        [call("bash", 2, command="true")],
+        [say("finished")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url, model="gpt-6.3-astra", reasoning_effort="persistent",
+                         auth="api_key", goal_round_tool_calls=1)
+        mod = load_runtime(h)
+        monkeypatch.setattr(mod._providers.Responses, "api_base", srv.url)
+        monkeypatch.setattr(mod.Agent, "credentials", lambda self, force_refresh=False: (None, "api_key"))
+        agent = mod.Agent(h)
+        agent.start()
+        assert agent.submit("go", interactive=True, goal_round=True) == ("replied", "")
+        # The second response carries no new deadline item; the previous one stays in force for this round.
+        assert agent.submit("continue", interactive=True, goal_round=True) == ("replied", "")
+        assert agent.submit("finish", interactive=True, goal_round=True) == ("replied", "finished")
+    finally:
+        srv.close()

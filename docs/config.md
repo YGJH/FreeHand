@@ -49,8 +49,8 @@ replaced by defaults and never written over.
 | `gateway` | an object | none | one service for several model families: see [gateway.md](gateway.md) |
 | `goal_reviewer` | object | none | `/goal TEXT` reviewer: saved connection id + model; unset disables legacy `/goal` |
 | `goal_cost_reminder_usd` | number or `null` | none | one-time notice when a goal's cost reaches this USD amount |
-| `goal_round_tool_calls` | number or `null` | `100` | goal mode: end the turn normally after this many tool calls so the goal loop evaluates the artifact and records a round; `null` or `0` disables the boundary |
-| `goal_round_seconds` | seconds or `null` | `1800` | goal mode: end the turn normally after this many seconds for the same reason; `null` or `0` disables it |
+| `goal_round_tool_calls` | non-negative integer or `null` | `100` | active goal loop: end the round normally after this many tool calls so the evaluator runs; `0` or `null` disables it |
+| `goal_round_seconds` | non-negative number or `null` | `1800` | active goal loop: end the round normally after this many seconds for the same reason; `0` or `null` disables it |
 | `mcp_servers` | `{"<name>": {...}}` | none | MCP servers, written by `freehand mcp add`: see [MCP servers](usage.md#mcp-servers) |
 
 `model`, `api_base`, `api_key_env`, `auth`, `request_extra` and `service_tier` belong to the `provider` in the same
@@ -454,10 +454,13 @@ one session only.
 (default `1000`) get a fresh budget on each resume; interactive sessions default to `null` (no cap). Session turn
 numbers and usage totals remain cumulative. `max_cost_usd` still limits the total cost of the session.
 
-In goal mode, `goal_round_tool_calls` (default `100`) and `goal_round_seconds` (default `1800`) force the current
-turn to end normally once either is reached, so the goal loop evaluates the artifact, records a round, applies
-budgets and reviews, and starts the next round with its continuation. This keeps a long tool-call loop from
-staying inside one round; the session's `max_turns` does not, because reaching it stops the goal instead.
+While a goal loop is active and not paused, in setup or in runner mode, `goal_round_tool_calls` (default `100`)
+and `goal_round_seconds` (default `1800`) end the current round normally once either soft threshold is crossed
+after a complete tool batch, so the goal loop evaluates the artifact, records a round, applies budgets and
+reviews, and starts the next round with its continuation. The boundary is deferred while a background command
+is running and when `max_turns` or `max_cost_usd` is already reached (the hard stop wins). The session's
+`max_turns` alone does not help, because reaching it stops the goal instead. Set either key to `0` (or `null` in
+a config file) to disable that boundary; clearing it in Settings removes the override and restores the default.
 
 ## Environment variables
 

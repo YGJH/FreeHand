@@ -1016,7 +1016,7 @@ class Controller:
         try:
             message: str | None = text
             while message:
-                if not self.turn(message, images):
+                if not self.turn(message, images, goal_round=goal.round_boundary_active(self.dir)):
                     state_raw = goal.status(self.dir)
                     if state_raw and state_raw.get("active"):
                         reason = "interrupted" if self.stopping else "turn_failed"
@@ -1165,7 +1165,7 @@ class Controller:
                 return str(exc)
         return None
 
-    def turn(self, text: str, images: list[tuple[str, bytes]]) -> bool:
+    def turn(self, text: str, images: list[tuple[str, bytes]], *, goal_round: bool = False) -> bool:
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         asked, at, sent = text, len(self.agent.items), time.time()
         tools_before = self.agent.meta["tool_calls"]
@@ -1236,7 +1236,8 @@ class Controller:
                 self.agent.save_meta()
 
         try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped,
+                                                goal_round=goal_round)
         except (Cancelled, KeyboardInterrupt):
             self._said = ""
             pending = self.agent.take_pending()
