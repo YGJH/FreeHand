@@ -126,6 +126,40 @@ const cases = {
     vm.runInContext('rows[2].busy = true', context);
     assert.equal(ids(), "working1,working2,fresh,file,draft,image,quiet,spaces,new");
   },
+  async websocket_stream() {
+    const b = browser();
+    const sockets = [], sources = [];
+    b.context.WebSocket = class {
+      constructor(url) { this.url = url; this.closed = false; this.readyState = 0; sockets.push(this); }
+      close() { this.closed = true; this.readyState = 3; }
+      open() { this.readyState = 1; this.onopen?.(); }
+      emit(event) { this.onmessage?.({ data: JSON.stringify(event) }); }
+    };
+    b.context.location = { host: "127.0.0.1:8080", protocol: "http:" };
+    b.context.EventSource = class {
+      constructor(url) { this.url = url; this.closed = false; sources.push(this); }
+      close() { this.closed = true; }
+    };
+    const stream = b.context.connectEvents("/api/sessions/A/events?after=5&ticket=t");
+    assert.equal(sockets.length, 1);
+    assert.equal(sockets[0].url, "ws://127.0.0.1:8080/api/sessions/A/ws?after=5&ticket=t");
+    sockets[0].open();
+    assert.equal(stream.readyState, 1);
+    const seen = [];
+    stream.onmessage = (event) => seen.push(JSON.parse(event.data));
+    sockets[0].emit({ type: "hello", seq: 5 });
+    assert.equal(seen.length, 1);
+    stream.close();
+    assert.equal(sockets[0].closed, true);
+
+    const fallback = b.context.connectEvents("/api/sessions/B/events?after=1&ticket=t");
+    assert.equal(sockets.length, 2);
+    sockets[1].onclose();
+    assert.equal(sources.length, 1);
+    assert.equal(sources[0].url, "/api/sessions/B/events?after=1&ticket=t");
+    fallback.close();
+    assert.equal(sources[0].closed, true);
+  },
   async startup_navigation() {
     const b = browser();
     b.context.location.hash = "";

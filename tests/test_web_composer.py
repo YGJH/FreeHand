@@ -743,7 +743,8 @@ def test_navigation_during_first_send_keeps_the_two_drafts_separate(page, tmp_pa
     other = timeline.long_session(1)
     original = page.eval("draftKey()")
     page.eval("view.overview.ready = true; window.sent = []; window.originalApi = api; "
-              "window.originalStream = EventSource; window.originalCreate = createSession")
+              "window.originalStream = EventSource; window.originalSocket = WebSocket; "
+              "window.WebSocket = undefined; window.originalCreate = createSession")
     try:
         if stage == "creating":
             page.eval("createSession = async () => { const id = await originalCreate(); "
@@ -763,7 +764,8 @@ def test_navigation_during_first_send_keeps_the_two_drafts_separate(page, tmp_pa
             page.eval("resumeCreation()")
         page.wait_for("!view.sending")
     finally:
-        page.eval("api = originalApi; createSession = originalCreate; window.EventSource = originalStream")
+        page.eval("api = originalApi; createSession = originalCreate; window.EventSource = originalStream; "
+                  "window.WebSocket = originalSocket")
     assert page.eval("sent") == []
     assert page.eval("view.session") == other
     assert page.eval("input.value") == "Other draft"

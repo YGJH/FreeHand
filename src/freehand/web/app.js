@@ -1,5 +1,6 @@
 // The page of `freehand web` and of the desktop app. No dependencies: it talks to server.py with fetch and one
-// EventSource per open session, and draws what control.py reports. md.js turns text into markup.
+// WebSocket (EventSource fallback) per open session, and draws what control.py reports. md.js turns text into
+// markup.
 "use strict";
 
 const $ = (id) => document.getElementById(id);
@@ -4378,6 +4379,7 @@ function stopListening() {
   notice("");
   if (dialog.open && dialog.classList.contains("rewind-dialog")) dialogResolve?.(null);
   view.reconnecting = false;
+  clearTimeout(view.pollTimer);
   if (view.stream) view.stream.close();
   view.stream = null;
   if (sessionReady) sessionReady();                   // close() does not settle a wait for the first event
@@ -4591,6 +4593,70 @@ function drawOpening(data, opened = false) {
 
 // carry: the session is being made for what is in the input (picking a model, sending): the text and the images
 // stay where they are, instead of the input showing the new session's empty draft
+// The session's event stream. WebSocket is preferred: a browser allows only six HTTP/1.1 connections per
+// origin, and each open EventSource holds one for its whole life, starving draft saves and other requests.
+function connectEvents(url) {
+  if (typeof WebSocket !== "function" || typeof location !== "object" || !location.host) return new EventSource(url);
+  const target = (location.protocol === "https:" ? "wss://" : "ws://") + location.host
+    + url.replace(/\/events(\?|$)/, "/ws$1");
+  let socket = null, source = null, opened = false, closed = false, fallback = false;
+  const stream = {
+    onmessage: null, onerror: null, readyState: 0,
+    get fallback() { return fallback; },
+    close() {
+      closed = true;
+      stream.readyState = 2;
+      if (socket) try { socket.close(); } catch { /* already closed */ }
+      if (source) try { source.close(); } catch { /* already closed */ }
+    },
+  };
+  const fail = () => {
+    if (closed) return;
+    stream.readyState = 2;
+    if (stream.onerror) stream.onerror();
+  };
+  const useEventSource = () => {
+    fallback = true;
+    const es = new EventSource(url);
+    source = es;
+    es.onmessage = (event) => { if (stream.onmessage) stream.onmessage(event); };
+    es.onerror = () => { stream.readyState = EventSource.CLOSED; fail(); };
+  };
+  try {
+    socket = new WebSocket(target);
+  } catch {
+    useEventSource();
+    return stream;
+  }
+  socket.onopen = () => { opened = true; stream.readyState = 1; };
+  socket.onmessage = (event) => { if (stream.onmessage) stream.onmessage(event); };
+  socket.onclose = () => {
+    if (closed) return;
+    if (!opened && !fallback) { useEventSource(); return; }
+    fail();
+  };
+  return stream;
+}
+
+// Event streams over the server's SSE limit fall back to reading the recent history until the tab is reopened.
+function pollStream(id, stream) {
+  const tick = async () => {
+    if (view.stream !== stream || view.session !== id) return;
+    if (!document.hidden) {
+      try {
+        const data = await api(`/api/sessions/${id}?history=recent`);
+        if (view.stream !== stream || view.session !== id) return;
+        followHistory(data.history, atWork(data.state));
+        setState(data.state);
+        if (data.returned?.length) restoreFollowups(data.returned, false);
+      } catch { /* the next tick tries again */ }
+    }
+    if (view.stream === stream && view.session === id) view.pollTimer = setTimeout(tick, 3000);
+  };
+  notice("Live updates are paused — refreshing every few seconds…");
+  view.pollTimer = setTimeout(tick, 1000);
+}
+
 async function openSession(id, carry = false, onOpen) {
   window.freehandSuggestions?.leave();
   const focusStart = typeof document === "undefined" ? null : document.activeElement;
@@ -4652,7 +4718,7 @@ async function openSession(id, carry = false, onOpen) {
   if (!current()) return false;
   refreshChanged();
   await new Promise((resolve) => {                // the stream is listening before anything is sent to the session
-    const stream = new EventSource(authURL(`/api/sessions/${id}/events?after=${data.seq}`));
+    const stream = connectEvents(authURL(`/api/sessions/${id}/events?after=${data.seq}`));
     view.stream = stream;
     const ready = () => {
       if (sessionReady === ready) sessionReady = null;
@@ -4667,6 +4733,11 @@ async function openSession(id, carry = false, onOpen) {
         return;
       }
       const ev = JSON.parse(message.data);
+      if (ev.type === "sse_limit") {
+        stream.close();
+        pollStream(id, stream);
+        return;
+      }
       if (typeof notice === "function" && view.reconnecting) { view.reconnecting = false; notice(""); }
       if (ev.type === "hello") {
         if (ev.snapshot) drawOpening({ ...ev.snapshot, state: ev.state });
@@ -8076,6 +8147,13 @@ if (desktop && desktop.onCommand) {                   // the application menu's 
 // Back to the page: the session open is seen now (the tab's mark goes), and what changed meanwhile is drawn.
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && view.overview) drawSessions();
+  const stream = view.stream;
+  const fallback = stream && ((typeof EventSource === "function" && stream instanceof EventSource) || stream.fallback);
+  if (fallback && document.hidden) {
+    stream.close();
+  } else if (fallback && !document.hidden && view.session && stream.readyState !== 1) {
+    guard(openSession)(view.session);
+  }
 });
 
 // A session's address pasted into a tab that has the page open, or Back and Forward, change the hash: that session

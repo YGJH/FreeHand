@@ -1102,6 +1102,23 @@ def test_web_e2e_two_tabs_on_one_session_stay_in_step(tmp_path, isolated_home, c
         srv.close()
 
 
+def test_web_e2e_session_events_stay_on_websocket_not_an_http_stream(tmp_path, isolated_home, chrome_page):
+    srv = FakeResponses([[say("first")]])
+    httpd = _serve_page(tmp_path, srv, chrome_page)
+    hub = httpd.RequestHandlerClass.hub
+    try:
+        _type(chrome_page, "hello")
+        _press(chrome_page, "Enter", 13)
+        chrome_page.wait_for("view.state && !view.state.busy && view.sent.length === 1")
+        assert chrome_page.eval("view.stream.fallback === false")
+        assert hub.sse == 0, "a WebSocket session must not hold one of the server's HTTP event slots"
+        assert not chrome_page.exceptions, f"JS exceptions: {chrome_page.exceptions}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        srv.close()
+
+
 def test_web_e2e_the_opening_animation_is_on_the_chosen_theme(tmp_path, isolated_home, chrome_page):
     # A dark theme chosen in Settings, on a light system: the animation is on the page's dark background, the name in
     # the light ink of the logo for a dark page, from its first frame.

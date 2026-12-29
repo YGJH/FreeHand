@@ -2,13 +2,13 @@
 
 A small HTTP server on the loopback interface, standard library only. It serves the page in web/ and a JSON API over
 the same sessions the terminal interface uses (control.py runs them), with one stream of events per session
-(server-sent events).
+(WebSocket, with Server-Sent Events as the fallback).
 
 Whoever can call this API can run commands as you, so three things keep it to the person who started it:
 - it listens on 127.0.0.1 only;
 - every request needs the token made at startup. The address `freehand web` opens carries it once; the page keeps
   it in this origin's storage and sends it with each request. URLs the browser loads itself (images, PDFs,
-  EventSource, downloads and the UI bootstrap) use short-lived, path-scoped tickets instead of the token;
+  WebSocket, EventSource, downloads and the UI bootstrap) use short-lived, path-scoped tickets instead of the token;
 - the Host header must be this server's own, so a foreign name that was pointed at 127.0.0.1 (DNS rebinding) is
   refused, and a request that changes something must come from this server's own page (Origin).
 """
@@ -18,6 +18,7 @@ import base64
 import binascii
 import csv
 import io
+import hashlib
 import hmac
 import json
 import math
@@ -25,6 +26,7 @@ import os
 import queue
 import re
 import secrets
+import select
 import shutil
 import subprocess
 import sys
@@ -65,10 +67,13 @@ def themed(page: bytes) -> bytes:
 
 PING_S = 15.0                  # a comment line this often keeps an idle event stream open through proxies and sleeps
 TICKET_TTL_S = 1800.0          # a short-lived, path-scoped ticket for URLs that cannot carry an Authorization header
-TICKET_ROUTES = frozenset({"images", "queued-images", "file", "pdf", "events"})
+TICKET_ROUTES = frozenset({"images", "queued-images", "file", "pdf", "events", "ws"})
 BODY_MAX = 64_000_000          # a message may carry a few images
 IMAGE_MAX = attachments.OUTPUT_MAX       # prepared attachments and local file previews
 FILES_MAX = 20000              # files looked through for an @ mention
+SSE_MAX = 4                    # concurrent Server-Sent Event streams per server; WebSocket is preferred
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+WS_FRAME_MAX = 1_048_576
 # what the page may change in config.json, and the values each takes (None: back to the default)
 MAX_LISTED = 60                                   # projects in the sidebar, and sessions sent for each, at first
 PICTURE = re.compile(r"\d{4}\.(png|jpg|gif|webp)")    # an image kept with a session (export.store_image)
@@ -259,6 +264,7 @@ class Hub:
         self.signin: dict[str, Any] = {}             # the ChatGPT sign-in under way, if any: its address, how it ended
         self.build = ""                              # set by a background server (daemon.py), for its client
         self.active = time.time()                    # the last request: a background server ends once idle
+        self.sse = 0
         self.workbench = workbench.Workbench(self)
         self.html_previews = HTMLPreviews()
         self.on_shutdown: Any = None                 # a background server: how /api/shutdown stops it
@@ -293,6 +299,17 @@ class Hub:
     def busy(self) -> bool:
         with self.lock:
             return any(c.busy for c in self.controllers.values())
+
+    def claim_sse(self) -> bool:
+        with self.lock:
+            if self.sse >= SSE_MAX:
+                return False
+            self.sse += 1
+            return True
+
+    def release_sse(self) -> None:
+        with self.lock:
+            self.sse = max(0, self.sse - 1)
 
     def idle_for(self) -> float:
         """How long nothing has run and no page has been open (0 while either)."""
@@ -887,6 +904,60 @@ def unexpected(exc: Exception) -> dict[str, Any]:
             "detail": f"{exc.__class__.__name__}: {exc}"[:2000], "code": "error"}
 
 
+def _recv_exact(sock: Any, n: int) -> bytes | None:
+    data = bytearray()
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        if not chunk:
+            return None
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _ws_send(sock: Any, opcode: int, payload: bytes = b"") -> None:
+    header = bytearray([0x80 | opcode])
+    size = len(payload)
+    if size < 126:
+        header.append(size)
+    elif size < 65536:
+        header.append(126)
+        header.extend(size.to_bytes(2, "big"))
+    else:
+        header.append(127)
+        header.extend(size.to_bytes(8, "big"))
+    sock.sendall(bytes(header) + payload)
+
+
+def _ws_frame(sock: Any) -> tuple[int, bytes] | None:
+    head = _recv_exact(sock, 2)
+    if head is None:
+        return None
+    opcode = head[0] & 0x0F
+    masked = bool(head[1] & 0x80)
+    size = head[1] & 0x7F
+    if size == 126:
+        extra = _recv_exact(sock, 2)
+        if extra is None:
+            return None
+        size = int.from_bytes(extra, "big")
+    elif size == 127:
+        extra = _recv_exact(sock, 8)
+        if extra is None:
+            return None
+        size = int.from_bytes(extra, "big")
+    if size > WS_FRAME_MAX:
+        raise ValueError("WebSocket frame too large.")
+    mask = _recv_exact(sock, 4) if masked else None
+    if masked and mask is None:
+        return None
+    payload = _recv_exact(sock, size) if size else b""
+    if payload is None:
+        return None
+    if mask:
+        payload = bytes(byte ^ mask[i & 3] for i, byte in enumerate(payload))
+    return opcode, payload
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "freehand"
     protocol_version = "HTTP/1.1"
@@ -1001,6 +1072,14 @@ class Handler(BaseHTTPRequestHandler):
                        "text/plain; charset=utf-8")
             return
         try:
+            parts = [p for p in url.path.split("/") if p]
+            if (self.headers.get("Upgrade") or "").lower() == "websocket":
+                if len(parts) == 4 and parts[:2] == ["api", "sessions"] and parts[3] == "ws":
+                    raw_after = query.get("after")
+                    after = int(raw_after) if raw_after and raw_after.isdigit() else None
+                    self.websocket(self.hub.controller(parts[2]), after=after)
+                    return
+                raise ApiError(404, "Not found.")
             self.get(url.path, query)
         except workbench.WorkbenchError as exc:
             self.json({"error": str(exc), "code": exc.code}, exc.status)
@@ -1199,25 +1278,48 @@ class Handler(BaseHTTPRequestHandler):
         else:
             raise ApiError(404, "Not found.")
 
-    def events(self, c: Controller, after: int | None = None) -> None:
-        """Server-sent events: the session's state first, then any missed buffered events (Last-Event-ID), then live."""
+    def _subscribe(self, c: Controller, after: int | None) -> tuple[
+            queue.Queue[dict[str, Any]], list[dict[str, Any]], int]:
         inbox: queue.Queue[dict[str, Any]] = queue.Queue()
         with c.lock:
             missed = c.replay_after(after) if after is not None else None
             c.listeners.append(inbox.put)
             hello_seq = c.seq
+        pending: list[dict[str, Any]] = [
+            {"type": "hello", "resumed": missed is not None, "seq": hello_seq}, *(missed or []),
+        ]
+        if after is not None and missed is None:
+            # Subscribe first: even if more than a buffer of events arrives while we read, none can escape.
+            snapshot = c.opening_history(recent=True)
+            if snapshot is None:
+                self._unsubscribe(c, inbox)
+                raise ApiError(409, "Conversation changed. Reopen it to see new messages.", "history_changed")
+            hello_seq = snapshot["seq"]
+            pending[0].update(snapshot=snapshot, seq=hello_seq)
+            del snapshot  # don't keep a history page alive for the lifetime of the connection
+        return inbox, pending, hello_seq
+
+    @staticmethod
+    def _unsubscribe(c: Controller, inbox: queue.Queue[dict[str, Any]]) -> None:
+        with c.lock:
+            if inbox.put in c.listeners:
+                c.listeners.remove(inbox.put)
+
+    def events(self, c: Controller, after: int | None = None) -> None:
+        """Server-sent events: the session's state first, then any missed buffered events (Last-Event-ID), then live."""
+        if not self.hub.claim_sse():
+            # Let EventSource learn the reason: a bare HTTP error would make it retry the stream forever.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self.wfile.write(b'data: {"type":"sse_limit"}\n\n')
+            self.wfile.flush()
+            return
+        inbox, pending, hello_seq = self._subscribe(c, after)
         try:
-            pending: list[dict[str, Any]] = [
-                {"type": "hello", "resumed": missed is not None, "seq": hello_seq}, *(missed or []),
-            ]
-            if after is not None and missed is None:
-                # Subscribe first: even if more than a buffer of events arrives while we read, none can escape.
-                snapshot = c.opening_history(recent=True)
-                if snapshot is None:
-                    raise ApiError(409, "Conversation changed. Reopen it to see new messages.", "history_changed")
-                hello_seq = snapshot["seq"]
-                pending[0].update(snapshot=snapshot, seq=hello_seq)
-                del snapshot  # don't keep a history page alive for the lifetime of the connection
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -1245,9 +1347,57 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
         finally:
-            with c.lock:
-                if inbox.put in c.listeners:
-                    c.listeners.remove(inbox.put)
+            self.hub.release_sse()
+            self._unsubscribe(c, inbox)
+
+    def websocket(self, c: Controller, after: int | None = None) -> None:
+        """The same events over WebSocket, which does not use one of the browser's few HTTP/1.1 connections."""
+        key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        if not key or (self.headers.get("Sec-WebSocket-Version") or "").strip() != "13":
+            raise ApiError(400, "Invalid WebSocket handshake.")
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+        inbox, pending, hello_seq = self._subscribe(c, after)
+        try:
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            self.close_connection = True
+            sock = self.connection
+            sock.settimeout(5.0)
+            pending[0]["state"] = c.state()
+            last_ping = time.monotonic()
+            while True:
+                event = pending.pop(0) if pending else None
+                if event is None:
+                    try:
+                        event = inbox.get_nowait()
+                        if event.get("seq", hello_seq + 1) <= hello_seq:
+                            event = None
+                    except queue.Empty:
+                        event = None
+                if event:
+                    _ws_send(sock, 0x1, json.dumps(event, ensure_ascii=False).encode("utf-8"))
+                    last_ping = time.monotonic()
+                readable, _, _ = select.select([sock], [], [], 0.0 if event else 0.25)
+                if readable:
+                    frame = _ws_frame(sock)
+                    if frame is None:
+                        break
+                    opcode, payload = frame
+                    if opcode == 0x8:
+                        _ws_send(sock, 0x8, payload[:125])
+                        break
+                    if opcode == 0x9:
+                        _ws_send(sock, 0xA, payload[:125])
+                if event is None and time.monotonic() - last_ping >= PING_S:
+                    _ws_send(sock, 0x9, b"")
+                    last_ping = time.monotonic()
+        except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
+            pass
+        finally:
+            self._unsubscribe(c, inbox)
 
     def _discard_refused_body(self) -> None:
         # Closing with pending input can reset the socket on Windows before the client receives the 403.

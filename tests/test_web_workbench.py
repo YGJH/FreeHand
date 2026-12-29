@@ -235,7 +235,8 @@ def test_sidebar_refresh_keeps_keyboard_focus(client, chrome_page):
 def test_delayed_stream_greeting_does_not_steal_workbench_focus(client, chrome_page):
     first, second = create(client), create(client)
     start(chrome_page, client, first)
-    chrome_page.eval("window.originalEvents = EventSource; window.delayedStreams = []; "
+    chrome_page.eval("window.originalEvents = EventSource; window.originalSocket = WebSocket; "
+                     "window.WebSocket = undefined; window.delayedStreams = []; "
                      "window.EventSource = class {constructor() {delayedStreams.push(this)} close() {}}; "
                      f"window.opening = openSession({json.dumps(second)}); void 0")
     chrome_page.wait_for("delayedStreams.length === 1")
@@ -243,7 +244,7 @@ def test_delayed_stream_greeting_does_not_steal_workbench_focus(client, chrome_p
                      "delayedStreams[0].onmessage({data:JSON.stringify({type:'hello',state:view.state})})")
     chrome_page.eval("opening")
     assert chrome_page.eval("document.activeElement.matches('#inbox')")
-    chrome_page.eval("window.EventSource = originalEvents")
+    chrome_page.eval("window.EventSource = originalEvents; window.WebSocket = originalSocket")
 
 
 def test_overview_commits_shows_the_branch_and_settings_is_one_window(client, chrome_page):

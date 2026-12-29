@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -2029,3 +2031,99 @@ def test_opening_before_the_assistant_record_is_written_keeps_the_stream(project
     saved = project.request(path)[1]
     assert not saved["said"]
     assert [e["text"] for e in saved["history"] if e["type"] == "assistant"] == [answer]
+
+class _WSClient:
+    def __init__(self, sock, head, rest):
+        self.sock, self.head, self.buf = sock, head, rest
+        self.sock.settimeout(10)
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError("socket closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def frame(self):
+        first, second = self._read(2)
+        opcode, size = first & 0x0F, second & 0x7F
+        if size == 126:
+            size = int.from_bytes(self._read(2), "big")
+        elif size == 127:
+            size = int.from_bytes(self._read(8), "big")
+        return opcode, self._read(size) if size else b""
+
+    def send(self, opcode, payload=b""):
+        mask = b"\x11\x22\x33\x44"
+        head = bytes([0x80 | opcode])
+        if len(payload) < 126:
+            head += bytes([0x80 | len(payload)])
+        else:
+            head += bytes([0x80 | 126]) + len(payload).to_bytes(2, "big")
+        self.sock.sendall(head + mask + bytes(b ^ mask[i & 3] for i, b in enumerate(payload)))
+
+
+def _ws_handshake(client, path, ticket=None):
+    parsed = urllib.parse.urlsplit(client.base)
+    sock = socket.create_connection((parsed.hostname, parsed.port), timeout=10)
+    key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+    headers = [f"GET {path} HTTP/1.1", f"Host: {parsed.netloc}", "Upgrade: websocket",
+               "Connection: Upgrade", f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13"]
+    if ticket:
+        headers.append(f"Authorization: Bearer {ticket}")
+    else:
+        headers.append(f"Authorization: Bearer {client.hub.token}")
+    sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode())
+    raw = b""
+    while b"\r\n\r\n" not in raw:
+        raw += sock.recv(4096)
+    head, rest = raw.split(b"\r\n\r\n", 1)
+    return _WSClient(sock, head.decode("latin-1"), rest), key
+
+
+def test_session_websocket_streams_events_and_answers_ping(client):
+    session.set_trust(client.hub.cwd, True)
+    sid = client.request("/api/sessions", {})[1]["id"]
+    c = client.hub.controller(sid)
+    ticket = client.request(f"/api/ticket?scope={urllib.parse.quote(f'/api/sessions/{sid}/')}")[1]["ticket"]
+    ws, key = _ws_handshake(client, f"/api/sessions/{sid}/ws?ticket={ticket}")
+    expected = base64.b64encode(hashlib.sha1((key + server.WS_GUID).encode()).digest()).decode("ascii")
+    assert "101" in ws.head and f"Sec-WebSocket-Accept: {expected}" in ws.head
+    opcode, payload = ws.frame()
+    assert opcode == 1 and json.loads(payload)["type"] == "hello"
+    c.emit({"type": "user", "text": "hello", "n": 1})
+    opcode, payload = ws.frame()
+    assert opcode == 1 and json.loads(payload)["text"] == "hello"
+    ws.send(0x9, b"ping")
+    assert ws.frame() == (0xA, b"ping")
+    ws.send(0x8)
+    assert ws.frame()[0] == 0x8
+    ws.sock.close()
+
+
+def test_session_websocket_rejects_a_missing_or_wrong_handshake(client):
+    session.set_trust(client.hub.cwd, True)
+    sid = client.request("/api/sessions", {})[1]["id"]
+    status, data = client.request(f"/api/sessions/{sid}/ws", headers={"Upgrade": "websocket"})
+    assert status == 400
+    status, data = client.request(f"/api/sessions/{sid}/ws?after=1")
+    assert status == 404
+    ws, _ = _ws_handshake(client, f"/api/sessions/{sid}/ws?after=0")
+    opcode, payload = ws.frame()
+    assert opcode == 1 and json.loads(payload)["type"] == "hello"
+    ws.sock.close()
+
+def test_event_stream_over_the_limit_asks_the_page_to_poll(client, monkeypatch):
+    session.set_trust(client.hub.cwd, True)
+    sid = client.request("/api/sessions", {})[1]["id"]
+    monkeypatch.setattr(server, "SSE_MAX", 0)
+    headers, body = client.raw(f"/api/sessions/{sid}/events")
+    assert b'"type":"sse_limit"' in body
+    monkeypatch.setattr(server, "SSE_MAX", 1)
+    assert client.hub.claim_sse() is True
+    assert client.hub.claim_sse() is False
+    client.hub.release_sse()
+    assert client.hub.claim_sse() is True
+    client.hub.release_sse()
