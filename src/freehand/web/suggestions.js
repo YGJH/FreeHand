@@ -13,8 +13,12 @@
     && !atWork(view.state) && !inComposition && !view.popupItems.length && !fileSuggestPending && empty();
   const matches = (item) => item === job && item.session === view.session
     && item.turn === view.state?.suggestion_turn && eligible();
+  const show = (on) => {
+    hint.hidden = !on;
+    $("input-wrap").classList.toggle("suggesting", on);
+  };
   const hide = () => {
-    hint.hidden = true;
+    show(false);
     input.removeAttribute("aria-describedby");
   };
   const display = (result, item = job) => {
@@ -23,7 +27,7 @@
     item.text = result.text;
     words.textContent = result.text;
     words.title = result.text;
-    hint.hidden = false;
+    show(true);
     input.setAttribute("aria-describedby", "next-question-text");
   };
   const cancel = () => {

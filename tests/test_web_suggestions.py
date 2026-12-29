@@ -64,6 +64,7 @@ def test_no_request_by_default_while_busy_or_with_a_draft_and_settings_require_c
 def test_gray_suggestion_is_not_a_draft_and_only_tab_or_right_accept_without_sending(page):
     setup(page)
     page.wait_for(GHOST)
+    assert page.eval("$('input-wrap').classList.contains('suggesting')")
     assert page.eval("$('input').value") == ""
     assert page.eval("drafts[draftKey()] || ''") == ""
     assert page.eval("document.querySelectorAll('#log .say, #log .you').length") == 0
@@ -83,6 +84,7 @@ def test_gray_suggestion_is_not_a_draft_and_only_tab_or_right_accept_without_sen
         assert page.eval("$('input').value") == "Add a regression test"
         assert page.eval("drafts[draftKey()]") == "Add a regression test"
         assert not page.eval(GHOST)
+        assert not page.eval("$('input-wrap').classList.contains('suggesting')")
         assert page.eval("document.querySelectorAll('#log .you').length") == 0
     assert page.eval("suggestionCalls.filter(c => !c.body.cancel).length") == 2
 

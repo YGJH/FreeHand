@@ -2467,13 +2467,15 @@ function renderMarkdown(node, text) {
     block.replaceWith(previous);
   });
   const images = new Map();
-  const imageKey = (img) => JSON.stringify([img.dataset.path, img.alt ?? img.dataset.alt]);
-  for (const img of node.querySelectorAll("img.md-img, code.md-img-error")) {
+  // A site icon is the same node too: a fresh <img> for the same URL fires another load event for every draw.
+  const imageKey = (img) => img.classList.contains("web-favicon")
+    ? "web:" + img.getAttribute("src") : JSON.stringify([img.dataset.path, img.alt ?? img.dataset.alt]);
+  for (const img of node.querySelectorAll("img.md-img, code.md-img-error, img.web-favicon")) {
     const key = imageKey(img), matches = images.get(key) || [];
     matches.push(img);
     images.set(key, matches);
   }
-  content.querySelectorAll("img.md-img").forEach((img) => {
+  content.querySelectorAll("img.md-img, img.web-favicon").forEach((img) => {
     // Each occurrence owns a node, including failed loads so each token cannot start another failing request.
     const previous = images.get(imageKey(img))?.shift();
     if (previous) img.replaceWith(previous);
@@ -2961,7 +2963,7 @@ function initPanelResize() {
   }
   let reading = null;
   log.addEventListener("scroll", () => { reading = readingPosition(); }, { passive: true });
-  log.addEventListener("load", () => restoreReading(reading), true);
+  log.addEventListener("load", () => { if (reading && !reading.bottom) restoreReading(reading); }, true);
   log.addEventListener("click", (event) => {
     const summary = event.target.closest("summary");
     if (summary) {

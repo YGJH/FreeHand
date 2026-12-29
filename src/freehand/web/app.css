@@ -663,7 +663,7 @@ code.math.display.m-src { display: block; text-align: left; padding: 8px 12px; b
 :root[data-font="serif"] #next-question { font-family: Georgia, "Songti SC", serif; }
 @media (hover: none), (pointer: coarse) { #next-question kbd, .primary-nav kbd { display: none; } }
 /* the suggestion stands where the placeholder does; the placeholder itself stays, in whichever language it is */
-#input-wrap:has(> #next-question:not([hidden])) > #input::placeholder { color: transparent; }
+#input-wrap.suggesting > #input::placeholder { color: transparent; }
 #input:focus { outline: none; }
 #input::placeholder { color: var(--faint); }
 #composer .bar { display: flex; align-items: flex-end; gap: 6px; margin-left: -8px; min-width: 0; }

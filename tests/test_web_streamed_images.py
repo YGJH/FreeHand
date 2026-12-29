@@ -43,6 +43,19 @@ def stream(page, text):
     page.wait_for("view.text.drawn === view.text.raw.length")
 
 
+def test_web_link_favicon_keeps_its_node_when_the_reply_is_redrawn(page):
+    assert page.eval("""(() => {
+      const node = el('div', 'say');
+      log.append(node);
+      const text = 'See [site](https://example.com/page) for details.';
+      renderMarkdown(node, text);
+      const first = node.querySelector('img.web-favicon');
+      renderMarkdown(node, text + ' More words follow.');
+      const second = node.querySelector('img.web-favicon');
+      node.remove();
+      return Boolean(first) && first === second;
+    })()""")
+
 @pytest.mark.parametrize("motion", ["reduce", "no-preference"])
 def test_reply_image_loads_before_stream_ends_and_keeps_its_node(page, reply_images, motion):
     page.call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-reduced-motion", "value": motion}]})
