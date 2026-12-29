@@ -119,6 +119,7 @@ def test_terminal_spec_goal_stuck_loop_steers_and_stops_at_max_rounds(isolated_h
     spec["objective"] = "Improve the kernel benchmark score"
     spec["success"]["target"] = 200000.0
     spec["budget"] = {"max_rounds": 3}
+    spec["review"] = {"every": None, "allow_achieved": False, "stall_rounds": 2}
     spec["directions"] = ["Fuse the reduction kernels", "Profile and tune the pollers"]
     spec["autonomy"] = {"until_achieved": True, "ignore_budgets": False}
     _write_spec(project, spec)
@@ -151,9 +152,9 @@ def test_terminal_spec_goal_stuck_loop_steers_and_stops_at_max_rounds(isolated_h
             assert "No-progress warning:" in cont
             assert "Do not repeat your previous reply" in cont
         assert "Suggested direction: Profile and tune the pollers" in continuations[0]
-        assert "Suggested direction: Fuse the reduction kernels" in continuations[1]
+        assert "Suggested direction:" not in continuations[1]
         assert "Duplicate deliverable: the last artifact is structurally identical to attempt 000." in continuations[0]
-        assert "Read competition discussions and try a different algorithm." in continuations[1]
+        assert "Reviewer advice: Read competition discussions and try a different algorithm." in continuations[1]
 
         ledger = [json.loads(line) for line in
                   (d / ".state" / "goal" / "ledger.jsonl").read_text().splitlines() if line.strip()]
@@ -182,10 +183,10 @@ def test_load_spec_stall_rounds_defaults_and_explicit_values(isolated_home, tmp_
             spec["review"] = review
         return goal.load_spec(_write_spec(project, spec), project)
 
-    assert load()["review"] == {"every": 3, "allow_achieved": True, "stall_rounds": 2}
-    assert load({})["review"] == {"every": 3, "allow_achieved": True, "stall_rounds": 2}
+    assert load()["review"] == {"every": 1, "allow_achieved": True, "stall_rounds": 2}
+    assert load({})["review"] == {"every": 1, "allow_achieved": True, "stall_rounds": 2}
     disabled = load({"stall_rounds": None})
-    assert disabled["review"]["stall_rounds"] is None and disabled["review"]["every"] == 3
+    assert disabled["review"]["stall_rounds"] is None and disabled["review"]["every"] == 1
     explicit = load({"every": None, "stall_rounds": 3})
     assert explicit["review"] == {"every": None, "allow_achieved": True, "stall_rounds": 3}
     for bad in ("2", 0, -1, True):
@@ -198,6 +199,7 @@ def test_runner_default_stall_rounds_triggers_reviewer_once_per_round(tmp_path):
     project.mkdir()
     (project / "artifact.txt").write_text("1.0", encoding="utf-8")
     spec = _base_spec(_metric_evaluator(project))
+    spec["review"] = {"every": None, "allow_achieved": False}
     spec["runner"] = {"command": "true", "attach_only": True}
     spec_path = _write_spec(project, spec)
     d = session.create(project, interactive=False)

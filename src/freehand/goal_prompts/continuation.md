@@ -14,8 +14,7 @@ Goal round {{round}}: {{objective}}
 {{/if}}{{#if budget_text}}
 - Budget: {{budget_text}}
 {{/if}}
-- Suggested direction: {{direction}}
-{{#if advice_text}}
-- Reviewer advice: {{advice_text}}
+{{#if direction}}- Suggested direction: {{direction}}
+{{/if}}{{#if advice_text}}- Reviewer advice: {{advice_text}}
 - Target not yet achieved; keep going with the reviewer's suggestion.
 {{/if}}{{action_line}}

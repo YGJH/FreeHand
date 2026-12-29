@@ -918,7 +918,7 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
     state["advice"] = {"round": 1, "text": "Vectorize the inner loop."}
     cont = goal.continuation(state)
     assert "Goal round 2" in cont and "Verified best: score=2.5 (max) (delta +1.5)" in cont
-    assert "Last round: keep, metric 2.5" in cont and "Direction B" in cont
+    assert "Last round: keep, metric 2.5" in cont and "Suggested direction:" not in cont
     assert "Reviewer advice: Vectorize the inner loop." in cont
     assert "4 of 5 rounds left" in cont
     state["stops"] = 2
@@ -1852,5 +1852,43 @@ def test_reviewer_request_sets_no_output_token_cap(isolated_home, tmp_path):
         assert outcome["ok"] is True
         sent = reviewer.requests[0]
         assert "max_tokens" not in sent and "max_completion_tokens" not in sent
+    finally:
+        reviewer.close()
+
+
+def test_spec_reviews_and_steers_every_round_by_default(isolated_home, tmp_path):
+    reviewer = FakeChat([
+        {"content": json.dumps({"verdict": "steer", "reason": "round one",
+                                "advice": "Try approach A."})},
+        {"content": json.dumps({"verdict": "continue", "reason": "round two",
+                                "advice": "Try approach B."})},
+    ])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+        spec = _base_spec(_metric_evaluator(project))
+        spec.pop("review", None)
+        spec["directions"] = ["Fallback direction A", "Fallback direction B"]
+        spec_path = _write_spec(project, spec)
+        session_dir = tmp_path / "session"
+        state = goal.start_spec(session_dir, spec_path, cwd=project)
+        assert state["spec"]["review"]["every"] == 1
+        assert len(goal.REVIEW_V2_PROMPT) < 1200
+        assert "steer" in goal.REVIEW_V2_PROMPT.lower()
+
+        first = goal.advance(session_dir)
+        assert first["action"] == "continue"
+        assert "Reviewer advice: Try approach A." in first["message"]
+        assert "Suggested direction:" not in first["message"]
+        second = goal.advance(session_dir)
+        assert second["action"] == "continue"
+        assert "Reviewer advice: Try approach B." in second["message"]
+        assert len(reviewer.requests) == 2
+        state = goal.status(session_dir)
+        assert state["reviews"] == 2 and state["last_review_round"] == 2
+        assert state["advice"] == {"round": 2, "text": "Try approach B."}
     finally:
         reviewer.close()

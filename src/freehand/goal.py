@@ -3,7 +3,8 @@
 Two shapes share this module. Legacy `/goal TEXT` counts stops and asks a configured reviewer every third stop
 whether it can say "goal achieved.". A spec-driven goal (`/goal --spec PATH`) freezes a contract and a brief,
 runs an out-of-band evaluator on every round, keeps a durable attempt ledger, and uses deterministic keep/discard
-selection, budgets, lifecycle controls and a structured reviewer."""
+selection, budgets and lifecycle controls. Its structured reviewer steers the next round by default after every
+round; `review.every` can space reviews out or `null` disables the periodic review."""
 from __future__ import annotations
 
 import ast
@@ -31,6 +32,7 @@ from freehand.runtime.compaction import SummaryRequest
 KEEP_GOING = read_prompt("legacy_keep_going")
 ACHIEVED = read_prompt("legacy_achieved")
 REVIEW_EVERY = 3
+SPEC_REVIEW_EVERY = 1
 REVIEW_TIMEOUT_S = 90
 BRIEF_MAX = 12000
 ARTIFACT_COPY_LIMIT = 20 * 1024 * 1024
@@ -388,7 +390,7 @@ def load_spec(path: str | Path, cwd: Path) -> dict[str, Any]:
         review_raw = {}
     if not isinstance(review_raw, dict):
         raise GoalError("review must be an object.")
-    every_raw = review_raw.get("every", REVIEW_EVERY)
+    every_raw = review_raw.get("every", SPEC_REVIEW_EVERY)
     every: int | None
     if every_raw is None:
         every = None
@@ -1240,7 +1242,7 @@ def _runner_review_trigger(state: dict[str, Any]) -> bool:
     last_review_round = int(state.get("last_review_round") or 0)
     if last_review_round == stops:
         return False
-    every = review_spec.get("every", REVIEW_EVERY)
+    every = review_spec.get("every", SPEC_REVIEW_EVERY)
     if every and stops >= 1 and stops % int(every) == 0:
         return True
     stall_rounds = review_spec.get("stall_rounds")
@@ -2256,11 +2258,12 @@ def continuation(state: dict[str, Any] | None) -> str:
     artifact = success.get("artifact")
     action = f"Write or update {artifact}" if artifact else "Update the workspace deliverable"
     action_line = f"{action}; the evaluator runs after this round; self-reported scores are ignored."
+    direction_text = "" if advice_text else directions[stops % len(directions)]
     rendered = render_prompt(
         "continuation", round=stops + 1, objective=objective, stops=stops,
         rules="; ".join(_spec_rules(spec)), best_text=best_text, last_text=last_text,
         no_progress=no_progress, stuck=stuck, duplicate_of=last.get("duplicate_of") or "",
-        budget_text=budget_text, direction=directions[stops % len(directions)],
+        budget_text=budget_text, direction=direction_text,
         advice_text=advice_text, action_line=action_line,
     )
     return "\n".join(line for line in rendered.splitlines() if line.strip())
@@ -2350,7 +2353,8 @@ def present(state: dict[str, Any] | None, *, cost_usd: float | None = None,
     out["rounds"] = stops
     every = REVIEW_EVERY
     if state.get("version") == 2:
-        every = ((state.get("spec") or {}).get("review") or {}).get("every")
+        review = (state.get("spec") or {}).get("review") or {}
+        every = review.get("every", SPEC_REVIEW_EVERY)
     out["next_review"] = None if state.get("achieved") or not every else int(every) - (stops % int(every))
     created = state.get("created")
     current = time.time() if now is None else now
@@ -2962,7 +2966,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             detail = message
 
     review_spec = spec.get("review") or {}
-    every = review_spec.get("every", REVIEW_EVERY)
+    every = review_spec.get("every", SPEC_REVIEW_EVERY)
     stall_rounds = review_spec.get("stall_rounds")
     trigger = bool(every and round_no % int(every) == 0)
     if (stall_rounds is not None

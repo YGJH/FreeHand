@@ -47,7 +47,7 @@ replaced by defaults and never written over.
 | `stream_idle_timeout_ms` | milliseconds | `300000` | timeout waiting for response data; a connection that sends only keep-alives gets four times as long |
 | `retry_budget_s` | seconds or `null` | `null` | optional cap on accumulated retry waits, excluding request time |
 | `gateway` | an object | none | one service for several model families: see [gateway.md](gateway.md) |
-| `goal_reviewer` | object | none | `/goal TEXT` reviewer: saved connection id + model; unset disables legacy `/goal` |
+| `goal_reviewer` | object | none | goal reviewer and steering model: saved connection id + model; steers spec goals every round by default; unset disables legacy `/goal` |
 | `goal_cost_reminder_usd` | number or `null` | none | one-time notice when a goal's cost reaches this USD amount |
 | `goal_round_tool_calls` | non-negative integer or `null` | `100` | active goal loop: end the round normally after this many tool calls so the evaluator runs; `0` or `null` disables it |
 | `goal_round_seconds` | non-negative number or `null` | `1800` | active goal loop: end the round normally after this many seconds for the same reason; `0` or `null` disables it |

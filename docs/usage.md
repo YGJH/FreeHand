@@ -163,7 +163,7 @@ final gate:
     "max_no_progress_rounds": 5,
     "on_no_progress": "pause"
   },
-  "review": {"every": 3, "allow_achieved": false, "stall_rounds": 4},
+  "review": {"every": 1, "allow_achieved": false, "stall_rounds": 4},
   "directions": ["try a new feature", "tune hyperparameters"],
   "rules": ["Do not talk to other competitors."],
   "autonomy": {"until_achieved": false, "needs_human_pauses": true, "ignore_budgets": false},
@@ -180,17 +180,19 @@ and each round records `attempts/NNN/record.json`, an artifact copy when small e
 `ledger.jsonl` under `.state/goal/`. A round is kept only when it strictly beats the verified best by `min_delta`;
 otherwise it is discarded, and invalid runs are counted as no progress. When `target` is reached the optional
 `final` gate runs once; otherwise the goal is achieved by the deterministic check. Budget limits stop or pause the
-loop, and the reviewer (if configured) returns structured JSON advice (`continue`, `steer`, `stalled`,
-`needs_human`, `achieved`) on its schedule. `/goal` shows the verified best and last metric, `/goal pause` and
+loop. The reviewer (if configured) returns structured JSON advice (`continue`, `steer`, `stalled`,
+`needs_human`, `achieved`) and steers the next round; `review.every` defaults to `1`, so every round gets a
+review, and `null` disables periodic reviews while `stall_rounds` can still trigger one. `/goal` shows the verified
+best and last metric, `/goal pause` and
 `/goal resume` pause and continue from the ledger, `/goal done` marks the goal achieved, `/goal final` runs the
 final gate once, and `/goal off` clears the goal. Interrupting a turn pauses the goal instead of clearing it.
 
 Spec-mode continuations are stateful: each round carries the round number, verified best and last result,
-no-progress count, rotated suggested direction, reviewer advice and budget remaining; they never send the
-legacy `keep going, don't give up.` line. When no-progress rounds accumulate or the deliverable repeats
-(structurally identical artifact), the continuation adds a no-progress warning, a duplicate warning naming the
-matching attempt, and a directive not to repeat the previous reply or approach and to try a meaningfully
-different method or gather new evidence before replying. If `review.stall_rounds` is omitted it defaults to 2
+no-progress count, reviewer steering advice (or the rotated suggested direction when there is no reviewer advice)
+and budget remaining; they never send the legacy `keep going, don't give up.` line. When no-progress rounds
+accumulate or the deliverable repeats (structurally identical artifact), the continuation adds a no-progress
+warning, a duplicate warning naming the matching attempt, and a directive not to repeat the previous reply or
+approach and to try a meaningfully different method or gather new evidence before replying. If `review.stall_rounds` is omitted it defaults to 2
 no-progress rounds, so the configured reviewer is asked to steer by the second stuck round; an explicit null
 disables that trigger.
 `rules` defaults to `["Do not talk to other competitors."]`. When the spec sets `rules`, it must be a list of
@@ -288,7 +290,8 @@ PID (and process group on POSIX) to `pid_file`. The runner writes progress to `s
 reads `pause` and `stop` from the control file. Headless `freehand goal run` and `resume` supervise the runner,
 polling every `poll_s` seconds, pausing when the heartbeat is older than `stale_s`, applying budgets, and ending
 on `achieved`, `paused`, `stopped`, `needs_human` or `error`. The configured goal reviewer also reviews runner
-progress on the spec's `review` schedule (`every` completed rounds or `stall_rounds` no-progress rounds); its
+progress on the spec's `review` schedule (`every` completed rounds, default `1`, or `stall_rounds` no-progress
+rounds); its
 advice is appended to the control file's `advice` list as `[round N] ...` (newest last, last 4 kept), and reviewer
 cost is included in goal spend. A reviewer `achieved` verdict stops the goal when `review.allow_achieved` is true
 (the default) and the verified best meets any configured target; set `allow_achieved: false` to override it and
