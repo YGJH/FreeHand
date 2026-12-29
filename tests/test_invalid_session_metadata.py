@@ -32,6 +32,21 @@ def test_invalid_runtime_metadata_keeps_the_session_available(tmp_path, bad):
     assert item["has_messages"] is True
 
 
+def test_session_info_cache_follows_title_transcript_and_messages(tmp_path):
+    saved = session.create(tmp_path, interactive=True)
+    first = session.info(saved)
+    assert first["title"] == ""
+    (saved / "transcript.json").write_text(
+        json.dumps({"items": [{"role": "user", "content": "a new title"}]})
+    )
+    assert session.info(saved)["title"] == "a new title"
+    session.set_title(saved, "Renamed")
+    assert session.info(saved)["title"] == "Renamed"
+    (saved / "messages.json").write_text('[{"time": 42}]')
+    changed = session.info(saved)
+    assert changed["asked"] == 42.0 and changed["has_messages"] is True
+
+
 def test_bare_list_transcript_keeps_title_and_forks(tmp_path):
     saved = session.create(tmp_path, interactive=True)
     (saved / "messages.json").write_text('[{"time": 1, "text": "hello"}]')

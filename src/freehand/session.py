@@ -905,7 +905,34 @@ def project_path(info: dict[str, Any]) -> str | None:
     return info.get("project", info.get("cwd"))
 
 
+_info_lock = threading.Lock()
+_info_cache: dict[Path, tuple[tuple, dict[str, Any]]] = {}
+
+
+def _file_stamp(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
 def info(d: Path) -> dict[str, Any]:
+    stamps = (_file_stamp(d / "session.json"), _file_stamp(d / ".state" / "meta.json"),
+              _file_stamp(d / "messages.json"), _file_stamp(d / "transcript.json"))
+    with _info_lock:
+        hit = _info_cache.get(d)
+        if hit and hit[0] == stamps:
+            return dict(hit[1])
+    data = _read_info(d)
+    with _info_lock:
+        if len(_info_cache) > 4096:
+            _info_cache.clear()
+        _info_cache[d] = (stamps, data)
+    return dict(data)
+
+
+def _read_info(d: Path) -> dict[str, Any]:
     try:
         data = json.loads(osutil.read_text((d / "session.json")))
     except (FileNotFoundError, ValueError):
