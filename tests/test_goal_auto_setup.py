@@ -479,7 +479,7 @@ def test_cli_goal_run_auto_end_to_end_ignores_budget_and_achieves(isolated_home,
         assert [row["metric"] for row in _ledger(d)] == [1.0, 2.0, 5.0]
         users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
                  if i.get("role") == "user"]
-        assert any("raise the score to five" in user for user in users) and goal.KEEP_GOING in users
+        assert any("raise the score to five" in user for user in users) and any("Verified best:" in user for user in users)
         journal_users = [e.get("text", "") for e in map(json.loads, (d / "log" / "journal.jsonl")
                                                         .read_text(encoding="utf-8").splitlines())
                          if e.get("kind") == "user"]

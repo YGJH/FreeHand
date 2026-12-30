@@ -127,11 +127,13 @@ git status/diff summary, and recent command exit codes and output.
 Goal sessions also enable rolling context compaction by default (`threshold_tokens: 150000`) unless the session's
 config sets `compaction` explicitly. Before summarizing, goal mode prunes older tool outputs, tool-call arguments
 and assistant reasoning text to short placeholders while keeping the most recent ones (`tool_output_max_chars`
-defaults to 2048 in goal mode). Goal sessions and runner workers
+defaults to 2048 in goal mode), drops all but the latest 20 status lines and 5 progress reminders, and prunes
+again only after at least 16000 tokens of new context since the previous prune so the prompt prefix cache stays
+valid. Goal sessions and runner workers
 use the shorter goal system prompt in `src/freehand/goal_prompts/system.md`;
 normal sessions keep `src/freehand/prompt.md`. Spec goal rounds keep one working transcript across rounds: the
-first prompt and reviewer-steered rounds carry the full goal contract and advice, while other continuation rounds
-send only the short keep-going line.
+first prompt carries the full goal contract, and every later round receives a compact state receipt (verified
+best, last evaluation, budget and a suggested direction); reviewer-steered rounds add the reviewer advice.
 While a goal loop is active, a round ends normally after 300 tool calls or 1800 seconds of one turn
 (`goal_round_tool_calls` and `goal_round_seconds` in the session's `config.json`), so the evaluator and reviewer run
 periodically even while the model keeps issuing tool calls. These are soft thresholds checked after a complete tool
@@ -203,9 +205,10 @@ best and last metric, `/goal pause` and
 `/goal resume` pause and continue from the ledger, `/goal done` marks the goal achieved, `/goal final` runs the
 final gate once, and `/goal off` clears the goal. Interrupting a turn pauses the goal instead of clearing it.
 
-Spec-mode continuations are short by default: the initial spec message and reviewer-steered rounds carry the
-goal contract, verified best, acceptance threshold (`min_delta` and direction), last result, budget remaining and
-reviewer advice; ordinary continuation rounds send only `keep going, don't give up.` The working transcript is
+Spec-mode continuations always carry a compact state receipt: the initial spec message has the goal contract, and
+every round after it sends the objective, verified best, acceptance threshold (`min_delta` and direction), last
+result, budget remaining and a rotating suggested direction; reviewer-steered rounds add the reviewer advice. The
+working transcript is
 kept across rounds, so the agent retains its earlier work and experiment state while older tool outputs are pruned
 and compaction applies. On reviewer-steered rounds, accumulated no-progress rounds or a repeated deliverable also
 add a no-progress warning, a duplicate warning naming the matching attempt, and a directive not to repeat the

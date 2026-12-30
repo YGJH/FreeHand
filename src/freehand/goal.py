@@ -2705,8 +2705,6 @@ def continuation(state: dict[str, Any] | None) -> str:
     advice_text = ""
     if isinstance(advice, dict) and advice.get("round") == stops and advice.get("text"):
         advice_text = str(advice["text"])
-    if not advice_text:
-        return KEEP_GOING
     spec = state.get("spec") or {}
     success = spec.get("success") or {}
     direction = str(success.get("direction") or "max")

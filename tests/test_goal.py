@@ -1167,7 +1167,8 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
                  "Work toward this goal until it is achieved."):
         assert part in message
 
-    assert goal.continuation(state) == goal.KEEP_GOING
+    first = goal.continuation(state)
+    assert "Goal round 1" in first and "Last round: baseline, metric 1.0" in first
     state["stops"] = 1
     state["best"]["metric"] = 2.5
     state["last_eval"] = {"decision": "keep", "metric": 2.5, "delta": 1.5, "error": None}
@@ -1181,7 +1182,9 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
     assert "Reviewer advice: Vectorize the inner loop." in cont
     assert "4 of 5 rounds left" in cont
     state["stops"] = 2
-    assert goal.continuation(state) == goal.KEEP_GOING
+    later = goal.continuation(state)
+    assert "Goal round 3" in later and "Reviewer advice" not in later
+    assert "Last round: keep, metric 2.5, delta +1.5" in later
 
 
 def test_reviewer_achieved_stops_goal_mode_by_default(isolated_home, tmp_path):
@@ -1597,7 +1600,7 @@ def test_terminal_goal_spec_end_to_end_baseline_rounds_target_and_invalid_spec(i
         assert len(main.requests) == 2
         users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
                  if i.get("role") == "user"]
-        assert "Goal:" in users[0] and goal.KEEP_GOING in users
+        assert "Goal:" in users[0] and any("Verified best:" in user for user in users)
         journal_lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
         events = list(map(json.loads, journal_lines))
         journal_users = [e.get("text", "") for e in events if e.get("kind") == "user"]
@@ -1651,7 +1654,7 @@ def test_terminal_goal_pause_resume_off_lifecycle(isolated_home, tmp_path):
                    what="terminal resumed goal runs another round")
         users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
                  if i.get("role") == "user"]
-        assert users[-1] == goal.KEEP_GOING
+        assert "Verified best:" in users[-1]
 
         assert app.handle("/goal off") is None
         assert goal.status(d) is None
@@ -1709,7 +1712,7 @@ def test_web_goal_spec_end_to_end_target_pause_resume_off(isolated_home, tmp_pat
         assert not any(e.get("kind") == "goal_context_reset" for e in web_events)
         assert int(counter.read_text()) == 3 and len(main.requests) == 2
         history = json.dumps(client.request(at)[1]["history"])
-        assert goal.KEEP_GOING in history
+        assert "Verified best:" in history
         # Invalid specs fail cleanly before any model call.
         before = len(main.requests)
         status, error = client.request(at + "/goal", {"text": "--spec missing.json"})
@@ -2188,7 +2191,7 @@ def test_spec_reviews_and_steers_every_round_by_default(isolated_home, tmp_path)
 
         first = goal.advance(session_dir)
         assert first["action"] == "continue"
-        assert first["message"] == goal.KEEP_GOING
+        assert "Goal round 2" in first["message"] and "Verified best:" in first["message"]
         assert "Reviewer advice:" not in first["message"] and len(reviewer.requests) == 0
         second = goal.advance(session_dir)
         assert second["action"] == "continue"
