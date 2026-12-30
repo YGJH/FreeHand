@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -41,7 +42,14 @@ def test_versions_match(tmp_path):
 def test_truncate_middle_keeps_head_and_tail(tmp_path):
     mod = load_runtime(tmp_path / "s")
     s = mod.truncate_middle("a" * 100 + "b" * 100, 50, "/x/out.txt")
-    assert s.startswith("a" * 25) and s.endswith("b" * 25) and "150 chars truncated; full output: /x/out.txt" in s
+    assert s.startswith("a" * 25) and s.endswith("b" * 25)
+    assert ("150 chars truncated; lines 1-1 of 1; full output: /x/out.txt"
+            "; read any range with sed -n 'A,Bp' /x/out.txt") in s
+    lines = "".join(f"line {i:03d} " + "x" * 20 + "\n" for i in range(1, 201))
+    cut = mod.truncate_middle(lines, 400, "/x/log.txt")
+    match = re.search(r"lines (\d+)-(\d+) of 200; full output: /x/log.txt; read any range with "
+                      r"sed -n 'A,Bp' /x/log.txt", cut)
+    assert match and int(match.group(1)) < int(match.group(2))
     assert mod.truncate_middle("short", 50, None) == "short"
 
 
@@ -70,7 +78,7 @@ def test_tool_output_default_cap_is_8192_chars_and_zero_disables_it(tmp_path):
             srv.close()
 
     h, out = run({})
-    assert "chars truncated; full output:" in out and len(out) < 8500
+    assert "chars truncated; lines " in out and "full output:" in out and len(out) < 8700
     assert "seq 1 2000" in (h / "log" / "outputs" / "t001_c1.txt").read_text() and "\n2000" in out
     _, whole = run({"tool_output_max_chars": 0})
     assert "chars truncated" not in whole and "2000\n[exit 0" in whole

@@ -589,7 +589,13 @@ def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
     head = limit // 2
     tail = limit - head
     removed = len(text) - head - tail
-    where = f"; full output: {full_path}" if full_path else ""
+    where = ""
+    if full_path:
+        total = max(1, text.count("\n") + (0 if text.endswith("\n") else 1))
+        first = text.count("\n", 0, head) + 1
+        last = first + text.count("\n", head, len(text) - tail)
+        where = (f"; lines {first}-{last} of {total}; full output: {full_path}"
+                 f"; read any range with sed -n 'A,Bp' {full_path}")
     return text[:head] + f"\n…[{removed} chars truncated{where}]…\n" + text[-tail:]
 
 
