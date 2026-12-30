@@ -194,7 +194,8 @@ window comparisons, activity and retained-context lines, and reviewer time/cost,
 spend alongside progress.
 A round is kept only when it improves on the verified best by at least `min_delta` (a strict improvement is
 always required, even when `min_delta` is 0); otherwise it is discarded, and invalid runs are counted as no
-progress. A round cut by the soft boundary whose artifact is byte-identical to the previous round is marked
+progress. A discard only records the decision: the goal never rolls the working tree back, and byte-identical
+artifact snapshots share one stored copy. A round cut by the soft boundary whose artifact is byte-identical to the previous round is marked
 `checkpoint` instead of counting as no progress, so a cut mid-investigation does not trigger stall handling; a
 second consecutive checkpoint round counts as one no-progress round.
 When `target` is reached the optional
