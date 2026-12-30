@@ -201,7 +201,9 @@ When `target` is reached the optional
 `final` gate runs once; otherwise the goal is achieved by the deterministic check. Budget limits stop or pause the
 loop. The reviewer (if configured) returns structured JSON advice (`continue`, `steer`, `stalled`,
 `needs_human`, `achieved`) and steers the next round; `review.every` defaults to `2`, so every second round gets a
-review, and `null` disables periodic reviews while `stall_rounds` can still trigger one. `/goal` shows the verified
+review, and `null` disables periodic reviews while `stall_rounds` can still trigger one. Optional
+`review.every_seconds` and `review.every_cost_usd` also trigger a review once that much wall time or recorded spend
+(including delegated child sessions) has passed since the last review. `/goal` shows the verified
 best and last metric, `/goal pause` and
 `/goal resume` pause and continue from the ledger, `/goal done` marks the goal achieved, `/goal final` runs the
 final gate once, and `/goal off` clears the goal. Interrupting a turn pauses the goal instead of clearing it.

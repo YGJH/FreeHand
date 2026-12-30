@@ -469,6 +469,8 @@ def test_spec_validation_rules_and_paths_are_checked_at_boundary(isolated_home, 
     expect_error({"budget": {"on_no_progress": "explode"}}, "on_no_progress")
     expect_error({"review": {"allow_achieved": "yes"}}, "allow_achieved")
     expect_error({"review": {"every": 0}}, "every")
+    expect_error({"review": {"every_seconds": 0}}, "every_seconds")
+    expect_error({"review": {"every_cost_usd": -1}}, "every_cost_usd")
     expect_error({"directions": []}, "directions")
     expect_error({"rules": "no competitors"}, "rules")
     expect_error({"rules": ["valid", ""]}, "rules")
@@ -2335,3 +2337,18 @@ def test_round_stats_record_cached_uncached_input_and_pruned_chars(isolated_home
     assert entry["input_tokens"] == 20000 and entry["cached_tokens"] == 14000
     assert entry["uncached_tokens"] == 6000 and entry["pruned_chars"] == 55
     assert entry["decision"] == "keep" and entry["cost_usd"] == 0.05
+
+
+def test_review_trigger_considers_time_and_accumulated_cost(isolated_home):
+    import time as _time
+    now = _time.time()
+    review = {"every": None, "allow_achieved": False, "stall_rounds": None,
+              "every_seconds": 60, "every_cost_usd": 2.0}
+    state = {"version": 2, "mode": "session", "created": now, "cost_start": 0.0,
+             "spec": {"review": review}}
+    assert not goal._review_extra_trigger(state, 0.5)
+    assert goal._review_extra_trigger({**state, "created": now - 120}, 0.5)
+    recent = {**state, "created": now - 120, "last_review_at": now - 5}
+    assert not goal._review_extra_trigger(recent, 0.5)
+    assert goal._review_extra_trigger({**state, "last_review_spend_usd": 0.5}, 2.6)
+    assert not goal._review_extra_trigger({**state, "last_review_spend_usd": 1.0}, 2.6)

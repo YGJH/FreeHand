@@ -422,6 +422,14 @@ def load_spec(path: str | Path, cwd: Path) -> dict[str, Any]:
     else:
         stall_rounds = 2
     review = {"every": every, "allow_achieved": allow_achieved, "stall_rounds": stall_rounds}
+    for key, label in (("every_seconds", "review.every_seconds"), ("every_cost_usd", "review.every_cost_usd")):
+        value_raw = review_raw.get(key)
+        if value_raw is None:
+            continue
+        if (isinstance(value_raw, bool) or not isinstance(value_raw, (int, float))
+                or not math.isfinite(float(value_raw)) or float(value_raw) <= 0):
+            raise GoalError(f"{label} must be a positive number or null.")
+        review[key] = float(value_raw)
 
     directions_raw = raw.get("directions")
     if directions_raw is None:
@@ -1677,6 +1685,27 @@ def _inactive_decision(state: dict[str, Any], action: str) -> dict[str, Any]:
     return {"action": "none"}
 
 
+def _review_extra_trigger(state: dict[str, Any], cost_usd: float | None) -> bool:
+    """A review is also due after review.every_seconds of work or review.every_cost_usd of added spend."""
+    review = ((state.get("spec") or {}).get("review") or {})
+    now = time.time()
+    every_s = review.get("every_seconds")
+    if isinstance(every_s, (int, float)) and every_s > 0:
+        last = state.get("last_review_at")
+        baseline = float(last) if isinstance(last, (int, float)) else float(state.get("created") or now)
+        if now - baseline >= float(every_s):
+            return True
+    every_c = review.get("every_cost_usd")
+    if isinstance(every_c, (int, float)) and every_c > 0:
+        spent = _spent(state, cost_usd)
+        if spent is not None:
+            last_cost = state.get("last_review_spend_usd")
+            baseline = float(last_cost) if isinstance(last_cost, (int, float)) else 0.0
+            if spent - baseline >= float(every_c):
+                return True
+    return False
+
+
 def _runner_review_trigger(state: dict[str, Any], settings: dict[str, Any] | None = None) -> bool:
     review_spec = ((state.get("spec") or {}).get("review") or {})
     stops = int(state.get("stops") or 0)
@@ -1687,8 +1716,9 @@ def _runner_review_trigger(state: dict[str, Any], settings: dict[str, Any] | Non
     if every and stops >= 1 and stops % int(every) == 0:
         return True
     stall_rounds = review_spec.get("stall_rounds")
-    return bool(stall_rounds is not None
-                and int(state.get("no_progress_rounds") or 0) >= int(stall_rounds))
+    if stall_rounds is not None and int(state.get("no_progress_rounds") or 0) >= int(stall_rounds):
+        return True
+    return _review_extra_trigger(state, None)
 
 
 def _append_control_advice(session_dir: Path, state: dict[str, Any], round_no: int,
@@ -1716,6 +1746,8 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
     cost = float(outcome.get("cost_usd") or 0.0)
     state["reviews"] = int(state.get("reviews") or 0) + 1
     state["last_review_round"] = stops
+    state["last_review_at"] = time.time()
+    state["last_review_spend_usd"] = _spent(state, None)
     state["reviewer_cost_usd"] = round(float(state.get("reviewer_cost_usd") or 0.0) + cost, 6)
     entry: dict[str, Any] = {"round": stops, "at": time.time(),
                              "verdict": outcome.get("verdict"),
@@ -3590,6 +3622,8 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             and int(state.get("no_progress_rounds") or 0) >= int(stall_rounds)
             and int(state.get("last_review_round") or 0) != round_no):
         trigger = True
+    if int(state.get("last_review_round") or 0) != round_no and _review_extra_trigger(state, cost_usd):
+        trigger = True
     if trigger:
         if on_review is not None:
             on_review()
@@ -3599,6 +3633,8 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
         cost = float(outcome.get("cost_usd") or 0.0)
         state["reviews"] = int(state.get("reviews") or 0) + 1
         state["last_review_round"] = round_no
+        state["last_review_at"] = time.time()
+        state["last_review_spend_usd"] = _spent(state, cost_usd)
         state["reviewer_cost_usd"] = round(float(state.get("reviewer_cost_usd") or 0.0) + cost, 6)
         state["reviewer_time_s"] = round(float(state.get("reviewer_time_s") or 0.0) + review_s, 2)
         entry: dict[str, Any] = {"round": round_no, "at": time.time(), "duration_s": review_s,
