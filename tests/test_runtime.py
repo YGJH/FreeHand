@@ -559,6 +559,7 @@ def test_bash_timeout_kills_process_group(tmp_path):
         srv.close()
     outs = [i["output"] for i in transcript(h) if i.get("type") == "function_call_output"]
     assert "[killed after 1s timeout]" in outs[0]
+    assert "sleeps or sets a shell timeout of 30s" in outs[0] and "pass timeout_s" in outs[0]
 
 
 def test_the_model_views_an_image_by_adding_it_to_the_transcript(tmp_path):

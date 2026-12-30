@@ -195,15 +195,58 @@ def wait(proc: Any, timeout: float | None = None) -> int:
             continue
 
 
+def _proc_children() -> dict[int, list[int]] | None:
+    """Child pid lists from /proc, or None where there is no procfs."""
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return None
+    children: dict[int, list[int]] = {}
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "rb") as f:
+                raw = f.read()
+            # The command name may contain spaces and parentheses; ppid follows the last ')'.
+            ppid = int(raw.rsplit(b")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        children.setdefault(ppid, []).append(int(name))
+    return children
+
+
+def _descendants(pid: int) -> list[int]:
+    table = _proc_children()
+    if table is None:
+        return []
+    found: list[int] = []
+    todo = list(table.get(pid, []))
+    while todo:
+        child = todo.pop()
+        found.append(child)
+        todo.extend(table.get(child, []))
+    return found
+
+
 def kill_tree(proc: Any, sig: int | None = None) -> None:
     """End the command started with popen() and what it started. `sig` is the POSIX signal (SIGKILL when None);
     Windows has no polite request for a process without a window, so there the tree is always terminated. Nothing
     is raised when the command is already gone."""
     if not WINDOWS:
+        sig = signal.SIGKILL if sig is None else sig
+        # A tool such as `timeout` (or `setsid`) puts what it starts in a process group of its own, which killpg of
+        # the shell misses. Snapshot descendants while they are still attached, then signal the group and each one.
+        pids = _descendants(proc.pid)
         try:
-            os.killpg(proc.pid, signal.SIGKILL if sig is None else sig)
+            os.killpg(proc.pid, sig)
         except (ProcessLookupError, PermissionError):
             pass
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
         return
     job = getattr(proc, "_freehand_job", None)
     if job and _kernel32().TerminateJobObject(job, 1):

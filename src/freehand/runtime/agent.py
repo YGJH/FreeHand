@@ -567,6 +567,16 @@ def user_message(parts: list[dict[str, Any]]) -> dict[str, Any]:
     return {"type": "message", "role": "user", "content": parts}
 
 
+_WAIT_RE = re.compile(r"\bsleep\s+(\d+)|(?<![\w.-])timeout\s+(?:-[ks]\s+\d+\s+)?(\d+)")
+
+
+def _timeout_conflict(cmd: str, timeout: int) -> int | None:
+    """The longest explicit sleep or shell timeout in *cmd* that the bash timeout just cut short."""
+    waits = [int(n) for match in _WAIT_RE.finditer(cmd) for n in match.groups() if n]
+    long = [w for w in waits if w >= timeout]
+    return max(long) if long else None
+
+
 def output_limit(cfg: dict[str, Any], key: str) -> int:
     """A character limit from config, falling back to DEFAULT_CONFIG; 0 turns that limit off."""
     value = cfg.get(key)
@@ -1861,6 +1871,10 @@ class Agent:
         text = shorten_long_lines(text, output_limit(self.cfg, "tool_output_max_line_chars"))
         shown = truncate_middle(text, output_limit(self.cfg, "tool_output_max_chars"), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
+        conflict = _timeout_conflict(cmd, timeout) if killed else None
+        if conflict is not None:
+            tail += (f" [the command sleeps or sets a shell timeout of {conflict}s, which meets or exceeds this "
+                     f"bash timeout; pass timeout_s or run it as a background job]")
         return (shown.rstrip("\n") + "\n" if shown.strip() else "") + tail
 
     def _mid_tool_steering(self) -> bool:

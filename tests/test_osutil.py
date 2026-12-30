@@ -458,3 +458,34 @@ def test_windows_personal_status_uses_git_bash_and_no_console(monkeypatch, tmp_p
     assert hooks.run_status_line_command(spec, {}, tmp_path) == "当前目录"
     monkeypatch.setattr(osutil, "find_bash", lambda: None)
     assert hooks.run_status_line_command(spec, {}, tmp_path) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups and setsid")
+def test_kill_tree_reaches_a_descendant_that_moved_to_its_own_process_group(tmp_path):
+    # `timeout 300 freehand delegate ...` puts its child in a new process group (like setsid here); the shell's
+    # process group kill alone misses it and the child keeps working after the bash tool timed out.
+    pidfile = tmp_path / "child.pid"
+    script = tmp_path / "child.py"
+    script.write_text("import os, sys, time\nos.setsid()\n"
+                      "open(sys.argv[1], 'w').write(str(os.getpid()))\ntime.sleep(60)\n", encoding="utf-8")
+    proc = osutil.popen(["bash", "-lc", f'"{sys.executable}" "{script}" "{pidfile}" & wait'],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        env=osutil.bash_env(dict(os.environ)))
+    try:
+        assert wait_for(lambda: pidfile.exists() and pidfile.read_text().strip() != "")
+        pid = int(pidfile.read_text())
+        osutil.kill_tree(proc)
+        assert proc.wait(15) != 0
+
+        def gone():
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+            return False
+
+        assert wait_for(gone)
+    finally:
+        osutil.kill_tree(proc)
