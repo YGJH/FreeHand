@@ -17,6 +17,13 @@ DEFAULT_TOOL_OUTPUT_MAX_CHARS = 8192
 GOAL_TOOL_OUTPUT_MAX_CHARS = 2048
 GOAL_PRUNE_TRIGGER_TOKENS = 32000
 GOAL_PRUNE_KEEP_TOKENS = 8000
+# Rewriting an old item invalidates the provider's prefix cache for everything after it. Prune only after this much
+# new context has accumulated since the previous prune, not after every tool result.
+GOAL_PRUNE_GROWTH_TOKENS = 16000
+GOAL_KEEP_STATUS_NOTES = 20
+GOAL_KEEP_PROGRESS_NOTES = 5
+STATUS_NOTE_PREFIX = "[harness] turn "
+PROGRESS_NOTE_PREFIX = "[harness] The user hasn't heard from you in a while"
 PRUNED_OUTPUT = "[earlier tool output pruned to save context: {chars} characters omitted]"
 PRUNED_REASONING = "[earlier reasoning pruned to save context: {chars} characters omitted]"
 PRUNED_COMMAND = "[earlier command pruned to save context: {chars} characters omitted]"
@@ -341,9 +348,17 @@ def fingerprint(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+def request_fingerprint(agent: Any) -> str:
+    return fingerprint([agent.cfg.get("model"), agent.provider.name, agent.prompt, agent.tools])
+
+
+def estimated_request(agent: Any) -> int:
+    return estimate(agent.prompt) + estimate(agent.tools) + estimate(agent.items)
+
+
 def usage_checkpoint(agent: Any) -> dict[str, Any]:
     return {"count": len(agent.items), "prefix": fingerprint(agent.items),
-            "request": fingerprint([agent.cfg.get("model"), agent.provider.name, agent.prompt, agent.tools])}
+            "request": request_fingerprint(agent), "estimate": estimated_request(agent)}
 
 
 def context_tokens(agent: Any) -> int:
@@ -351,10 +366,60 @@ def context_tokens(agent: Any) -> int:
     count = baseline.get("count", 0)
     if (baseline.get("tokens", 0) > 0 and count <= len(agent.items)
             and baseline.get("prefix") == fingerprint(agent.items[:count])
-            and baseline.get("request") == fingerprint(
-                [agent.cfg.get("model"), agent.provider.name, agent.prompt, agent.tools])):
-        return baseline["tokens"] + estimate(agent.items[count:])
-    return estimate(agent.prompt) + estimate(agent.tools) + estimate(agent.items)
+            and baseline.get("request") == request_fingerprint(agent)):
+        ratio = baseline.get("ratio")
+        ratio = float(ratio) if isinstance(ratio, (int, float)) and ratio > 0 else 1.0
+        return int(round(baseline["tokens"] + estimate(agent.items[count:]) * ratio))
+    return estimated_request(agent)
+
+
+def rebase_usage(agent: Any, estimated_before: int, actual_before: int) -> None:
+    """Keep the calibrated context estimate valid after a prune rewrites old items or removes some of them."""
+    if estimated_before <= 0 or actual_before <= 0:
+        return
+    estimated_after = estimated_request(agent)
+    agent.meta["compaction_usage"] = {
+        "count": len(agent.items), "prefix": fingerprint(agent.items),
+        "request": request_fingerprint(agent),
+        "tokens": max(1, int(round(actual_before * estimated_after / estimated_before))),
+        "ratio": round(actual_before / estimated_before, 4),
+    }
+
+
+def _note_text(item: Any) -> str:
+    """The text of a harness note item, or "" for anything that could carry conversation content or tool results."""
+    if not isinstance(item, dict) or item.get("role") not in ("user", "developer", "system"):
+        return ""
+    if item.get("tool_calls"):
+        return ""
+    content = item.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list) and all(isinstance(p, dict) and p.get("type") in ("text", "input_text")
+                                         for p in content):
+        return text(content)
+    return ""
+
+
+def prune_harness_notes(items: list[dict[str, Any]], keep_status: int = GOAL_KEEP_STATUS_NOTES,
+                        keep_progress: int = GOAL_KEEP_PROGRESS_NOTES) -> dict[str, int]:
+    """Drop older harness status lines and progress reminders: telemetry, not work history."""
+    status: list[int] = []
+    progress: list[int] = []
+    for i, item in enumerate(items):
+        note = _note_text(item)
+        if note.startswith(STATUS_NOTE_PREFIX):
+            status.append(i)
+        elif note.startswith(PROGRESS_NOTE_PREFIX):
+            progress.append(i)
+    drop = set(status[:-keep_status] if keep_status > 0 else status)
+    drop.update(progress[:-keep_progress] if keep_progress > 0 else progress)
+    if not drop:
+        return {"status_removed": 0, "progress_removed": 0, "chars_saved": 0}
+    saved = sum(len(json.dumps(items[i], ensure_ascii=False)) for i in drop)
+    items[:] = [item for i, item in enumerate(items) if i not in drop]
+    return {"status_removed": sum(1 for i in status if i in drop),
+            "progress_removed": sum(1 for i in progress if i in drop), "chars_saved": saved}
 
 
 def calls_and_results(item: dict[str, Any]) -> tuple[list[str], list[str]]:

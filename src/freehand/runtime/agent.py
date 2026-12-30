@@ -1605,19 +1605,29 @@ class Agent:
         """Replace older tool outputs in goal mode with placeholders before considering an LLM summary."""
         if _compaction.GOAL_PROMPT_MARKER not in self.prompt:
             return False
-        if _compaction.context_tokens(self) < _compaction.GOAL_PRUNE_TRIGGER_TOKENS:
+        current = _compaction.context_tokens(self)
+        if current < _compaction.GOAL_PRUNE_TRIGGER_TOKENS:
             return False
+        previous = self.meta.get("goal_prune")
+        if (isinstance(previous, dict) and isinstance(previous.get("tokens"), (int, float))
+                and current < previous["tokens"] + _compaction.GOAL_PRUNE_GROWTH_TOKENS):
+            return False
+        estimated_before = _compaction.estimated_request(self)
+        actual_before = current
         result = _compaction.prune_tool_outputs(self.items, _compaction.GOAL_PRUNE_KEEP_TOKENS)
         args = _compaction.prune_tool_arguments(self.items, _compaction.GOAL_PRUNE_KEEP_TOKENS)
         reasoning = _compaction.prune_reasoning(self.items, _compaction.GOAL_PRUNE_KEEP_TOKENS)
-        if not (result["pruned"] or args["pruned"] or reasoning["pruned"]):
+        notes = _compaction.prune_harness_notes(self.items)
+        if not (result["pruned"] or args["pruned"] or reasoning["pruned"] or notes["chars_saved"]):
             return False
-        self.meta.pop("compaction_usage", None)
+        _compaction.rebase_usage(self, estimated_before, actual_before)
         self.request_ends = []
         self.context_est = _compaction.context_tokens(self)
+        self.meta["goal_prune"] = {"tokens": self.context_est, "at": self.meta["turn"]}
         self.journal("tool_outputs_pruned", pruned=result["pruned"], chars_saved=result["chars_saved"],
                      arguments_pruned=args["pruned"], arguments_saved=args["chars_saved"],
                      reasoning_pruned=reasoning["pruned"], reasoning_saved=reasoning["chars_saved"],
+                     notes_removed=notes["status_removed"] + notes["progress_removed"],
                      estimated_tokens_after=self.context_est)
         self.save_transcript()
         self.save_meta()
@@ -2381,7 +2391,10 @@ class Agent:
             self.account(resp)
             rollback = None
             if checkpoint is not None:
-                self.meta["compaction_usage"] = {**checkpoint, "tokens": m["last_context_tokens"]}
+                tokens = m["last_context_tokens"]
+                base = checkpoint.get("estimate") or 0
+                ratio = round(tokens / base, 4) if tokens > 0 and base > 0 else 1.0
+                self.meta["compaction_usage"] = {**checkpoint, "tokens": tokens, "ratio": ratio}
             refused = self.handle_refusal(resp)
             if refused:
                 self.save_transcript()

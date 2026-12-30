@@ -855,3 +855,56 @@ def test_prune_tool_arguments_leaves_existing_markers_unchanged():
     snapshot = copy.deepcopy(anthropic)
     assert c.prune_tool_arguments(anthropic, keep_tokens=100) == {"pruned": 0, "chars_saved": 0}
     assert anthropic == snapshot
+
+
+def test_prune_harness_notes_keeps_recent_status_and_progress():
+    items = [user("do the task")]
+    for i in range(30):
+        items.append({"type": "message", "role": "developer",
+                      "content": [{"type": "input_text", "text": f"[harness] turn {i + 1} | context 1,000 tokens"}]})
+        if i % 5 == 0:
+            items.append({"role": "user", "content": "[harness] The user hasn't heard from you in a while. " + "z" * 200})
+        items.append({"type": "function_call", "call_id": f"c{i}", "name": "bash", "arguments": "{}"})
+        items.append({"type": "function_call_output", "call_id": f"c{i}", "output": "ok"})
+    items.append({"role": "user", "content": "[harness] note: this is a real question"})
+    result = c.prune_harness_notes(items)
+    assert result["status_removed"] == 10 and result["progress_removed"] == 1 and result["chars_saved"] > 0
+    notes = [c.text(item["content"]) for item in items if item.get("role") == "developer"]
+    assert len(notes) == c.GOAL_KEEP_STATUS_NOTES and notes[0].startswith("[harness] turn 11 ")
+    progress = [item for item in items if item.get("role") == "user" and isinstance(item["content"], str)
+                and item["content"].startswith(c.PROGRESS_NOTE_PREFIX)]
+    assert len(progress) == c.GOAL_KEEP_PROGRESS_NOTES
+    assert any(item.get("content") == "[harness] note: this is a real question" for item in items)
+    assert sum(1 for item in items if item.get("role") == "tool" or item.get("type") == "function_call_output") == 30
+    snapshot = copy.deepcopy(items)
+    assert c.prune_harness_notes(items) == {"status_removed": 0, "progress_removed": 0, "chars_saved": 0}
+    assert items == snapshot
+
+
+def test_goal_prune_waits_for_context_growth_and_keeps_calibrated_estimate(tmp_path):
+    a, _ = agent(tmp_path, provider=providers.RESPONSES)
+    a.prompt = "Goal mode: follow the current goal.\n"
+    for i in range(30):
+        a.items.append({"type": "function_call", "call_id": f"c{i}", "name": "bash", "arguments": "{}"})
+        a.items.append({"type": "function_call_output", "call_id": f"c{i}", "output": "x" * 4000})
+        a.items.append({"type": "message", "role": "developer",
+                        "content": [{"type": "input_text", "text": f"[harness] turn {i + 1} | context 1,000 tokens"}]})
+    raw = c.estimated_request(a)
+    a.meta["compaction_usage"] = {**c.usage_checkpoint(a), "tokens": int(raw * 1.5), "ratio": 1.5}
+    before_actual = c.context_tokens(a)
+    assert before_actual >= c.GOAL_PRUNE_TRIGGER_TOKENS
+    assert a.prune_goal_context() is True
+    after = c.context_tokens(a)
+    assert after < before_actual
+    # The API usage was 1.5x the character estimate; the pruned context keeps that calibration instead of dropping
+    # back to the raw character count.
+    assert after > c.estimated_request(a)
+    statuses = [c.text(i["content"]) for i in a.items if i.get("role") == "developer"]
+    assert len(statuses) == c.GOAL_KEEP_STATUS_NOTES
+    assert a.prune_goal_context() is False
+    for i in range(12):
+        a.items.append({"type": "function_call_output", "call_id": f"n{i}", "output": "y" * 4000})
+    assert a.prune_goal_context() is True
+    events = [json.loads(line) for line in (a.log_dir / "journal.jsonl").read_text().splitlines()]
+    pruned = [e for e in events if e.get("kind") == "tool_outputs_pruned"]
+    assert len(pruned) == 2 and pruned[0]["notes_removed"] == 10
