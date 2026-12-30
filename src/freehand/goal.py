@@ -1280,9 +1280,19 @@ def _stamp_round_usage(session_dir: Path, state: dict[str, Any], record: dict[st
     entry: dict[str, Any] = {"round": int(record.get("round") or 0),
                              "elapsed_s": record.get("elapsed_s"),
                              "decision": record.get("decision")}
-    for key in ("input_tokens", "output_tokens", "model_calls", "tool_calls", "cost_usd"):
-        if isinstance(record.get("usage"), dict) and key in record["usage"]:
-            entry[key] = record["usage"][key]
+    usage = record.get("usage") if isinstance(record.get("usage"), dict) else {}
+    for key in ("input_tokens", "cached_tokens", "output_tokens", "model_calls", "tool_calls", "cost_usd"):
+        if key in usage:
+            entry[key] = usage[key]
+    if isinstance(usage.get("input_tokens"), (int, float)):
+        cached = usage.get("cached_tokens") if isinstance(usage.get("cached_tokens"), (int, float)) else 0
+        entry["uncached_tokens"] = max(0, int(usage["input_tokens"]) - int(cached))
+    pruned_chars = record.get("pruned") if isinstance(record.get("pruned"), dict) else {}
+    if pruned_chars:
+        entry["pruned_chars"] = sum(int(value or 0) for value in pruned_chars.values())
+    for key in ("poll_wait_s", "failed_tool_calls"):
+        if key in record:
+            entry[key] = record[key]
     state["round_stats"] = (stats + [entry])[-60:]
     state["last_round_at"] = at
 

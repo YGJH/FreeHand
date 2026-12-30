@@ -2317,3 +2317,21 @@ def test_identical_artifacts_share_one_stored_copy(isolated_home, tmp_path):
     third = _records(session_dir)[3]["artifact"]
     assert third["sha256"] != first["sha256"] and third["copy"] != first["copy"]
     assert goal.verify(session_dir)["ok"] is True
+
+
+def test_round_stats_record_cached_uncached_input_and_pruned_chars(isolated_home, tmp_path):
+    session_dir, project, _, _ = _start(tmp_path, artifact="1.0", name="stats")
+    log = session_dir / "log"
+    log.mkdir(parents=True, exist_ok=True)
+    (log / "journal.jsonl").write_text(
+        json.dumps({"kind": "tool_outputs_pruned", "ts": 200, "chars_saved": 40,
+                    "arguments_saved": 10, "reasoning_saved": 5}) + "\n", encoding="utf-8")
+    (session_dir / ".state" / "meta.json").write_text(json.dumps({
+        "turn": 3, "input_tokens": 20000, "cached_tokens": 14000, "output_tokens": 600,
+        "model_calls": 6, "tool_calls": 8, "cost_usd": 0.05, "cost_known": True}), encoding="utf-8")
+    _set_artifact(project, "2.0")
+    goal.advance(session_dir)
+    entry = goal.status(session_dir)["round_stats"][-1]
+    assert entry["input_tokens"] == 20000 and entry["cached_tokens"] == 14000
+    assert entry["uncached_tokens"] == 6000 and entry["pruned_chars"] == 55
+    assert entry["decision"] == "keep" and entry["cost_usd"] == 0.05

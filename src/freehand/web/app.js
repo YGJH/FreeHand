@@ -3413,6 +3413,9 @@ function drawGoal() {
     parts.push(`${goal.best_metric != null ? "score" : "last"} ${metricText(score)}`);
   }
   if (goal.cost_usd != null) parts.push(`$${Number(goal.cost_usd).toFixed(2)}`);
+  if (goal.children && goal.children.sessions > 0 && goal.children.cost_known !== false) {
+    parts.push(`+$${Number(goal.children.cost_usd || 0).toFixed(2)} children`);
+  }
   if (goal.created) parts.push(duration(Math.max(0, Date.now() / 1000 - goal.created)));
   chip.textContent = parts.join(" · ");
 }
@@ -3502,6 +3505,18 @@ function goalPanelContent(data, error) {
     else if (goal.mode === "setup") nodes.push(el("p", "goal-panel-empty", "Waiting for the evaluator setup."));
     else nodes.push(el("p", "goal-panel-empty", "No evaluated rounds yet."));
   } else if (error) nodes.push(el("p", "goal-panel-empty", "Could not load the score history."));
+  const rounds = Array.isArray(goal.round_stats) ? goal.round_stats : [];
+  const last = rounds.length ? rounds[rounds.length - 1] : null;
+  if (last && last.round != null) {
+    const bits = [];
+    if (last.input_tokens != null) {
+      bits.push(`${metricText(last.input_tokens)} in` +
+        (last.cached_tokens != null ? ` (${metricText(last.cached_tokens)} cached)` : ""));
+    }
+    if (last.output_tokens != null) bits.push(`${metricText(last.output_tokens)} out`);
+    if (last.cost_usd != null) bits.push(`$${Number(last.cost_usd).toFixed(2)}`);
+    if (bits.length) nodes.push(el("p", "goal-panel-empty", `Last round: ${bits.join(" · ")}`));
+  }
   else nodes.push(el("p", "goal-panel-empty", "Loading score history…"));
   return nodes;
 }
