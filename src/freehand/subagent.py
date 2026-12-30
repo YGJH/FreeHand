@@ -7,6 +7,7 @@ policy keep mistakes small or scope the usual place work happens, but do not res
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import signal
@@ -182,6 +183,64 @@ def _remember_parent(session_dir: Path, parent_id: str | None) -> None:
         pass
 
 
+def _delegates_dir(parent_id: str | None) -> Path | None:
+    if not parent_id:
+        return None
+    return session.sessions_dir() / parent_id / ".state" / "delegates"
+
+
+def _brief_key(brief: str, cwd: Path) -> str:
+    return hashlib.sha256((str(cwd) + "\0" + brief.strip()).encode("utf-8")).hexdigest()
+
+
+def _pid_alive(pid: Any) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _running_duplicate(parent_id: str | None, key: str) -> dict[str, Any] | None:
+    """A live delegate of the same parent with the same brief and working directory, if one is still running."""
+    folder = _delegates_dir(parent_id)
+    if folder is None or not folder.is_dir():
+        return None
+    for path in sorted(folder.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if not _pid_alive(data.get("pid")):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            continue
+        if data.get("key") == key:
+            return data
+    return None
+
+
+def _record_delegate(parent_id: str | None, entry: dict[str, Any]) -> Path | None:
+    folder = _delegates_dir(parent_id)
+    if folder is None:
+        return None
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{entry.get('session')}-{os.getpid()}.json"
+        session._atomic_write_json(path, entry)
+        return path
+    except OSError:
+        return None
+
+
 def _tail(text: str, limit: int = 4000) -> str:
     text = (text or "").strip()
     return text if len(text) <= limit else "…\n" + text[-limit:]
@@ -226,6 +285,7 @@ def run_delegate(brief: str, *, workdir: str | None = None, worktree: bool = Fal
 
     base = Path.cwd().resolve()
     parent_id = _parent_id()
+    delegate_file: Path | None = None
     existing: Path | None = None
     if resume:
         existing = session.find(resume)
@@ -272,6 +332,15 @@ def run_delegate(brief: str, *, workdir: str | None = None, worktree: bool = Fal
             child_workdir = Path(workdir).expanduser().resolve() if workdir else base
             if not child_workdir.is_dir():
                 return _failure(f"Working directory does not exist: {child_workdir}")
+        key = _brief_key(brief, base_root if worktree else child_workdir)
+        duplicate = _running_duplicate(parent_id, key)
+        if duplicate is not None:
+            return _failure(
+                f"A sub-agent for this same brief is already running: session {duplicate.get('session')} "
+                f"(pid {duplicate.get('pid')}). Wait for that one, read its report, or resume it with "
+                f"`freehand delegate --resume {duplicate.get('session')}` instead of starting a second.",
+                status="duplicate", session_id=str(duplicate.get("session") or ""),
+                workdir=str(duplicate.get("cwd") or ""), worktree=worktree_info)
         trusted = (session.trust(base_root if base_root is not None else child_workdir) is True)
         overrides.update({"workdir": str(child_workdir), "max_turns": int(max_turns),
                           "project_instructions": trusted})
@@ -311,6 +380,9 @@ def run_delegate(brief: str, *, workdir: str | None = None, worktree: bool = Fal
             return _failure(f"Could not create the sub-agent session: {exc}", workdir=str(child_workdir),
                             worktree=worktree_info)
         _remember_parent(d, parent_id)
+        delegate_file = _record_delegate(parent_id, {
+            "key": key, "session": d.name, "pid": os.getpid(), "started": time.time(),
+            "cwd": str(child_workdir), "model": model or str(_read_config(d).get("model") or "")})
 
     task = brief.strip() if existing is not None else (
         session.context_block(child_workdir, project=session.trust(
@@ -327,8 +399,15 @@ def run_delegate(brief: str, *, workdir: str | None = None, worktree: bool = Fal
         cmd += ["--resume", d.name]
     cmd += ["-p", "-", "--json"]
     target = existing if existing is not None else d
-    returncode, stdout, stderr, timed_out, interrupted = _run_child(
-        cmd, child_workdir, _child_env(depth), task, float(timeout))
+    try:
+        returncode, stdout, stderr, timed_out, interrupted = _run_child(
+            cmd, child_workdir, _child_env(depth), task, float(timeout))
+    finally:
+        if delegate_file is not None:
+            try:
+                delegate_file.unlink()
+            except OSError:
+                pass
 
     result_event = _parse_result(stdout)
     cfg = _read_config(target)

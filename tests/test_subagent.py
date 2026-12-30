@@ -197,3 +197,40 @@ def test_delegate_prompt_note_advertises_the_command_and_help_lists_options(tmp_
     made = session.create(tmp_path, interactive=False)
     assert session.SUBAGENT_NOTE in (made / "prompt.md").read_text()
     assert "freehand delegate" in session.SUBAGENT_NOTE
+
+
+def test_delegate_refuses_a_second_running_copy_of_the_same_brief(tmp_path, isolated_home, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    parent = session.create(project, interactive=True)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("FREEHAND_SESSION", str(parent))
+    key = subagent._brief_key("Do the thing.", project.resolve())
+    folder = parent / ".state" / "delegates"
+    folder.mkdir(parents=True)
+    live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        entry = {"key": key, "session": "20260101-000000-abcdef", "pid": live.pid, "started": time.time(),
+                 "cwd": str(project.resolve())}
+        (folder / "existing.json").write_text(json.dumps(entry))
+        result = subagent.run_delegate("Do the thing.", workdir=str(project), model="fake")
+        assert result["ok"] is False and result["status"] == "duplicate" and result["exit_code"] == 2
+        assert "already running" in result["summary"] and "20260101-000000-abcdef" in result["summary"]
+        assert result["session"] == "20260101-000000-abcdef"
+        # A different brief still runs, and a finished entry is cleaned up.
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        stale = dict(entry, key=subagent._brief_key("Other brief.", project.resolve()), pid=dead.pid)
+        (folder / "stale.json").write_text(json.dumps(stale))
+        srv = FakeResponses([[say("Child report.")]])
+        try:
+            session.save_setting("api_base", srv.url)
+            second = subagent.run_delegate("Other brief.", workdir=str(project), model="fake")
+        finally:
+            srv.close()
+        assert second["ok"] is True and "Child report." in second["summary"]
+        remaining = sorted(path.name for path in folder.glob("*.json"))
+        assert remaining == ["existing.json"] and not list(folder.glob(f"{second['session']}-*.json"))
+    finally:
+        live.kill()
+        live.wait()
