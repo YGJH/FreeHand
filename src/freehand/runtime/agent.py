@@ -1608,12 +1608,16 @@ class Agent:
         if _compaction.context_tokens(self) < _compaction.GOAL_PRUNE_TRIGGER_TOKENS:
             return False
         result = _compaction.prune_tool_outputs(self.items, _compaction.GOAL_PRUNE_KEEP_TOKENS)
-        if not result["pruned"]:
+        args = _compaction.prune_tool_arguments(self.items, _compaction.GOAL_PRUNE_KEEP_TOKENS)
+        reasoning = _compaction.prune_reasoning(self.items, _compaction.GOAL_PRUNE_KEEP_TOKENS)
+        if not (result["pruned"] or args["pruned"] or reasoning["pruned"]):
             return False
         self.meta.pop("compaction_usage", None)
         self.request_ends = []
         self.context_est = _compaction.context_tokens(self)
         self.journal("tool_outputs_pruned", pruned=result["pruned"], chars_saved=result["chars_saved"],
+                     arguments_pruned=args["pruned"], arguments_saved=args["chars_saved"],
+                     reasoning_pruned=reasoning["pruned"], reasoning_saved=reasoning["chars_saved"],
                      estimated_tokens_after=self.context_est)
         self.save_transcript()
         self.save_meta()

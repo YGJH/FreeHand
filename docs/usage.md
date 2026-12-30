@@ -125,8 +125,9 @@ terminal shows them with `/goal`. A `goal_cost_reminder_usd` setting gives a one
 passes that amount, without stopping the goal. The reviewer also receives read-only workspace evidence: file list,
 git status/diff summary, and recent command exit codes and output.
 Goal sessions also enable rolling context compaction by default (`threshold_tokens: 150000`) unless the session's
-config sets `compaction` explicitly. Before summarizing, goal mode prunes older tool outputs to short placeholders
-while keeping recent results (`tool_output_max_chars` defaults to 2048 in goal mode). Goal sessions and runner workers
+config sets `compaction` explicitly. Before summarizing, goal mode prunes older tool outputs, tool-call arguments
+and assistant reasoning text to short placeholders while keeping the most recent ones (`tool_output_max_chars`
+defaults to 2048 in goal mode). Goal sessions and runner workers
 use the shorter goal system prompt in `src/freehand/goal_prompts/system.md`;
 normal sessions keep `src/freehand/prompt.md`. Spec goal rounds keep one working transcript across rounds: the
 first prompt and reviewer-steered rounds carry the full goal contract and advice, while other continuation rounds

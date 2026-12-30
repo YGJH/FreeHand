@@ -688,6 +688,33 @@ def test_prune_tool_outputs_keeps_latest_and_shortens_older_results_for_each_pro
         assert c.prune_tool_outputs(items, keep_tokens=100) == {"pruned": 0, "chars_saved": 0}
 
 
+def test_prune_tool_arguments_and_reasoning_keeps_recent_budget():
+    old_big, new_big = "x" * 20000, "y" * 5000
+    items = [
+        {"role": "assistant", "content": "", "reasoning_content": "old " + old_big,
+         "tool_calls": [{"id": "a", "type": "function",
+                         "function": {"name": "bash", "arguments": json.dumps({"command": "old " + old_big})}}]},
+        {"role": "tool", "tool_call_id": "a", "content": "ok"},
+        {"role": "assistant", "content": "", "reasoning_content": "new " + new_big,
+         "tool_calls": [{"id": "b", "type": "function",
+                         "function": {"name": "bash", "arguments": json.dumps({"command": "new " + new_big})}}]},
+        {"type": "function_call", "call_id": "c", "name": "bash", "arguments": json.dumps({"command": "resp"})},
+        {"type": "reasoning", "summary": []},
+    ]
+    args = c.prune_tool_arguments(items, keep_tokens=2000)
+    assert args["pruned"] == 1 and args["chars_saved"] > 19000
+    first = json.loads(items[0]["tool_calls"][0]["function"]["arguments"])["command"]
+    assert first.startswith("[earlier command pruned")
+    assert "new " in json.loads(items[2]["tool_calls"][0]["function"]["arguments"])["command"]
+    assert "resp" in json.loads(items[3]["arguments"])["command"]
+
+    reasoning = c.prune_reasoning(items, keep_tokens=2000)
+    assert reasoning["pruned"] == 1 and items[0]["reasoning_content"].startswith("[earlier reasoning pruned")
+    assert items[2]["reasoning_content"].startswith("new ")
+    assert c.prune_reasoning(items, keep_tokens=2000) == {"pruned": 0, "chars_saved": 0}
+    assert c.prune_tool_arguments(items, keep_tokens=2000) == {"pruned": 0, "chars_saved": 0}
+
+
 def test_goal_mode_prunes_old_tool_outputs_before_compaction(tmp_path):
     srv = FakeResponses([[say("finished")]])
     try:

@@ -18,6 +18,8 @@ GOAL_TOOL_OUTPUT_MAX_CHARS = 2048
 GOAL_PRUNE_TRIGGER_TOKENS = 32000
 GOAL_PRUNE_KEEP_TOKENS = 8000
 PRUNED_OUTPUT = "[earlier tool output pruned to save context: {chars} characters omitted]"
+PRUNED_REASONING = "[earlier reasoning pruned to save context: {chars} characters omitted]"
+PRUNED_COMMAND = "[earlier command pruned to save context: {chars} characters omitted]"
 GOAL_PROMPT_MARKER = "Goal mode: follow the current goal"
 PREFIX = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n"
 SUFFIX = "\n</summary>"
@@ -204,6 +206,99 @@ def prune_tool_outputs(items: list[dict[str, Any]], keep_tokens: int) -> dict[st
         container[key] = marker
         pruned += 1
         saved += size - len(marker)
+    return {"pruned": pruned, "chars_saved": saved}
+
+
+def _prune_strings(entries: list[tuple[Any, Any]], keep_tokens: int, marker: str,
+                   done: str) -> dict[str, int]:
+    if not entries:
+        return {"pruned": 0, "chars_saved": 0}
+    budget = max(1, int(keep_tokens)) * 4
+    kept_chars = 0
+    pruned = 0
+    saved = 0
+    for index in range(len(entries) - 1, -1, -1):
+        container, key = entries[index]
+        raw = container.get(key)
+        if not isinstance(raw, str) or not raw or raw.startswith(done):
+            continue
+        size = len(raw)
+        if index == len(entries) - 1 or kept_chars + size <= budget:
+            kept_chars += size
+            continue
+        replacement = marker.format(chars=size)
+        if len(replacement) >= size:
+            continue
+        container[key] = replacement
+        pruned += 1
+        saved += size - len(replacement)
+    return {"pruned": pruned, "chars_saved": saved}
+
+
+def prune_reasoning(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, int]:
+    """Replace older assistant reasoning text with a short placeholder; keep recent reasoning in budget."""
+    entries = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for key in ("reasoning_content", "reasoning"):
+            if isinstance(item.get(key), str):
+                entries.append((item, key))
+    done = PRUNED_REASONING.split("{", 1)[0]
+    return _prune_strings(entries, keep_tokens, PRUNED_REASONING, done)
+
+
+def _argument_entries(items: list[dict[str, Any]]) -> list[tuple[Any, Any]]:
+    entries: list[tuple[Any, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "function_call" and isinstance(item.get("arguments"), str):
+            entries.append((item, "arguments"))
+        for call in item.get("tool_calls") or []:
+            if isinstance(call, dict):
+                fn = call.get("function")
+                if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                    entries.append((fn, "arguments"))
+                elif isinstance(call.get("arguments"), str):
+                    entries.append((call, "arguments"))
+        if isinstance(item.get("content"), list):
+            for block in item["content"]:
+                if isinstance(block, dict) and block.get("type") == "tool_use" and isinstance(block.get("input"), dict):
+                    entries.append((block, "input"))
+    return entries
+
+
+def prune_tool_arguments(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, int]:
+    """Replace older tool-call arguments (often whole scripts) with a short placeholder."""
+    entries = _argument_entries(items)
+    if not entries:
+        return {"pruned": 0, "chars_saved": 0}
+    budget = max(1, int(keep_tokens)) * 4
+    kept_chars = 0
+    pruned = 0
+    saved = 0
+    done = PRUNED_COMMAND.split("{", 1)[0]
+    for index in range(len(entries) - 1, -1, -1):
+        container, key = entries[index]
+        raw = container.get(key)
+        size = len(json.dumps(raw, ensure_ascii=False)) if not isinstance(raw, str) else len(raw)
+        if size <= 0:
+            continue
+        text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+        if text.startswith(done):
+            continue
+        if index == len(entries) - 1 or kept_chars + size <= budget:
+            kept_chars += size
+            continue
+        note = PRUNED_COMMAND.format(chars=size)
+        replacement = json.dumps({"command": note}) if isinstance(raw, str) and raw.lstrip().startswith("{") else note
+        new_size = len(replacement) if isinstance(raw, str) else len(json.dumps({"command": note}))
+        if new_size >= size:
+            continue
+        container[key] = replacement if isinstance(raw, str) else {"command": note}
+        pruned += 1
+        saved += size - new_size
     return {"pruned": pruned, "chars_saved": saved}
 
 
