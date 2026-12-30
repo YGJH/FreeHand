@@ -269,6 +269,27 @@ def _argument_entries(items: list[dict[str, Any]]) -> list[tuple[Any, Any]]:
     return entries
 
 
+def _pruned_marker(value: Any, done: str) -> bool:
+    """Whether *value* already is a command placeholder, including the JSON-wrapped form written for string args.
+
+    A marker that is not recognized here falls out of the keep budget again once enough markers accumulate, and is
+    then shortened a second time: it costs a new prefix rewrite on every call and saves almost nothing.
+    """
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith(done):
+            return True
+        if text.startswith("{") and text.endswith("}"):
+            try:
+                return _pruned_marker(json.loads(text), done)
+            except ValueError:
+                return False
+        return False
+    if isinstance(value, dict):
+        return bool(value) and all(_pruned_marker(v, done) for v in value.values())
+    return False
+
+
 def prune_tool_arguments(items: list[dict[str, Any]], keep_tokens: int) -> dict[str, int]:
     """Replace older tool-call arguments (often whole scripts) with a short placeholder."""
     entries = _argument_entries(items)
@@ -285,8 +306,7 @@ def prune_tool_arguments(items: list[dict[str, Any]], keep_tokens: int) -> dict[
         size = len(json.dumps(raw, ensure_ascii=False)) if not isinstance(raw, str) else len(raw)
         if size <= 0:
             continue
-        text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
-        if text.startswith(done):
+        if _pruned_marker(raw, done):
             continue
         if index == len(entries) - 1 or kept_chars + size <= budget:
             kept_chars += size

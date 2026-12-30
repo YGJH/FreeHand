@@ -828,3 +828,30 @@ def test_controller_compact_runs_between_turns_and_returns_to_idle(tmp_path):
             ctl.closed = True
     finally:
         server.close()
+
+
+def test_prune_tool_arguments_leaves_existing_markers_unchanged():
+    # Many markers fill the keep budget; a marker that is not recognized would be shortened again on every pass.
+    items = []
+    for i in range(120):
+        items.append({"role": "assistant", "content": "", "tool_calls": [
+            {"id": f"c{i}", "type": "function", "function": {
+                "name": "bash", "arguments": json.dumps({"command": f"work {i} " + "x" * 600})}}]})
+    first = c.prune_tool_arguments(items, keep_tokens=500)
+    assert first["pruned"] > 0
+    markers = [json.loads(item["tool_calls"][0]["function"]["arguments"])["command"]
+               for item in items if json.loads(item["tool_calls"][0]["function"]["arguments"])["command"]
+               .startswith("[earlier command pruned")]
+    assert markers
+    before = json.dumps(items, sort_keys=True)
+    assert c.prune_tool_arguments(items, keep_tokens=500) == {"pruned": 0, "chars_saved": 0}
+    assert json.dumps(items, sort_keys=True) == before
+    # The placeholder is stable whether the argument is stored as JSON text or as Anthropic's input object.
+    anthropic = [{"role": "assistant", "content": [
+        {"type": "tool_use", "id": "a", "name": "bash", "input": {"command": "y" * 600}}]},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "b", "name": "bash", "input": {"command": "z" * 600}}]}]
+    c.prune_tool_arguments(anthropic, keep_tokens=100)
+    snapshot = copy.deepcopy(anthropic)
+    assert c.prune_tool_arguments(anthropic, keep_tokens=100) == {"pruned": 0, "chars_saved": 0}
+    assert anthropic == snapshot
