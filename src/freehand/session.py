@@ -1035,6 +1035,88 @@ def all_sessions() -> list[dict[str, Any]]:
                   reverse=True)
 
 
+TREE_USAGE_KEYS = ("model_calls", "tool_calls", "input_tokens", "cached_tokens", "output_tokens", "cost_usd")
+
+
+def session_usage(d: Path) -> dict[str, Any]:
+    """The recorded spend and work counters of one session from its .state/meta.json."""
+    try:
+        meta = json.loads(osutil.read_text(d / ".state" / "meta.json"))
+    except (FileNotFoundError, ValueError):
+        return {}
+    if not isinstance(meta, dict):
+        return {}
+    usage: dict[str, Any] = {}
+    for key in TREE_USAGE_KEYS:
+        value = meta.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        usage[key] = float(value) if isinstance(value, float) else int(value)
+    if "cost_usd" in usage:
+        usage["cost_known"] = meta.get("cost_known") is not False
+    if meta.get("status"):
+        usage["status"] = str(meta["status"])
+    return usage
+
+
+def children(d: Path) -> list[Path]:
+    """Sessions delegated from *d* or from any of its descendants, however deep."""
+    root = sessions_dir()
+    try:
+        entries = list(root.iterdir()) if root.is_dir() else []
+    except OSError:
+        return []
+    by_parent: dict[str, list[Path]] = {}
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+        try:
+            data = json.loads(osutil.read_text(entry / "session.json"))
+        except (FileNotFoundError, ValueError):
+            continue
+        parent = data.get("parent") if isinstance(data, dict) else None
+        if isinstance(parent, str) and parent:
+            by_parent.setdefault(parent, []).append(entry)
+    found: list[Path] = []
+    seen = {d.name}
+    todo = [d.name]
+    while todo:
+        for child in by_parent.get(todo.pop(), []):
+            if child.name not in seen:
+                seen.add(child.name)
+                found.append(child)
+                todo.append(child.name)
+    return sorted(found, key=lambda path: path.name)
+
+
+def tree_usage(d: Path) -> dict[str, Any]:
+    """Usage of *d* plus its delegated child sessions, with the children listed separately."""
+    own = session_usage(d)
+    rows: list[dict[str, Any]] = []
+    total: dict[str, Any] = {}
+    known = own.get("cost_known", True) if own else True
+    for key in TREE_USAGE_KEYS:
+        if isinstance(own.get(key), (int, float)):
+            total[key] = own[key]
+    running = 1 if own.get("status") == "running" else 0
+    for child in children(d):
+        usage = session_usage(child)
+        if not usage:
+            continue
+        row = {"session": child.name, **{k: usage[k] for k in TREE_USAGE_KEYS if k in usage},
+               "cost_known": usage.get("cost_known", True), "status": usage.get("status")}
+        rows.append(row)
+        for key in TREE_USAGE_KEYS:
+            if isinstance(usage.get(key), (int, float)):
+                total[key] = total.get(key, 0) + usage[key]
+        known = known and usage.get("cost_known", True)
+        if usage.get("status") == "running":
+            running += 1
+    total = {k: (round(v, 6) if isinstance(v, float) else v) for k, v in total.items()}
+    total["cost_known"] = known
+    return {"self": own, "children": rows, "total": total, "child_sessions": len(rows), "running": running}
+
+
 def matching_sessions(prefix: str) -> list[Path]:
     root = sessions_dir()
     return [d for d in root.iterdir() if d.is_dir() and d.name.startswith(prefix)] if root.is_dir() else []

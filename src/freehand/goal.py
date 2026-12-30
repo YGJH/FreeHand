@@ -1158,6 +1158,40 @@ def _evaluation_seconds(ev: dict[str, Any]) -> float:
     return round(seconds, 2)
 
 
+TREE_KEYS = ("model_calls", "tool_calls", "input_tokens", "cached_tokens", "output_tokens", "cost_usd")
+
+
+def _tree_entry(session_dir: Path) -> dict[str, Any]:
+    """The session tree's recorded spend: this session plus delegated children, with the children's share."""
+    tree = session.tree_usage(session_dir)
+    total = tree.get("total") or {}
+    child_total: dict[str, Any] = {}
+    for row in tree.get("children") or []:
+        for key in TREE_KEYS:
+            if isinstance(row.get(key), (int, float)):
+                child_total[key] = child_total.get(key, 0) + row[key]
+    return {
+        "total": {k: total[k] for k in TREE_KEYS if k in total} | {"cost_known": bool(total.get("cost_known", True))},
+        "children": {"sessions": int(tree.get("child_sessions") or 0),
+                     "running": int(tree.get("running") or 0),
+                     "cost_known": all(bool(row.get("cost_known", True)) for row in tree.get("children") or []),
+                     **{k: (round(v, 6) if isinstance(v, float) else v) for k, v in child_total.items()}},
+    }
+
+
+def _stamp_partial_usage(session_dir: Path, state: dict[str, Any], reason: str) -> None:
+    """Record usage since the last completed round when the goal is paused or marked done mid-round."""
+    usage = _session_usage(session_dir)
+    if usage:
+        before = state.get("usage_total") if isinstance(state.get("usage_total"), dict) else {}
+        delta = _usage_delta(before, usage)
+        state["usage_total"] = usage
+        if delta:
+            state["usage_last"] = delta
+            state["usage_partial"] = {**delta, "at": time.time(), "reason": reason}
+    state["session_tree"] = _tree_entry(session_dir)
+
+
 def _stamp_round_usage(session_dir: Path, state: dict[str, Any], record: dict[str, Any]) -> None:
     """Record wall time, usage deltas, activity and retained context for one round."""
     usage = _session_usage(session_dir)
@@ -1183,6 +1217,8 @@ def _stamp_round_usage(session_dir: Path, state: dict[str, Any], record: dict[st
     if sizes:
         record["context"] = sizes
         state["last_context"] = sizes
+    state["session_tree"] = _tree_entry(session_dir)
+    record["session_tree"] = state["session_tree"]
     stats = state.get("round_stats") if isinstance(state.get("round_stats"), list) else []
     entry: dict[str, Any] = {"round": int(record.get("round") or 0),
                              "elapsed_s": record.get("elapsed_s"),
@@ -2746,6 +2782,7 @@ def pause(session_dir: Path, reason: str = "user_paused") -> dict[str, Any] | No
         _write_control(session_dir, state, pause=True, reason=reason)
     state["active"] = False
     state["paused_reason"] = reason
+    _stamp_partial_usage(session_dir, state, reason)
     write(session_dir, state)
     return state
 
@@ -2761,6 +2798,8 @@ def resume(session_dir: Path) -> dict[str, Any] | None:
     state["active"] = True
     state["paused_reason"] = None
     state["stopped_reason"] = None
+    # The next round's elapsed time starts now, not while the goal was paused.
+    state["last_round_at"] = time.time()
     write(session_dir, state)
     return state
 
@@ -2777,6 +2816,7 @@ def mark_done(session_dir: Path) -> dict[str, Any] | None:
     state["active"] = False
     state["achieved"] = True
     state["achieved_by"] = "human"
+    _stamp_partial_usage(session_dir, state, "done")
     if state.get("version") == 2 and ((state.get("spec") or {}).get("final")):
         cwd = Path(state.get("cwd") or ".")
         changed = _frozen_changed(state, cwd) if state.get("frozen") else []
@@ -2836,6 +2876,11 @@ def present(state: dict[str, Any] | None, *, cost_usd: float | None = None,
         out["stopped_reason"] = state.get("stopped_reason")
         out["achieved_by"] = state.get("achieved_by")
         out["no_progress_rounds"] = int(state.get("no_progress_rounds") or 0)
+        out["children"] = (state.get("session_tree") or {}).get("children")
+        children = out["children"] if isinstance(out["children"], dict) else {}
+        children_cost = children.get("cost_usd")
+        if spent is not None and isinstance(children_cost, (int, float)) and children.get("cost_known", True):
+            out["total_cost_usd"] = round(spent + float(children_cost), 6)
     if state.get("version") == 2 and state.get("mode") == "setup":
         out["setup_round"] = int(state.get("setup_rounds") or 0)
     if state.get("version") == 2 and state.get("mode") == "runner":
@@ -2968,6 +3013,11 @@ def describe(state: dict[str, Any] | None) -> str:
     parts.append(f"reviews {state.get('reviews', 0)}")
     if state.get("cost_usd") is not None:
         parts.append(f"${float(state['cost_usd']):.2f}")
+    children = state.get("children") if isinstance(state.get("children"), dict) else None
+    if children and int(children.get("sessions") or 0) > 0 and children.get("cost_known", True):
+        parts.append(f"children ${float(children.get('cost_usd') or 0):.2f} ({int(children['sessions'])} sessions)")
+    if state.get("total_cost_usd") is not None:
+        parts.append(f"total ${float(state['total_cost_usd']):.2f}")
     if state.get("elapsed_s") is not None:
         parts.append(_duration(float(state["elapsed_s"])))
     return f"Goal: {state['text']}\n" + " · ".join(parts)

@@ -2199,3 +2199,37 @@ def test_spec_reviews_and_steers_every_round_by_default(isolated_home, tmp_path)
         assert state["advice"] == {"round": 2, "text": "Try approach A."}
     finally:
         reviewer.close()
+
+
+def test_pause_stamps_partial_usage_and_session_tree_spend(isolated_home, tmp_path):
+    project = tmp_path / "p"
+    project.mkdir()
+    parent = session.create(project, interactive=True)
+    (parent / ".state").mkdir(exist_ok=True)
+    (parent / ".state" / "meta.json").write_text(json.dumps({
+        "turn": 5, "model_calls": 5, "input_tokens": 500, "cached_tokens": 100, "output_tokens": 50,
+        "tool_calls": 4, "cost_usd": 0.5, "cost_known": True, "status": "running"}))
+    child = session.create(project, interactive=False)
+    (child / ".state").mkdir(exist_ok=True)
+    info = json.loads((child / "session.json").read_text())
+    info["parent"] = parent.name
+    (child / "session.json").write_text(json.dumps(info))
+    (child / ".state" / "meta.json").write_text(json.dumps({
+        "model_calls": 3, "input_tokens": 300, "output_tokens": 30, "cost_usd": 0.25,
+        "cost_known": True, "status": "done"}))
+    goal.write(parent, {"text": "g", "active": True, "stops": 0, "version": 2, "mode": "session",
+                        "created": 1.0, "last_round_at": 1.0,
+                        "usage_total": {"model_calls": 2, "input_tokens": 200, "output_tokens": 20,
+                                        "cost_usd": 0.2, "cost_known": True}})
+    paused = goal.pause(parent, reason="interrupted")
+    assert paused["usage_total"]["model_calls"] == 5 and paused["usage_total"]["input_tokens"] == 500
+    assert paused["usage_partial"]["model_calls"] == 3 and paused["usage_partial"]["input_tokens"] == 300
+    assert paused["usage_partial"]["reason"] == "interrupted"
+    children = paused["session_tree"]["children"]
+    assert children["sessions"] == 1 and children["cost_usd"] == 0.25
+    assert paused["session_tree"]["total"]["cost_usd"] == 0.75
+    view = goal.present(paused, cost_usd=0.5)
+    assert view["children"]["sessions"] == 1 and view["total_cost_usd"] == 0.75
+    assert "children $0.25 (1 sessions)" in goal.describe(view)
+    resumed = goal.resume(parent)
+    assert resumed["last_round_at"] > 1.0
