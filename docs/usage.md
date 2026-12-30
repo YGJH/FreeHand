@@ -195,7 +195,8 @@ spend alongside progress.
 A round is kept only when it improves on the verified best by at least `min_delta` (a strict improvement is
 always required, even when `min_delta` is 0); otherwise it is discarded, and invalid runs are counted as no
 progress. A round cut by the soft boundary whose artifact is byte-identical to the previous round is marked
-`checkpoint` instead of counting as no progress, so a cut mid-investigation does not trigger stall handling.
+`checkpoint` instead of counting as no progress, so a cut mid-investigation does not trigger stall handling; a
+second consecutive checkpoint round counts as one no-progress round.
 When `target` is reached the optional
 `final` gate runs once; otherwise the goal is achieved by the deterministic check. Budget limits stop or pause the
 loop. The reviewer (if configured) returns structured JSON advice (`continue`, `steer`, `stalled`,

@@ -2732,7 +2732,8 @@ def continuation(state: dict[str, Any] | None) -> str:
         if last.get("error"):
             last_text += f", error: {last['error']}"
     no_progress = int(state.get("no_progress_rounds") or 0)
-    stuck = (not last.get("checkpoint")
+    still_checkpoint = bool(last.get("checkpoint")) and int(state.get("checkpoint_streak") or 0) < 2
+    stuck = (not still_checkpoint
              and (no_progress > 0 or last.get("decision") in ("discard", "invalid")
                   or bool(last.get("duplicate_of"))))
     budget = spec.get("budget") or {}
@@ -2874,6 +2875,7 @@ def present(state: dict[str, Any] | None, *, cost_usd: float | None = None,
         out["stopped_reason"] = state.get("stopped_reason")
         out["achieved_by"] = state.get("achieved_by")
         out["no_progress_rounds"] = int(state.get("no_progress_rounds") or 0)
+        out["checkpoint_rounds"] = int(state.get("checkpoint_rounds") or 0)
         out["children"] = (state.get("session_tree") or {}).get("children")
         children = out["children"] if isinstance(out["children"], dict) else {}
         children_cost = children.get("cost_usd")
@@ -3443,9 +3445,16 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
         state["best"] = _best_entry(success, record, attempt_no, round_no, state.get("usage_total"))
     if decision == "keep":
         state["no_progress_rounds"] = 0
+        state["checkpoint_streak"] = 0
     elif checkpoint:
-        pass                              # a cut-in checkpoint with the same artifact is not a failed round
+        # One cut-in checkpoint with the same artifact is not a failed round; consecutive ones are a stall.
+        streak = int(state.get("checkpoint_streak") or 0) + 1
+        state["checkpoint_streak"] = streak
+        state["checkpoint_rounds"] = int(state.get("checkpoint_rounds") or 0) + 1
+        if streak >= 2:
+            state["no_progress_rounds"] = int(state.get("no_progress_rounds") or 0) + 1
     else:
+        state["checkpoint_streak"] = 0
         state["no_progress_rounds"] = int(state.get("no_progress_rounds") or 0) + 1
     state["stops"] = round_no
     state["last_eval"] = _eval_summary(record)
@@ -3943,6 +3952,7 @@ def verify(session_dir: Path) -> dict[str, Any]:
     best: dict[str, Any] | None = None
     seen_fingerprints: list[tuple[str, Any]] = []
     recomputed_no_progress = 0
+    checkpoint_streak = 0
     non_baseline_count = 0
     for row in rows:
         raw_id = row.get("attempt")
@@ -4009,11 +4019,15 @@ def verify(session_dir: Path) -> dict[str, Any]:
             non_baseline_count += 1
             if expected_decision == "keep":
                 recomputed_no_progress = 0
+                checkpoint_streak = 0
                 best = {"attempt": attempt, "round": round_no, "metric": metric,
                         "fingerprint": fingerprint}
             elif row.get("checkpoint"):
-                pass
+                checkpoint_streak += 1
+                if checkpoint_streak >= 2:
+                    recomputed_no_progress += 1
             else:
+                checkpoint_streak = 0
                 recomputed_no_progress += 1
 
     state_best = state.get("best")

@@ -2236,3 +2236,33 @@ def test_pause_stamps_partial_usage_and_session_tree_spend(isolated_home, tmp_pa
     assert "children $0.25 (1 sessions)" in goal.describe(view)
     resumed = goal.resume(parent)
     assert resumed["last_round_at"] > 1.0
+
+
+def test_consecutive_boundary_checkpoints_count_as_a_no_progress_round(isolated_home, tmp_path):
+    session_dir, project, _, _ = _start(tmp_path, artifact="5.0", name="streak",
+                                        changes={"review": {"every": None, "allow_achieved": False,
+                                                             "stall_rounds": None}})
+    goal.advance(session_dir)
+    log = session_dir / "log"
+    log.mkdir(parents=True, exist_ok=True)
+
+    def boundary_cut(n: int):
+        state = goal.status(session_dir)
+        with open(log / "journal.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"kind": "goal_round_boundary", "reason": "seconds",
+                                "ts": state["last_round_at"] + 1}) + "\n")
+        goal.advance(session_dir)
+        return goal.status(session_dir)
+
+    first = boundary_cut(1)
+    assert first["last_eval"]["checkpoint"] == "seconds" and first["no_progress_rounds"] == 1
+    assert first["checkpoint_rounds"] == 1 and "No-progress warning" not in goal.continuation(first)
+    second = boundary_cut(2)
+    assert second["last_eval"]["checkpoint"] == "seconds" and second["no_progress_rounds"] == 2
+    assert second["checkpoint_rounds"] == 2 and "No-progress warning" in goal.continuation(second)
+    # An artifact change that is kept resets the streak.
+    _set_artifact(project, "6.0")
+    goal.advance(session_dir)
+    state = goal.status(session_dir)
+    assert state["no_progress_rounds"] == 0 and state["checkpoint_streak"] == 0
+    assert goal.verify(session_dir)["ok"] is True
