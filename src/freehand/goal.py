@@ -686,7 +686,33 @@ def _workspace_fingerprint(cwd: Path) -> str | None:
     return digest.hexdigest()
 
 
-def _artifact_meta(abs_path: Path, rel: str | None, attempt_dir: Path, copy: bool = True) -> dict[str, Any]:
+def _known_artifact_copies(attempt_dir: Path) -> dict[tuple[str, str], str]:
+    """(sha256, suffix) -> earlier copy path, so byte-identical artifacts are stored once per goal run."""
+    known: dict[tuple[str, str], str] = {}
+    try:
+        entries = sorted(attempt_dir.parent.iterdir())
+    except OSError:
+        return known
+    for entry in entries:
+        if not entry.is_dir() or entry.name == attempt_dir.name:
+            continue
+        try:
+            record = json.loads((entry / "record.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        artifact = record.get("artifact") if isinstance(record, dict) else None
+        if not isinstance(artifact, dict):
+            continue
+        sha, copy = artifact.get("sha256"), artifact.get("copy")
+        if isinstance(sha, str) and isinstance(copy, str) and copy:
+            candidate = attempt_dir.parent.parent / copy
+            if candidate.is_file():
+                known[(sha, Path(copy).suffix)] = copy
+    return known
+
+
+def _artifact_meta(abs_path: Path, rel: str | None, attempt_dir: Path, copy: bool = True,
+                   known: dict[tuple[str, str], str] | None = None) -> dict[str, Any]:
     if not abs_path.is_file():
         return {"path": rel, "exists": False, "sha256": None, "size": None, "copy": None}
     try:
@@ -695,6 +721,9 @@ def _artifact_meta(abs_path: Path, rel: str | None, attempt_dir: Path, copy: boo
     except OSError as exc:
         return {"path": rel, "exists": False, "sha256": None, "size": None, "copy": None, "error": str(exc)}
     copy_rel = None
+    if copy and size <= ARTIFACT_COPY_LIMIT and known and (sha, abs_path.suffix) in known:
+        return {"path": rel, "exists": True, "sha256": sha, "size": size,
+                "copy": known[(sha, abs_path.suffix)]}
     if copy and size <= ARTIFACT_COPY_LIMIT:
         dest = attempt_dir / ("artifact" + abs_path.suffix)
         tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -748,9 +777,12 @@ def _evaluate(state: dict[str, Any], cwd: Path, attempt_dir: Path, *,
     timeout_s = float(success.get("timeout_s", 30))
     validator_cmd = success.get("validator")
 
+    known_copies = _known_artifact_copies(attempt_dir)
+
     def finish(finalize_copy: bool = True) -> dict[str, Any]:
         if abs_artifact is not None and abs_artifact.is_file():
-            meta = _artifact_meta(abs_artifact, artifact_rel, attempt_dir, copy=finalize_copy)
+            meta = _artifact_meta(abs_artifact, artifact_rel, attempt_dir, copy=finalize_copy,
+                                  known=known_copies)
             result["artifact"] = meta
             if sha_before is not None and meta.get("sha256") != sha_before:
                 result["valid"] = False

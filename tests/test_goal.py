@@ -2301,3 +2301,19 @@ def test_round_activity_prefers_the_last_substantive_command_for_method():
                                                             "description": "Wait for job"})},
                   {"kind": "tool_result", "duration_s": 10.0, "exit_code": 0}]
     assert goal._round_activity(only_polls, {})["method"] == "Wait for job"
+
+
+def test_identical_artifacts_share_one_stored_copy(isolated_home, tmp_path):
+    session_dir, project, _, _ = _start(tmp_path, artifact="1.0", name="dedupe")
+    goal.advance(session_dir)
+    goal.advance(session_dir)
+    records = _records(session_dir)
+    first, second = records[1]["artifact"], records[2]["artifact"]
+    assert first["sha256"] == second["sha256"] and first["copy"] == second["copy"]
+    copies = sorted(p.name for p in (session_dir / ".state" / "goal" / "attempts").glob("*/artifact*"))
+    assert copies == ["artifact.txt"]
+    _set_artifact(project, "2.0")
+    goal.advance(session_dir)
+    third = _records(session_dir)[3]["artifact"]
+    assert third["sha256"] != first["sha256"] and third["copy"] != first["copy"]
+    assert goal.verify(session_dir)["ok"] is True
