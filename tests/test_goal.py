@@ -637,6 +637,94 @@ def test_round_selection_min_direction_min_delta(isolated_home, tmp_path):
     assert rec["direction"] == "min"
 
 
+def test_round_activity_context_and_reviewer_summary_show_waste(isolated_home, tmp_path):
+    reviewer = FakeChat([{"content": json.dumps({"verdict": "steer", "reason": "stop polling",
+                                                 "advice": "Run experiments in background."})}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, project, _, _ = _start(tmp_path, artifact="1.0", name="activity", changes={
+            "review": {"every": 2, "allow_achieved": False, "stall_rounds": None},
+        })
+        log = session_dir / "log"
+        log.mkdir(parents=True, exist_ok=True)
+        events = [
+            {"kind": "tool_call", "ts": 101, "args": json.dumps({"command": "sleep 800; tail log",
+                                                                 "description": "Wait for sweep"})},
+            {"kind": "tool_result", "ts": 102, "duration_s": 800.0, "exit_code": 0, "killed": False},
+            {"kind": "tool_call", "ts": 103, "args": json.dumps({"command": "python3 search.py",
+                                                                 "description": "Search scored_0001"})},
+            {"kind": "tool_result", "ts": 104, "duration_s": 120.0, "exit_code": 0, "killed": False},
+            {"kind": "tool_call", "ts": 105, "args": json.dumps({"command": "python3 search.py"})},
+            {"kind": "tool_result", "ts": 106, "duration_s": 3.0, "exit_code": 2, "killed": False},
+            {"kind": "assistant", "ts": 107, "text": "Ran a full search and found one candidate."},
+            {"kind": "tool_outputs_pruned", "ts": 108, "chars_saved": 500, "arguments_saved": 70,
+             "reasoning_saved": 900},
+        ]
+        (log / "journal.jsonl").write_text("\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8")
+        (session_dir / "transcript.json").write_text(json.dumps({"items": [
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "done", "reasoning_content": "r" * 100,
+             "tool_calls": [{"id": "a", "type": "function",
+                             "function": {"name": "bash", "arguments": "x" * 40}}]},
+            {"role": "tool", "tool_call_id": "a", "content": "o" * 30},
+        ]}), encoding="utf-8")
+        meta = session_dir / ".state" / "meta.json"
+        meta.write_text(json.dumps({"turn": 3, "input_tokens": 12000, "cached_tokens": 9000,
+                                    "output_tokens": 400, "model_calls": 4, "tool_calls": 6,
+                                    "cost_usd": 0.02, "cost_known": True}), encoding="utf-8")
+        _set_artifact(project, "1.5")
+        goal.advance(session_dir)
+        first = _records(session_dir)[1]
+        assert first["poll_calls"] == 1 and first["poll_wait_s"] == 800.0
+        assert first["experiment_calls"] == 1 and first["experiment_s"] == 120.0
+        assert first["failed_tool_calls"] == 1 and first["repeated_tool_calls"] == 1
+        assert first["method"] == "Search scored_0001"
+        assert first["change_summary"] == "Ran a full search and found one candidate."
+        assert first["eval_s"] >= 0
+        assert first["delta_vs_best"] == 0.5
+        assert first["pruned"] == {"tool_output": 500, "tool_args": 70, "reasoning": 900}
+        assert first["context"]["reasoning"] == 100 and first["context"]["tool_args"] == 40
+        assert first["context"]["tool_output"] == 30 and first["context"]["assistant_text"] == 4
+
+        state = goal.status(session_dir)
+        summary = goal._state_summary(state)
+        for part in ("Last round activity: polling 1 calls/800s", "long experiments 1 calls/120s",
+                     "1 failed tools", "1 repeated commands", "evaluator",
+                     "pruned chars: tool_output=500, tool_args=70, reasoning=900",
+                     "Context retained (chars): reasoning=100, tool_args=40, tool_output=30",
+                     "Last method: Search scored_0001 | change: Ran a full search",
+                     "Recent window:", "Since best:"):
+            assert part in summary, part
+
+        with open(log / "journal.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"kind": "tool_call", "ts": 201, "args": json.dumps(
+                {"command": "sleep 30; tail log"})}) + "\n")
+            f.write(json.dumps({"kind": "tool_result", "ts": 202, "duration_s": 30.0,
+                                "exit_code": 0}) + "\n")
+            f.write(json.dumps({"kind": "tool_outputs_pruned", "ts": 203, "chars_saved": 50}) + "\n")
+        meta.write_text(json.dumps({"turn": 5, "input_tokens": 20000, "cached_tokens": 14000,
+                                    "output_tokens": 600, "model_calls": 6, "tool_calls": 8,
+                                    "cost_usd": 0.05, "cost_known": True}), encoding="utf-8")
+        _set_artifact(project, "2.0")
+        goal.advance(session_dir)
+        state = goal.status(session_dir)
+        summary = goal._state_summary(state)
+        for part in ("Last round activity: polling 1 calls/30s", "Recent window:", "Since best:"):
+            assert part in summary, part
+        last = state["last_eval"]
+        assert last["method"] is None
+        assert "reviewer_time_s" in state and state["reviewer_time_s"] >= 0
+        assert state["review_history"][-1]["duration_s"] >= 0
+        sent = json.dumps(reviewer.requests[0])
+        assert "Recent window:" in sent and "Last round activity:" in sent
+        assert "Context retained (chars)" in sent and "pruned chars:" in sent
+        assert "delta_vs_best" in sent
+        assert goal.verify(session_dir)["ok"] is True
+    finally:
+        reviewer.close()
+
+
 def test_boundary_cut_with_an_unchanged_artifact_is_a_checkpoint_not_no_progress(isolated_home, tmp_path):
     session_dir, project, _, _ = _start(tmp_path, artifact="5.0", name="checkpoint",
                                         changes={"review": {"every": None, "allow_achieved": False,
@@ -1028,14 +1116,18 @@ def test_round_records_wall_time_tokens_calls_and_cost_for_the_reviewer(isolated
 
         state = goal.status(session_dir)
         summary = goal._state_summary(state)
-        assert "tokens and calls so far: 3,000 input (1,800 cached); 500 output; 7 model calls; " \
-            "10 tool calls (10 bash)" in summary
+        assert "tokens and calls so far: 3,000 input (1,800 cached, 1,200 uncached" in summary
+        assert "~429/call" in summary
+        assert "500 output; 7 model calls; 10 tool calls (10 bash)" in summary
         assert "cost $0.0300" in summary
         assert "Last round:" in summary and "s wall" in summary
+        assert "Since best:" in summary
+        assert "Recent window:" in summary
         assert len(reviewer.requests) == 1
         sent = json.dumps(reviewer.requests[0])
-        for part in ("tokens and calls so far", "3,000 input (1,800 cached)", "500 output",
-                     "7 model calls", "10 tool calls", "cost $0.0300", "Last round:"):
+        for part in ("tokens and calls so far", "3,000 input (1,800 cached", "1,200 uncached",
+                     "500 output", "7 model calls", "10 tool calls", "cost $0.0300", "Last round:",
+                     "Recent window:"):
             assert part in sent, part
         assert "elapsed_s" in sent and "usage" in sent
     finally:

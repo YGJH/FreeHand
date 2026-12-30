@@ -875,13 +875,22 @@ def _first_fingerprint_attempt(session_dir: Path, fingerprint: str | None) -> st
 
 
 def _eval_summary(record: dict[str, Any]) -> dict[str, Any]:
-    return {"attempt": record.get("attempt"), "round": record.get("round"),
-            "valid": record.get("valid"), "metric": record.get("metric"),
-            "error": record.get("error"), "decision": record.get("decision"),
-            "best_improved": record.get("best_improved"), "delta": record.get("delta"),
-            "fingerprint": record.get("fingerprint"), "duplicate_of": record.get("duplicate_of"),
-            "elapsed_s": record.get("elapsed_s"), "checkpoint": record.get("checkpoint"),
-            "at": record.get("at")}
+    summary = {
+        "attempt": record.get("attempt"), "round": record.get("round"),
+        "valid": record.get("valid"), "metric": record.get("metric"),
+        "error": record.get("error"), "decision": record.get("decision"),
+        "best_improved": record.get("best_improved"), "delta": record.get("delta"),
+        "fingerprint": record.get("fingerprint"), "duplicate_of": record.get("duplicate_of"),
+        "elapsed_s": record.get("elapsed_s"), "checkpoint": record.get("checkpoint"),
+        "eval_s": record.get("eval_s"), "delta_vs_best": record.get("delta_vs_best"),
+        "method": record.get("method"), "change_summary": record.get("change_summary"),
+        "context": record.get("context"), "pruned": record.get("pruned"), "at": record.get("at"),
+    }
+    for key in ("poll_calls", "poll_wait_s", "experiment_calls", "experiment_s",
+                "failed_tool_calls", "repeated_tool_calls"):
+        if key in record:
+            summary[key] = record.get(key)
+    return summary
 
 
 USAGE_KEYS = ("turn", "input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens",
@@ -930,11 +939,20 @@ def _usage_text(usage: dict[str, Any]) -> str:
         return ""
     parts: list[str] = []
     if "input_tokens" in usage:
-        text = f"{int(usage['input_tokens']):,} input"
-        if usage.get("cached_tokens"):
-            text += f" ({int(usage['cached_tokens']):,} cached)"
+        total_input = int(usage["input_tokens"])
+        cached = int(usage.get("cached_tokens") or 0)
+        text = f"{total_input:,} input"
+        detail: list[str] = []
+        if cached:
+            detail.append(f"{cached:,} cached")
+            detail.append(f"{max(0, total_input - cached):,} uncached")
         if usage.get("cache_write_tokens"):
-            text += f" ({int(usage['cache_write_tokens']):,} cache write)"
+            detail.append(f"{int(usage['cache_write_tokens']):,} cache write")
+        calls = int(usage.get("model_calls") or 0)
+        if calls > 0:
+            detail.append(f"~{total_input / calls:,.0f}/call")
+        if detail:
+            text += " (" + ", ".join(detail) + ")"
         parts.append(text)
     if "output_tokens" in usage:
         text = f"{int(usage['output_tokens']):,} output"
@@ -983,8 +1001,165 @@ def _boundary_reason(session_dir: Path, after: float | None) -> str:
     return ""
 
 
+_POLL_RE = re.compile(r"\bsleep\s+\d")
+
+
+def _journal_new_events(session_dir: Path, state: dict[str, Any]) -> list[dict[str, Any]]:
+    path = session_dir / "log" / "journal.jsonl"
+    offset = state.get("last_journal_offset")
+    offset = int(offset) if isinstance(offset, int) and offset >= 0 else 0
+    try:
+        size = path.stat().st_size
+        if size < offset:
+            offset = 0
+        with open(path, "rb") as f:
+            f.seek(offset)
+            raw = f.read()
+        state["last_journal_offset"] = offset + len(raw)
+    except OSError:
+        return []
+    events: list[dict[str, Any]] = []
+    for line in raw.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def _context_sizes(session_dir: Path) -> dict[str, int]:
+    try:
+        data = json.loads((session_dir / "transcript.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    items = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return {}
+    sizes = {"reasoning": 0, "tool_args": 0, "tool_output": 0, "assistant_text": 0,
+             "user_text": 0, "summary": 0}
+
+    def text_size(value: Any) -> int:
+        if isinstance(value, str):
+            return len(value)
+        if isinstance(value, list):
+            return sum(text_size(v) if not isinstance(v, dict) else len(str(v)) for v in value)
+        return len(str(value)) if value is not None else 0
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        kind = item.get("type")
+        for key in ("reasoning_content", "reasoning"):
+            if isinstance(item.get(key), str):
+                sizes["reasoning"] += len(item[key])
+        if kind == "reasoning" and isinstance(item.get("summary"), list):
+            sizes["reasoning"] += sum(len(str(part.get("text") or part)) for part in item["summary"]
+                                      if isinstance(part, dict)) if item.get("summary") else 0
+        if kind == "function_call" and isinstance(item.get("arguments"), str):
+            sizes["tool_args"] += len(item["arguments"])
+        if kind == "function_call_output":
+            sizes["tool_output"] += text_size(item.get("output"))
+        for call in item.get("tool_calls") or []:
+            if isinstance(call, dict):
+                fn = call.get("function")
+                args = fn.get("arguments") if isinstance(fn, dict) else call.get("arguments")
+                sizes["tool_args"] += len(args) if isinstance(args, str) else text_size(args)
+        content = item.get("content")
+        if role == "assistant":
+            sizes["assistant_text"] += text_size(content) if isinstance(content, str) else 0
+        elif role == "tool":
+            sizes["tool_output"] += text_size(content)
+        elif role == "user":
+            text = content if isinstance(content, str) else text_size(content)
+            if isinstance(content, str) and "compacted into the following summary" in content:
+                sizes["summary"] += len(content)
+            else:
+                sizes["user_text"] += text if isinstance(text, int) else text_size(content)
+    return sizes
+
+
+def _round_activity(events: list[dict[str, Any]], state: dict[str, Any]) -> dict[str, Any]:
+    activity: dict[str, Any] = {"poll_calls": 0, "poll_wait_s": 0.0, "experiment_calls": 0,
+                                "experiment_s": 0.0, "failed_tool_calls": 0, "repeated_tool_calls": 0}
+    pruned = {"tool_output": 0, "tool_args": 0, "reasoning": 0}
+    pending: list[dict[str, Any]] = []
+    recent = state.get("recent_commands") if isinstance(state.get("recent_commands"), list) else []
+    seen = set(str(x) for x in recent[-200:])
+    round_seen: set[str] = set()
+    method = ""
+    change = ""
+    for event in events:
+        kind = event.get("kind")
+        if kind == "tool_call":
+            args = event.get("args")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    args = {"command": args}
+            args = args if isinstance(args, dict) else {}
+            command = str(args.get("command") or "")
+            description = str(args.get("description") or "")
+            if description:
+                method = description
+            elif command and not method and not _POLL_RE.search(command):
+                method = command.strip().splitlines()[0][:100] if command.strip() else ""
+            key = hashlib.sha1(" ".join(command.split()).encode("utf-8")).hexdigest()[:16]
+            if key in seen or key in round_seen:
+                activity["repeated_tool_calls"] += 1
+            round_seen.add(key)
+            pending.append({"command": command, "ts": event.get("ts")})
+        elif kind == "tool_result":
+            duration = float(event.get("duration_s") or 0.0)
+            call = pending.pop(0) if pending else {}
+            command = str(call.get("command") or "")
+            if _POLL_RE.search(command):
+                activity["poll_calls"] += 1
+                activity["poll_wait_s"] += duration
+            elif duration >= 30:
+                activity["experiment_calls"] += 1
+                activity["experiment_s"] += duration
+            code = event.get("exit_code")
+            if event.get("killed") or (code not in (0, None)):
+                activity["failed_tool_calls"] += 1
+        elif kind == "assistant":
+            text = " ".join(str(event.get("text") or "").split())
+            if text:
+                change = text[:160]
+        elif kind == "tool_outputs_pruned":
+            pruned["tool_output"] += int(event.get("chars_saved") or 0)
+            pruned["tool_args"] += int(event.get("arguments_saved") or 0)
+            pruned["reasoning"] += int(event.get("reasoning_saved") or 0)
+    activity["poll_wait_s"] = round(activity["poll_wait_s"], 1)
+    activity["experiment_s"] = round(activity["experiment_s"], 1)
+    if method:
+        activity["method"] = method[:120]
+    if change:
+        activity["change_summary"] = change
+    activity["pruned"] = pruned
+    kept = (recent + list(round_seen))[-200:]
+    state["recent_commands"] = kept
+    return activity
+
+
+def _evaluation_seconds(ev: dict[str, Any]) -> float:
+    seconds = 0.0
+    validator = ev.get("validator")
+    if isinstance(validator, dict):
+        seconds += float(validator.get("duration_s") or 0.0)
+    evaluation = ev.get("evaluation")
+    if isinstance(evaluation, dict):
+        seconds += float(evaluation.get("duration_s") or 0.0)
+    return round(seconds, 2)
+
+
 def _stamp_round_usage(session_dir: Path, state: dict[str, Any], record: dict[str, Any]) -> None:
-    """Record wall time and usage deltas for one round, and keep the running totals for the next round."""
+    """Record wall time, usage deltas, activity and retained context for one round."""
     usage = _session_usage(session_dir)
     before = state.get("usage_total") if isinstance(state.get("usage_total"), dict) else {}
     previous_at = state.get("last_round_at") or state.get("created")
@@ -997,6 +1172,25 @@ def _stamp_round_usage(session_dir: Path, state: dict[str, Any], record: dict[st
             record["usage"] = delta
         state["usage_total"] = usage
         state["usage_last"] = delta
+    events = _journal_new_events(session_dir, state)
+    activity = _round_activity(events, state)
+    for key in ("poll_calls", "poll_wait_s", "experiment_calls", "experiment_s",
+                "failed_tool_calls", "repeated_tool_calls", "method", "change_summary"):
+        if key in activity:
+            record[key] = activity[key]
+    record["pruned"] = activity["pruned"]
+    sizes = _context_sizes(session_dir)
+    if sizes:
+        record["context"] = sizes
+        state["last_context"] = sizes
+    stats = state.get("round_stats") if isinstance(state.get("round_stats"), list) else []
+    entry: dict[str, Any] = {"round": int(record.get("round") or 0),
+                             "elapsed_s": record.get("elapsed_s"),
+                             "decision": record.get("decision")}
+    for key in ("input_tokens", "output_tokens", "model_calls", "tool_calls", "cost_usd"):
+        if isinstance(record.get("usage"), dict) and key in record["usage"]:
+            entry[key] = record["usage"][key]
+    state["round_stats"] = (stats + [entry])[-60:]
     state["last_round_at"] = at
 
 
@@ -1019,10 +1213,14 @@ def _build_record(session_dir: Path, state: dict[str, Any], cwd: Path, round_no:
 
 
 def _best_entry(success: dict[str, Any], record: dict[str, Any], attempt_no: str,
-                round_no: int) -> dict[str, Any]:
-    return {"round": int(round_no), "attempt": attempt_no, "metric": record.get("metric"),
-            "fingerprint": record.get("fingerprint"), "artifact": record.get("artifact"),
-            "validated": True, "at": record.get("at")}
+                round_no: int, usage: dict[str, Any] | None = None) -> dict[str, Any]:
+    entry = {"round": int(round_no), "attempt": attempt_no, "metric": record.get("metric"),
+             "fingerprint": record.get("fingerprint"), "artifact": record.get("artifact"),
+             "validated": True, "at": record.get("at")}
+    if isinstance(usage, dict) and usage:
+        entry["usage"] = {k: usage[k] for k in ("input_tokens", "output_tokens", "model_calls",
+                                                "tool_calls", "elapsed_s", "cost_usd") if k in usage}
+    return entry
 
 
 def _reached(metric: float, target: float | None, direction: str) -> bool:
@@ -1096,11 +1294,16 @@ def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
     decision = "baseline" if ev.get("valid") else "invalid"
     record = _build_record(session_dir, state, cwd, 0, decision, None, ev)
     record["best_improved"] = bool(ev.get("valid"))
-    if ev.get("valid") and ev.get("metric") is not None:
-        state["best"] = _best_entry(spec["success"], record, attempt_no, 0)
+    record["eval_s"] = _evaluation_seconds(ev)
     state["baseline"] = {"attempt": attempt_no, "valid": bool(ev.get("valid")),
                          "metric": ev.get("metric"), "error": ev.get("error"), "at": record["at"]}
+    try:
+        state["last_journal_offset"] = (session_dir / "log" / "journal.jsonl").stat().st_size
+    except OSError:
+        state["last_journal_offset"] = 0
     _stamp_round_usage(session_dir, state, record)
+    if ev.get("valid") and ev.get("metric") is not None:
+        state["best"] = _best_entry(spec["success"], record, attempt_no, 0, state.get("usage_total"))
     state["last_eval"] = _eval_summary(record)
     state["no_progress_rounds"] = 0
     _record_ledger(session_dir, record)
@@ -1891,10 +2094,31 @@ def _append_history(state: dict[str, Any], entry: dict[str, Any]) -> None:
 def _ledger_tail(session_dir: Path, limit: int = 8) -> str:
     rows = _ledger_records(session_dir)[-limit:]
     keep = ("attempt", "round", "decision", "valid", "metric", "error", "fingerprint", "duplicate_of",
-            "best_improved", "delta", "frozen_ok", "parent", "elapsed_s", "usage")
+            "best_improved", "delta", "delta_vs_best", "parent", "elapsed_s", "checkpoint", "eval_s",
+            "poll_calls", "poll_wait_s", "experiment_calls", "experiment_s", "failed_tool_calls",
+            "repeated_tool_calls", "method", "change_summary", "context", "pruned")
     lines: list[str] = []
     for row in rows:
-        compact = {key: row[key] for key in keep if key in row}
+        compact: dict[str, Any] = {}
+        for key in keep:
+            if key not in row:
+                continue
+            value = row[key]
+            if isinstance(value, str) and len(value) > 200:
+                value = value[:197] + "..."
+            if key == "error" and isinstance(value, str) and len(value) > 140:
+                value = value[:137] + "..."
+            compact[key] = value
+        usage = row.get("usage")
+        if isinstance(usage, dict):
+            brief = {}
+            for src, dst in (("input_tokens", "input"), ("cached_tokens", "cached"),
+                             ("output_tokens", "output"), ("model_calls", "model_calls"),
+                             ("tool_calls", "tool_calls"), ("cost_usd", "cost_usd")):
+                if src in usage:
+                    brief[dst] = usage[src]
+            if brief:
+                compact["usage"] = brief
         evaluation = row.get("evaluation")
         if isinstance(evaluation, dict):
             compact["mean"] = evaluation.get("mean")
@@ -1939,36 +2163,122 @@ def _state_summary(state: dict[str, Any]) -> str:
     history = state.get("review_history") or []
     recent_reviews = "; ".join(
         f"r{row.get('round')}:{row.get('applied') or row.get('verdict')}" for row in history[-5:])
+    error_text = str(last.get("error") or "")
+    if len(error_text) > 140:
+        error_text = error_text[:137] + "..."
     rows = [
         f"Objective: {state.get('text')}",
         f"Metric: {success.get('metric_key')} ({success.get('direction')}), target: {success.get('target')}",
         f"Round completed: {stops}",
         f"Verified best: {best.get('metric')} at round {best.get('round')}",
         f"Verified last evaluation: {last.get('metric')} (decision {last.get('decision')}, "
-        f"error {last.get('error')})",
+        f"error {error_text or 'none'})",
         f"No-progress rounds: {state.get('no_progress_rounds', 0)}",
         f"Budget left: {budget_left}",
     ]
-    total_text = _usage_text(state.get("usage_total") if isinstance(state.get("usage_total"), dict) else {})
+    total = state.get("usage_total") if isinstance(state.get("usage_total"), dict) else {}
+    total_text = _usage_text(total)
+    elapsed_s = max(0.0, time.time() - float(state.get("created") or time.time()))
     if total_text:
-        elapsed = max(0.0, time.time() - float(state.get("created") or time.time()))
-        rows.append(f"Elapsed: {_duration(elapsed)}; tokens and calls so far: {total_text}")
+        rows.append(f"Elapsed: {_duration(elapsed_s)}; tokens and calls so far: {total_text}")
+    if best.get("metric") is not None:
+        rows.append(_since_best_text(state, best, stops, elapsed_s))
+    rows.append(_window_text(state, spec))
     last_eval = last if isinstance(last, dict) else {}
     last_text = _usage_text(state.get("usage_last") if isinstance(state.get("usage_last"), dict) else {})
     if last_eval.get("elapsed_s") is not None or last_text:
         prefix = f"Last round: {float(last_eval['elapsed_s']):g}s wall" \
             if last_eval.get("elapsed_s") is not None else "Last round:"
         rows.append(f"{prefix}; {last_text}" if last_text else prefix)
-    if state.get("reviewer_cost_usd"):
-        rows.append(f"Reviewer cost so far: ${float(state['reviewer_cost_usd']):.4f}")
+    activity = _activity_text(last_eval)
+    if activity:
+        rows.append(activity)
+    context = state.get("last_context") if isinstance(state.get("last_context"), dict) else {}
+    if context:
+        rows.append("Context retained (chars): " + ", ".join(
+            f"{key}={int(value):,}" for key, value in context.items() if value))
+    if last_eval.get("method") or last_eval.get("change_summary"):
+        rows.append(f"Last method: {last_eval.get('method') or '-'} | change: "
+                    f"{last_eval.get('change_summary') or '-'}")
+    if state.get("reviewer_cost_usd") or state.get("reviewer_time_s"):
+        rows.append(f"Reviewer so far: {float(state.get('reviewer_time_s') or 0):.1f}s, "
+                    f"${float(state.get('reviewer_cost_usd') or 0):.4f}")
+    advice = state.get("advice")
+    advice_text = ""
+    if isinstance(advice, dict) and advice.get("text"):
+        advice_text = f" (round {advice.get('round')}) {str(advice['text'])[:400]}"
     rows += [
         f"Rules: {' | '.join(_spec_rules(spec))}",
         f"Directions: {' | '.join(spec.get('directions') or [])}",
         f"Previous reviews ({len(history)}): {recent_reviews or 'none'}",
-        f"Pending advice: {state.get('advice')}",
+        f"Pending advice:{advice_text or ' none'}",
         f"Review settings: {json.dumps(spec.get('review') or {})}",
     ]
     return "\n".join(rows)
+
+
+def _since_best_text(state: dict[str, Any], best: dict[str, Any], stops: int, elapsed_s: float) -> str:
+    best_round = _audit_int(best.get("round"))
+    rounds = max(0, stops - best_round) if best_round is not None else None
+    at = best.get("at")
+    since_s = max(0.0, time.time() - float(at)) if isinstance(at, (int, float)) else None
+    cost = None
+    usage_best = best.get("usage") if isinstance(best.get("usage"), dict) else {}
+    total = state.get("usage_total") if isinstance(state.get("usage_total"), dict) else {}
+    if "cost_usd" in usage_best and "cost_usd" in total and total.get("cost_known") is not False:
+        cost = max(0.0, float(total["cost_usd"]) - float(usage_best["cost_usd"]))
+    parts = []
+    if rounds is not None:
+        parts.append(f"{rounds} rounds")
+    if since_s is not None:
+        parts.append(_duration(since_s))
+    if cost is not None:
+        parts.append(f"${cost:.4f}")
+    return "Since best: " + (", ".join(parts) if parts else "just set")
+
+
+def _activity_text(last: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if last.get("poll_calls") is not None or last.get("poll_wait_s") is not None:
+        parts.append(f"polling {int(last.get('poll_calls') or 0)} calls/{float(last.get('poll_wait_s') or 0):.0f}s")
+    if last.get("experiment_calls") is not None or last.get("experiment_s") is not None:
+        parts.append(f"long experiments {int(last.get('experiment_calls') or 0)} calls/"
+                     f"{float(last.get('experiment_s') or 0):.0f}s")
+    for key, label in (("failed_tool_calls", "failed tools"), ("repeated_tool_calls", "repeated commands")):
+        if last.get(key):
+            parts.append(f"{int(last[key])} {label}")
+    if last.get("eval_s") is not None:
+        parts.append(f"evaluator {float(last['eval_s']):.1f}s")
+    pruned = last.get("pruned") if isinstance(last.get("pruned"), dict) else {}
+    if any(pruned.values()):
+        parts.append("pruned chars: " + ", ".join(f"{k}={int(v):,}" for k, v in pruned.items() if v))
+    return ("Last round activity: " + "; ".join(parts)) if parts else ""
+
+
+def _window_text(state: dict[str, Any], spec: dict[str, Any]) -> str:
+    stats = state.get("round_stats") if isinstance(state.get("round_stats"), list) else []
+    if len(stats) < 2:
+        return ""
+    review = spec.get("review") if isinstance(spec.get("review"), dict) else {}
+    every = review.get("every")
+    width = int(every) if isinstance(every, int) and every > 0 else 2
+    width = max(1, min(width, 20))
+    recent = stats[-width:]
+    previous = stats[-2 * width:-width] if len(stats) >= 2 * width else []
+
+    def summarize(rows: list[dict[str, Any]]) -> str:
+        elapsed = sum(float(r.get("elapsed_s") or 0.0) for r in rows)
+        tokens = sum(int(r.get("input_tokens") or 0) for r in rows)
+        calls = sum(int(r.get("model_calls") or 0) for r in rows)
+        tools = sum(int(r.get("tool_calls") or 0) for r in rows)
+        cost = sum(float(r.get("cost_usd") or 0.0) for r in rows)
+        return f"{len(rows)} rounds, {_duration(elapsed)}, {tokens:,} input, {calls} model calls, " \
+               f"{tools} tool calls, ${cost:.4f}"
+
+    text = f"Recent window: {summarize(recent)}"
+    if previous:
+        text += f"; previous window: {summarize(previous)}"
+    return text
 
 
 def _runner_ledger_path(state: dict[str, Any], status: dict[str, Any]) -> Path:
@@ -3026,6 +3336,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
               "artifact": None, "validator": None, "evaluation": None,
               "direction": success.get("direction"), "frozen_ok": False, "frozen_changed": changed}
         record = _build_record(session_dir, state, cwd, round_no, "invalid", parent, ev)
+        record["eval_s"] = 0.0
         _stamp_round_usage(session_dir, state, record)
         state["stops"] = round_no
         state["last_eval"] = _eval_summary(record)
@@ -3064,6 +3375,14 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
     record = _build_record(session_dir, state, cwd, round_no, decision, parent, ev)
     record["best_improved"] = improved
     record["delta"] = delta
+    record["eval_s"] = _evaluation_seconds(ev)
+    if valid and ev.get("metric") is not None:
+        if best is not None and best.get("metric") is not None:
+            best_metric = float(best["metric"])
+            change = float(ev["metric"]) - best_metric
+            record["delta_vs_best"] = round(-change if direction == "min" else change, 6)
+        else:
+            record["delta_vs_best"] = None
     checkpoint = ""
     if decision == "discard" and valid and ev.get("fingerprint"):
         previous = state.get("last_eval") or {}
@@ -3073,7 +3392,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
         record["checkpoint"] = checkpoint
     _stamp_round_usage(session_dir, state, record)
     if improved and valid and ev.get("metric") is not None:
-        state["best"] = _best_entry(success, record, attempt_no, round_no)
+        state["best"] = _best_entry(success, record, attempt_no, round_no, state.get("usage_total"))
     if decision == "keep":
         state["no_progress_rounds"] = 0
     elif checkpoint:
@@ -3143,12 +3462,15 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
     if trigger:
         if on_review is not None:
             on_review()
+        review_started = time.monotonic()
         outcome = _review_v2(session_dir, state, settings)
+        review_s = round(time.monotonic() - review_started, 2)
         cost = float(outcome.get("cost_usd") or 0.0)
         state["reviews"] = int(state.get("reviews") or 0) + 1
         state["last_review_round"] = round_no
         state["reviewer_cost_usd"] = round(float(state.get("reviewer_cost_usd") or 0.0) + cost, 6)
-        entry: dict[str, Any] = {"round": round_no, "at": time.time(),
+        state["reviewer_time_s"] = round(float(state.get("reviewer_time_s") or 0.0) + review_s, 2)
+        entry: dict[str, Any] = {"round": round_no, "at": time.time(), "duration_s": review_s,
                                  "verdict": outcome.get("verdict"),
                                  "reason": outcome.get("reason") or "",
                                  "advice": outcome.get("advice") or "",
