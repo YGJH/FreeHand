@@ -2266,3 +2266,32 @@ def test_consecutive_boundary_checkpoints_count_as_a_no_progress_round(isolated_
     state = goal.status(session_dir)
     assert state["no_progress_rounds"] == 0 and state["checkpoint_streak"] == 0
     assert goal.verify(session_dir)["ok"] is True
+
+
+def test_poll_classification_separates_waiting_from_launching():
+    assert goal._is_poll_command("sleep 30; cat /tmp/log; pgrep -af solver")
+    assert goal._is_poll_command("date; tail -3 /tmp/log; sleep 20")
+    assert goal._is_poll_command("cd /work && sleep 10; cat out.log")
+    assert goal._is_poll_command("cat /tmp/sched.log; ps aux | grep sched | wc -l")
+    assert not goal._is_poll_command("cd /work && python3 solve.py & sleep 2; cat log")
+    assert not goal._is_poll_command("cd /work && nohup nice python3 run.py > /tmp/o 2>&1 &")
+    assert not goal._is_poll_command("cat > /tmp/brief.md <<'EOF'\nsleep 1\nEOF")
+    assert not goal._is_poll_command("python3 -c 'import time; time.sleep(2)'")
+
+
+def test_round_activity_prefers_the_last_substantive_command_for_method():
+    events = [
+        {"kind": "tool_call", "args": json.dumps({"command": "python3 train.py", "description": "Train model"})},
+        {"kind": "tool_result", "duration_s": 50.0, "exit_code": 0},
+        {"kind": "tool_call", "args": json.dumps({"command": "sleep 30; cat log",
+                                                  "description": "Check training log"})},
+        {"kind": "tool_result", "duration_s": 30.0, "exit_code": 0},
+    ]
+    state: dict = {}
+    activity = goal._round_activity(events, state)
+    assert activity["method"] == "Train model"
+    assert activity["poll_calls"] == 1 and activity["experiment_calls"] == 1
+    only_polls = [{"kind": "tool_call", "args": json.dumps({"command": "sleep 10; cat log",
+                                                            "description": "Wait for job"})},
+                  {"kind": "tool_result", "duration_s": 10.0, "exit_code": 0}]
+    assert goal._round_activity(only_polls, {})["method"] == "Wait for job"

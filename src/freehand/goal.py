@@ -1001,7 +1001,27 @@ def _boundary_reason(session_dir: Path, after: float | None) -> str:
     return ""
 
 
-_POLL_RE = re.compile(r"\bsleep\s+\d")
+_POLL_LEAD_RE = re.compile(r"^\s*(?:cd\s+[^;&|\n]+\s*(?:&&|;)\s*)?sleep\s+\d")
+_POLL_WORDS = {"sleep", "date", "cat", "tail", "head", "pgrep", "ps", "grep", "wc", "ls", "echo", "true"}
+
+
+def _is_poll_command(command: str) -> bool:
+    """Whether a bash command only waits for or inspects earlier work instead of starting or changing it."""
+    text = command.strip()
+    if not text:
+        return False
+    if _POLL_LEAD_RE.match(text):
+        return True
+    if "<<" in text or ">" in text:          # heredocs and redirections write a file
+        return False
+    for line in re.split(r"[;\n]", text):
+        segment = line.strip()
+        if not segment:
+            continue
+        words = segment.split()
+        if words[0] not in _POLL_WORDS:
+            return False
+    return True
 
 
 def _journal_new_events(session_dir: Path, state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1092,6 +1112,7 @@ def _round_activity(events: list[dict[str, Any]], state: dict[str, Any]) -> dict
     seen = set(str(x) for x in recent[-200:])
     round_seen: set[str] = set()
     method = ""
+    last_description = ""
     change = ""
     for event in events:
         kind = event.get("kind")
@@ -1106,8 +1127,10 @@ def _round_activity(events: list[dict[str, Any]], state: dict[str, Any]) -> dict
             command = str(args.get("command") or "")
             description = str(args.get("description") or "")
             if description:
-                method = description
-            elif command and not method and not _POLL_RE.search(command):
+                last_description = description
+                if not _is_poll_command(command):
+                    method = description
+            elif command and not method and not _is_poll_command(command):
                 method = command.strip().splitlines()[0][:100] if command.strip() else ""
             key = hashlib.sha1(" ".join(command.split()).encode("utf-8")).hexdigest()[:16]
             if key in seen or key in round_seen:
@@ -1118,7 +1141,7 @@ def _round_activity(events: list[dict[str, Any]], state: dict[str, Any]) -> dict
             duration = float(event.get("duration_s") or 0.0)
             call = pending.pop(0) if pending else {}
             command = str(call.get("command") or "")
-            if _POLL_RE.search(command):
+            if _is_poll_command(command):
                 activity["poll_calls"] += 1
                 activity["poll_wait_s"] += duration
             elif duration >= 30:
@@ -1139,6 +1162,8 @@ def _round_activity(events: list[dict[str, Any]], state: dict[str, Any]) -> dict
     activity["experiment_s"] = round(activity["experiment_s"], 1)
     if method:
         activity["method"] = method[:120]
+    elif last_description:
+        activity["method"] = last_description[:120]
     if change:
         activity["change_summary"] = change
     activity["pruned"] = pruned
