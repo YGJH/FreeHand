@@ -74,11 +74,15 @@ def test_continuation_warns_on_no_progress_and_duplicate_only_with_reviewer_advi
     session_dir = tmp_path / "session"
     state = goal.start_spec(session_dir, spec_path, cwd=project)
 
-    assert goal.continuation(state) == goal.KEEP_GOING
+    first = goal.continuation(state)
+    assert "Goal round 1" in first and "No-progress warning" not in first
     state["stops"] = 2
     state["no_progress_rounds"] = 2
     state["last_eval"] = {"decision": "discard", "metric": 1.0, "duplicate_of": "000", "error": None}
-    assert goal.continuation(state) == goal.KEEP_GOING
+    stuck = goal.continuation(state)
+    assert "No-progress warning: 2 consecutive round(s) did not improve the verified metric." in stuck
+    assert "Duplicate deliverable: the last artifact is structurally identical to attempt 000." in stuck
+    assert "Reviewer advice:" not in stuck
 
     state["advice"] = {"round": 2, "text": "Try a different method."}
     cont = goal.continuation(state)
@@ -103,7 +107,8 @@ def test_continuation_warns_on_no_progress_and_duplicate_only_with_reviewer_advi
     clean["no_progress_rounds"] = 0
     clean["last_eval"] = {"decision": "keep", "metric": 2.5, "delta": 1.5, "error": None}
     clean.pop("advice", None)
-    assert goal.continuation(clean) == goal.KEEP_GOING
+    clean_cont = goal.continuation(clean)
+    assert "Goal round 2" in clean_cont and "No-progress warning" not in clean_cont
     clean["advice"] = {"round": 1, "text": "Keep going."}
     fresh = goal.continuation(clean)
     assert "No-progress warning" not in fresh
@@ -150,9 +155,10 @@ def test_terminal_spec_goal_stuck_loop_steers_and_stops_at_max_rounds(isolated_h
                                                   .read_text(encoding="utf-8").splitlines())
                  if e.get("kind") == "user"]
         continuations = [text for text in users if text.startswith("Goal round")]
-        assert len(continuations) == 1
-        assert users.count(goal.KEEP_GOING) == 1
-        cont = continuations[0]
+        assert len(continuations) == 2
+        assert users.count(goal.KEEP_GOING) == 0
+        assert "Duplicate deliverable" in continuations[0]
+        cont = continuations[-1]
         assert "No-progress warning:" in cont
         assert "Do not repeat your previous reply" in cont
         assert "Duplicate deliverable: the last artifact is structurally identical to attempt 000." in cont
@@ -167,7 +173,7 @@ def test_terminal_spec_goal_stuck_loop_steers_and_stops_at_max_rounds(isolated_h
         assert all(row["decision"] == "discard" for row in attempts)
         assert not any(row["best_improved"] for row in attempts)
         requested = [json.dumps(request) for request in main.requests]
-        assert goal.KEEP_GOING in requested[1]
+        assert "Verified best:" in requested[1]
         assert "No-progress warning:" in requested[2]
         assert "Read competition discussions and try a different algorithm." in requested[2]
     finally:
