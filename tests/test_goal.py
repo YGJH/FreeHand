@@ -2232,8 +2232,14 @@ def test_pause_stamps_partial_usage_and_session_tree_spend(isolated_home, tmp_pa
     assert children["sessions"] == 1 and children["cost_usd"] == 0.25
     assert paused["session_tree"]["total"]["cost_usd"] == 0.75
     view = goal.present(paused, cost_usd=0.5)
-    assert view["children"]["sessions"] == 1 and view["total_cost_usd"] == 0.75
+    assert view["children"]["sessions"] == 1 and view["cost_usd"] == 0.75
     assert "children $0.25 (1 sessions)" in goal.describe(view)
+    session.save_setting("goal_cost_reminder_usd", 0.7)
+    paused["active"] = True
+    paused.pop("cost_reminder_sent", None)
+    goal.write(parent, paused)
+    reminder = goal.cost_reminder(parent, 0.5)
+    assert reminder is not None and "$0.75 spent" in reminder
     resumed = goal.resume(parent)
     assert resumed["last_round_at"] > 1.0
 

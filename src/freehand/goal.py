@@ -1989,14 +1989,26 @@ def supervise_runner(session_dir: Path, *, settings: dict[str, Any] | None = Non
 
 # ---- budget, final evaluation, reviewer v2 ---------------------------------------------------------------------
 
+def _children_cost(state: dict[str, Any]) -> float:
+    """Delegated child sessions' recorded cost when known, so budgets see the whole session tree."""
+    children = (state.get("session_tree") or {}).get("children")
+    if isinstance(children, dict) and children.get("cost_known", True):
+        value = children.get("cost_usd")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return max(0.0, float(value))
+    return 0.0
+
+
 def _spent(state: dict[str, Any], cost_usd: float | None) -> float | None:
     reviewer_cost = float(state.get("reviewer_cost_usd") or 0.0)
     runner_cost = _runner_cost(state)
+    child_cost = _children_cost(state)
     if cost_usd is None:
         if state.get("mode") == "runner":
-            return runner_cost + reviewer_cost
+            return runner_cost + reviewer_cost + child_cost
         return None
-    return max(0.0, float(cost_usd) - float(state.get("cost_start") or 0.0)) + reviewer_cost + runner_cost
+    return (max(0.0, float(cost_usd) - float(state.get("cost_start") or 0.0))
+            + reviewer_cost + runner_cost + child_cost)
 
 
 def _budget_parts(budget: dict[str, Any]) -> list[str]:
@@ -2902,10 +2914,6 @@ def present(state: dict[str, Any] | None, *, cost_usd: float | None = None,
         out["no_progress_rounds"] = int(state.get("no_progress_rounds") or 0)
         out["checkpoint_rounds"] = int(state.get("checkpoint_rounds") or 0)
         out["children"] = (state.get("session_tree") or {}).get("children")
-        children = out["children"] if isinstance(out["children"], dict) else {}
-        children_cost = children.get("cost_usd")
-        if spent is not None and isinstance(children_cost, (int, float)) and children.get("cost_known", True):
-            out["total_cost_usd"] = round(spent + float(children_cost), 6)
     if state.get("version") == 2 and state.get("mode") == "setup":
         out["setup_round"] = int(state.get("setup_rounds") or 0)
     if state.get("version") == 2 and state.get("mode") == "runner":
@@ -3041,8 +3049,6 @@ def describe(state: dict[str, Any] | None) -> str:
     children = state.get("children") if isinstance(state.get("children"), dict) else None
     if children and int(children.get("sessions") or 0) > 0 and children.get("cost_known", True):
         parts.append(f"children ${float(children.get('cost_usd') or 0):.2f} ({int(children['sessions'])} sessions)")
-    if state.get("total_cost_usd") is not None:
-        parts.append(f"total ${float(state['total_cost_usd']):.2f}")
     if state.get("elapsed_s") is not None:
         parts.append(_duration(float(state["elapsed_s"])))
     return f"Goal: {state['text']}\n" + " · ".join(parts)
@@ -3064,6 +3070,7 @@ def cost_reminder(session_dir: Path, cost_usd: float | None,
     state = read(session_dir)
     if not state or not state.get("active") or state.get("cost_reminder_sent"):
         return None
+    state["session_tree"] = _tree_entry(session_dir)
     if cost_usd is None and state.get("mode") != "runner":
         return None
     spent = _spent(state, cost_usd)
