@@ -2287,9 +2287,8 @@ class Agent:
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
-        progress = _progress.Reminder() if (
-            self.cfg.get("goal_progress_updates") is True if goal_round
-            else self.cfg.get("progress_updates") is True) else None
+        updates = self.cfg.get("goal_progress_updates") if goal_round else self.cfg.get("progress_updates")
+        progress = _progress.Reminder() if updates is True else None
         rollback: tuple[list[dict[str, Any]], bool] | None = None
         while True:
             m = self.meta

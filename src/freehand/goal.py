@@ -1719,7 +1719,8 @@ def _start_runner(session_dir: Path, spec: dict[str, Any], spec_path: str | Path
         "cost_start": float(cost_usd or 0.0), "reviewer_cost_usd": 0.0, "stops": 0, "reviews": 0,
         "paused_reason": None, "stopped_reason": None, "achieved_by": None, "best": None,
         "baseline": None, "last_eval": None, "no_progress_rounds": 0, "last_review_round": 0,
-        "review_history": [], "review_audit": [], "reviewer_failures": 0, "advice": None, "final": None, "runner": runner,
+        "review_history": [], "review_audit": [], "reviewer_failures": 0, "advice": None,
+        "final": None, "runner": runner,
     }
     _reset_run_dir(session_dir)
     if runner_spec.get("attach_only"):
@@ -1882,6 +1883,7 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
         on_review()
     outcome = _review_runner(session_dir, state, status, settings)
     cost = float(outcome.get("cost_usd") or 0.0)
+    trigger = _review_trigger_reason(state, settings)
     state["reviews"] = int(state.get("reviews") or 0) + 1
     state["last_review_round"] = stops
     state["last_review_at"] = time.time()
@@ -1892,8 +1894,7 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
                              "reason": outcome.get("reason") or "",
                              "advice": outcome.get("advice") or "",
                              "error": outcome.get("error"),
-                             "trigger": _review_trigger_reason(state, settings),
-                             "cost_usd": cost}
+                             "trigger": trigger, "cost_usd": cost}
     if not outcome.get("ok"):
         state["reviewer_failures"] = int(state.get("reviewer_failures") or 0) + 1
         state["last_review"] = "unavailable"
@@ -1908,22 +1909,22 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
     state["last_review"] = verdict_value
     state["last_review_text"] = outcome.get("reason") or ""
     if verdict_value == "steer":
-        advice_text = _review_advice_text(outcome)
-        _set_advice(state, stops, verdict_value, advice_text)
+        advice_text = _review_advice_text(outcome, reason_fallback=True)
+        _apply_advice(state, stops, verdict_value, advice_text)
         if advice_text:
             _append_control_advice(session_dir, state, stops, advice_text)
         entry["applied"] = "continue"
     elif verdict_value == "continue":
         advice_text = _review_advice_text(outcome)
+        _apply_advice(state, stops, verdict_value, advice_text)
         if advice_text:
-            _set_advice(state, stops, verdict_value, advice_text)
             _append_control_advice(session_dir, state, stops, advice_text)
             entry["advice"] = advice_text
         entry["applied"] = "continue"
     elif verdict_value == "stalled":
-        advice_text = _review_advice_text(outcome)
+        advice_text = _review_advice_text(outcome, reason_fallback=True)
+        _apply_advice(state, stops, verdict_value, advice_text)
         if advice_text:
-            _set_advice(state, stops, verdict_value, advice_text)
             _append_control_advice(session_dir, state, stops, advice_text)
         policy = ((spec.get("budget") or {}).get("on_no_progress") or "notify")
         if _until_achieved(state):
@@ -1949,8 +1950,8 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
         reason_text = outcome.get("reason") or "reviewer requested human input"
         if _until_achieved(state) and not _needs_human_pauses(state):
             advice_text = _review_advice_text(outcome, reason_fallback=True)
+            _apply_advice(state, stops, verdict_value, advice_text)
             if advice_text:
-                _set_advice(state, stops, verdict_value, advice_text)
                 _append_control_advice(session_dir, state, stops, advice_text)
             entry["applied"] = "continue"
             warning = f"Reviewer requested human input; continuing autonomously: {reason_text}."
@@ -2930,9 +2931,11 @@ def _bounded_advice(text: str, limit: int) -> str:
     return cut + " [...]"
 
 
-def _set_advice(state: dict[str, Any], round_no: int, verdict: str | None, text: str) -> None:
+def _apply_advice(state: dict[str, Any], round_no: int, verdict: str | None, text: str) -> None:
+    """A successful review replaces the guidance; without new guidance the old one is cleared."""
     full = _bounded_advice(text, REVIEW_ADVICE_LIMIT)
     if not full:
+        state.pop("advice", None)
         return
     state["advice"] = {
         "round": int(round_no), "verdict": verdict, "text": full,
@@ -4021,18 +4024,17 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
         state["last_review_text"] = outcome.get("reason") or ""
         if verdict_value == "steer":
             advice_text = _review_advice_text(outcome, reason_fallback=True)
-            _set_advice(state, round_no, verdict_value, advice_text)
+            _apply_advice(state, round_no, verdict_value, advice_text)
             entry["applied"] = "continue"
         elif verdict_value == "continue":
             advice_text = _review_advice_text(outcome)
+            _apply_advice(state, round_no, verdict_value, advice_text)
             if advice_text:
-                _set_advice(state, round_no, verdict_value, advice_text)
                 entry["advice"] = advice_text
             entry["applied"] = "continue"
         elif verdict_value == "stalled":
             advice_text = _review_advice_text(outcome, reason_fallback=True)
-            if advice_text:
-                _set_advice(state, round_no, verdict_value, advice_text)
+            _apply_advice(state, round_no, verdict_value, advice_text)
             policy = ((spec.get("budget") or {}).get("on_no_progress") or "notify")
             if _until_achieved(state):
                 policy = "notify"
@@ -4060,7 +4062,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             reason_text = outcome.get("reason") or "reviewer requested human input"
             if _until_achieved(state) and not _needs_human_pauses(state):
                 advice_text = _review_advice_text(outcome, reason_fallback=True)
-                _set_advice(state, round_no, verdict_value, advice_text)
+                _apply_advice(state, round_no, verdict_value, advice_text)
                 entry["applied"] = "continue"
                 warning = f"Reviewer requested human input; continuing autonomously: {reason_text}."
                 detail = (detail + "\n" + warning).strip() if detail else warning

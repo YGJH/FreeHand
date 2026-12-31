@@ -1438,6 +1438,40 @@ def test_continuation_shows_consecutive_stalled_reviews_without_forcing_stop(iso
     assert "Reviewer verdict: stalled" not in goal.continuation(state)
 
 
+def test_successful_review_without_advice_clears_old_guidance(isolated_home, tmp_path):
+    reviewer = FakeChat([
+        {"content": '{"verdict":"steer","reason":"slow","advice":"Use the cache."}'},
+        {"content": '{"verdict":"continue","reason":"fine","advice":""}'},
+    ])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, _, _, _ = _start(tmp_path, changes={
+            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None}})
+        assert goal.advance(session_dir)["action"] == "continue"
+        assert goal.status(session_dir)["advice"]["text"] == "Use the cache."
+        assert goal.advance(session_dir)["action"] == "continue"
+        state = goal.status(session_dir)
+        assert state["last_review"] == "continue" and "advice" not in state
+        assert "Reviewer guidance" not in goal.continuation(state)
+    finally:
+        reviewer.close()
+
+
+def test_steer_without_advice_uses_the_reason_as_guidance(isolated_home, tmp_path):
+    reviewer = FakeChat([{"content": '{"verdict":"steer","reason":"profile the math loop","advice":""}'}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, _, _, _ = _start(tmp_path, changes={
+            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None}})
+        decision = goal.advance(session_dir)
+        assert "Reviewer advice: profile the math loop" in decision["message"]
+        assert goal.status(session_dir)["advice"]["text"] == "profile the math loop"
+    finally:
+        reviewer.close()
+
+
 def test_reviewer_history_reports_latest_two_reviews_and_verified_delta(isolated_home, tmp_path):
     session_dir, _, state, _ = _start(tmp_path, name="history")
     state["review_history"] = [

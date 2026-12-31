@@ -1153,6 +1153,7 @@ def test_runner_reviewer_steer_writes_bounded_control_advice_and_continue(tmp_pa
         assert state["reviewer_cost_usd"] == pytest.approx(0.25)
         entry = state["review_history"][-1]
         assert entry["round"] == 1 and entry["verdict"] == "steer" and entry["applied"] == "continue"
+        assert entry["trigger"] == "periodic"
         shown = goal.present(state, cost_usd=0.0)
         assert shown["cost_usd"] == pytest.approx(1.25)
 
