@@ -938,10 +938,16 @@ def _eval_summary(record: dict[str, Any]) -> dict[str, Any]:
         "method": record.get("method"), "change_summary": record.get("change_summary"),
         "context": record.get("context"), "pruned": record.get("pruned"), "at": record.get("at"),
     }
-    for key in ("poll_calls", "poll_wait_s", "experiment_calls", "experiment_s",
-                "failed_tool_calls", "repeated_tool_calls"):
+    for key in ("poll_calls", "poll_wait_s", "mixed_calls", "mixed_wait_s", "long_calls", "long_s",
+                "experiment_calls", "experiment_s", "failed_tool_calls", "timeout_calls",
+                "nonzero_exits", "background_jobs", "background_results", "repeated_tool_calls",
+                "boundary"):
         if key in record:
             summary[key] = record.get(key)
+    usage = record.get("usage") if isinstance(record.get("usage"), dict) else {}
+    for key in ("model_calls", "tool_calls", "cost_usd"):
+        if key in usage:
+            summary[key] = usage[key]
     return summary
 
 
@@ -3087,6 +3093,41 @@ def initial_message(text: str, state: dict[str, Any] | None = None) -> str:
                          baseline_block=baseline_block, budget_block=budget_block)
 
 
+def _round_receipt(last: dict[str, Any]) -> str:
+    """One factual line about the last round: calls, long work, boundary, background and evaluator."""
+    if not isinstance(last, dict) or not last:
+        return ""
+    parts: list[str] = []
+    if isinstance(last.get("elapsed_s"), (int, float)):
+        parts.append(f"{float(last['elapsed_s']):.0f}s wall")
+    calls: list[str] = []
+    if last.get("model_calls") is not None:
+        calls.append(f"{int(last['model_calls'])} model calls")
+    if last.get("tool_calls") is not None:
+        calls.append(f"{int(last['tool_calls'])} tool calls")
+    if calls:
+        parts.append(" ".join(calls))
+    if last.get("long_calls"):
+        parts.append(f"{int(last['long_calls'])} long calls/{float(last.get('long_s') or 0):.0f}s")
+    if last.get("mixed_calls"):
+        parts.append(f"{int(last['mixed_calls'])} wait/work calls")
+    if last.get("timeout_calls"):
+        parts.append(f"{int(last['timeout_calls'])} timeouts")
+    jobs = int(last.get("background_jobs") or 0)
+    finished = int(last.get("background_results") or 0)
+    if jobs or finished:
+        parts.append(f"background {jobs} started/{finished} finished")
+    boundary = last.get("boundary") if isinstance(last.get("boundary"), dict) else {}
+    if boundary:
+        text = f"boundary {boundary.get('reason') or '-'}"
+        if boundary.get("overrun") is not None:
+            text += f" overrun {float(boundary['overrun']):g}s"
+        parts.append(text)
+    if isinstance(last.get("eval_s"), (int, float)):
+        parts.append(f"evaluator {float(last['eval_s']):.1f}s")
+    return ("Last round facts: " + "; ".join(parts)) if parts else ""
+
+
 def continuation(state: dict[str, Any] | None) -> str:
     if not state or state.get("version") != 2:
         return KEEP_GOING
@@ -3159,6 +3200,7 @@ def continuation(state: dict[str, Any] | None) -> str:
     action_line = (f"{action} according to the project rules; the evaluator runs after this round; "
                    "self-reported scores are ignored.")
     direction_text = "" if advice_text else directions[stops % len(directions)]
+    receipt_text = _round_receipt(last)
     duplicate_of = last.get("duplicate_of") or ""
     duplicate_line = (f"- Duplicate deliverable: the last artifact is structurally identical to "
                       f"attempt {duplicate_of}." if duplicate_of else "")
@@ -3185,7 +3227,7 @@ def continuation(state: dict[str, Any] | None) -> str:
         rules="; ".join(_spec_rules(spec)), best_text=best_text, last_text=last_text,
         accept_text=accept_text, target_text=target_text, baseline_text=baseline_text,
         no_progress=no_progress, no_progress_warning=no_progress_warning,
-        duplicate_line=duplicate_line, stuck_line=stuck_line,
+        duplicate_line=duplicate_line, stuck_line=stuck_line, receipt_text=receipt_text,
         budget_text=budget_text, direction=direction_text,
         advice_line=advice_line, action_line=action_line,
     )

@@ -1192,6 +1192,29 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
     assert "Last round: keep, metric 2.5, delta +1.5" in later
 
 
+def test_continuation_receipt_states_facts_without_poll_labels(isolated_home):
+    state = {
+        "version": 2, "text": "goal", "stops": 2,
+        "spec": {"success": {"metric_key": "score", "direction": "max", "target": 3},
+                 "budget": {}},
+        "baseline": {"attempt": "000", "valid": True, "metric": 1.0},
+        "best": {"metric": 2.0, "round": 1},
+        "last_eval": {
+            "decision": "discard", "metric": 2.0, "elapsed_s": 123.0,
+            "model_calls": 14, "tool_calls": 14, "long_calls": 2, "long_s": 300.0,
+            "mixed_calls": 1, "timeout_calls": 1, "background_jobs": 2,
+            "background_results": 1, "eval_s": 0.5,
+            "boundary": {"reason": "seconds", "overrun": 63.0},
+            "poll_calls": 5, "poll_wait_s": 1200.0, "experiment_calls": 0,
+        },
+    }
+    text = goal.continuation(state)
+    assert ("- Last round facts: 123s wall; 14 model calls 14 tool calls; 2 long calls/300s; "
+            "1 wait/work calls; 1 timeouts; background 2 started/1 finished; "
+            "boundary seconds overrun 63s; evaluator 0.5s") in text
+    assert "polling" not in text and "long experiments" not in text
+
+
 def test_continuation_keeps_target_and_measured_baseline_when_objective_is_long(isolated_home):
     state = {
         "version": 2, "text": "Long objective " + "x" * 500 + " prose baseline 123499", "stops": 1,

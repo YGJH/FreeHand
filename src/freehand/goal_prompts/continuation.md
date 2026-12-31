@@ -6,6 +6,7 @@ Goal round {{round}}: {{objective}}
 - Verified best: {{best_text}}
 - Acceptance: keep only a {{accept_text}} over the verified best.
 {{#if last_text}}- Last round: {{last_text}}
+{{/if}}{{#if receipt_text}}- {{receipt_text}}
 {{/if}}{{#if no_progress_warning}}{{no_progress_warning}}
 {{else}}- No-progress rounds: {{no_progress}}
 {{/if}}{{#if duplicate_line}}{{duplicate_line}}

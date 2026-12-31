@@ -161,3 +161,32 @@ def test_prompt_reloads_do_not_duplicate_and_disabling_restores_original(tmp_pat
 
 def test_progress_module_parses_on_python_39():
     ast.parse(Path(progress.__file__).read_text(), feature_version=(3, 9))
+
+
+def test_goal_round_turns_skip_progress_reminders_unless_explicitly_enabled(tmp_path):
+    from freehand.runtime import compaction
+
+    def run(goal_progress):
+        srv = fake(providers.RESPONSES, [None] * 6 + ["Done."])
+        try:
+            h = make_session(tmp_path / str(goal_progress), srv.url, status_line=False,
+                             progress_updates=True, goal_progress_updates=goal_progress,
+                             goal_round_tool_calls=0)
+            (h / "prompt.md").write_text("You are a coding agent.\n\nGoal mode: follow the current goal\n",
+                                         encoding="utf-8")
+            a = load_runtime(h).Agent(h)
+            a.log_to_stderr = False
+            a.start()
+            a.credentials = lambda force_refresh=False: ("test-key", "api_key")
+            assert compaction.GOAL_PROMPT_MARKER in a.prompt
+            assert (progress.PROMPT in a.prompt) is goal_progress
+            assert a.submit("go", interactive=False, goal_round=True) == ("replied", "Done.")
+            reminders = sum(1 for request in srv.requests if progress.REMINDER in json.dumps(request))
+            records = [json.loads(line) for line in (a.log_dir / "journal.jsonl").read_text().splitlines()]
+            journaled = len([r for r in records if r["kind"] == "progress_reminder"])
+            return reminders, journaled
+        finally:
+            srv.close()
+
+    assert run(False) == (0, 0)
+    assert run(True)[0] > 0

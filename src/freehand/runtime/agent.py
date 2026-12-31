@@ -200,6 +200,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "reasoning_summary": None,
     "service_tier": None,
     "progress_updates": False,
+    "goal_progress_updates": False,
     "mid_tool_steering": "auto",
     "max_output_tokens": None,
     "parallel_tool_calls": True,
@@ -244,6 +245,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "reasoning_summary": "auto | concise | detailed: ask for reasoning summaries to show the person; null = none",
         "service_tier": "openai-responses: processing tier sent unchanged, e.g. priority; null = omit the field",
         "progress_updates": "progress instructions and bounded silence reminders; interactive sessions default to true",
+        "goal_progress_updates": "goal mode: keep progress instructions and silence reminders during goal rounds; "
+                                 "off by default because the goal loop drives the model",
         "mid_tool_steering": "auto | true | false: move a running bash command to the background so a message typed "
                              "meanwhile reaches the model at once; auto: interactive sessions (see docs/usage.md)",
         "max_output_tokens": "cap on output tokens per model call; null = no cap",
@@ -1028,6 +1031,8 @@ class Agent:
             _compaction.validate(data.get("compaction"))
             if "progress_updates" in data and type(data["progress_updates"]) is not bool:
                 raise ValueError("progress_updates must be true or false")
+            if "goal_progress_updates" in data and type(data["goal_progress_updates"]) is not bool:
+                raise ValueError("goal_progress_updates must be true or false")
             _compaction.validate_goal_round(data)
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"[harness] config.json is not valid JSON ({exc}); the previous settings stay in effect.")
@@ -1052,9 +1057,11 @@ class Agent:
                        .replace("{image_part}", self.provider.image_part))
         if self._interactive and self.user_input is not None:
             self.prompt = self.prompt.replace("Tool: bash.", "Tools: bash, request_user_input.", 1)
-        if self.cfg.get("progress_updates") is True:
+        goal_mode = _compaction.GOAL_PROMPT_MARKER in self.prompt
+        if self.cfg.get("progress_updates") is True and not (
+                goal_mode and self.cfg.get("goal_progress_updates") is not True):
             self.prompt += _progress.PROMPT
-        _compaction.apply_goal_default(self.cfg, _compaction.GOAL_PROMPT_MARKER in self.prompt)
+        _compaction.apply_goal_default(self.cfg, goal_mode)
 
     def switch_api(self, model: str, provider: str, *, clear: tuple[str, ...] = (), fresh: bool = False,
                    **settings: Any) -> None:
@@ -1785,7 +1792,8 @@ class Agent:
     def out_path(self, k: int) -> Path:
         return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
 
-    def tool_bash(self, args: dict[str, Any], k: int, call_id: str | None = None) -> str:
+    def tool_bash(self, args: dict[str, Any], k: int) -> str:
+        call_id = getattr(self, "_tool_call_id", None)
         gate = self.tools_gate
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
             self._check_cancel()
@@ -2279,7 +2287,9 @@ class Agent:
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
-        progress = _progress.Reminder() if self.cfg.get("progress_updates") is True else None
+        progress = _progress.Reminder() if (
+            self.cfg.get("goal_progress_updates") is True if goal_round
+            else self.cfg.get("progress_updates") is True) else None
         rollback: tuple[list[dict[str, Any]], bool] | None = None
         while True:
             m = self.meta
@@ -2492,7 +2502,8 @@ class Agent:
                     self._last_tool_bg = None
                     try:
                         if name == "bash":
-                            result = self.tool_bash(args, k, call.get("call_id"))
+                            self._tool_call_id = call.get("call_id")
+                            result = self.tool_bash(args, k)
                         elif name == "request_user_input" and interactive and self.user_input is not None:
                             result = self.user_input(args, self._check_cancel)
                             self.journal("tool_result", tool=name, result=result,
