@@ -1164,7 +1164,7 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
     message = goal.initial_message(state["text"], state)
     for part in ("raise the score", "Try small steps.", "artifact.txt", validator,
                  "Rules:", goal.DEFAULT_RULE,
-                 "evaluator.py", "score", "max", "target 3.0", "frozen.txt",
+                 "evaluator.py", "score", "max", "Target: 3.0", "frozen.txt",
                  "Baseline: metric 1.0", "5 rounds", "45s", "2 no-progress rounds",
                  "Work toward this goal until it is achieved."):
         assert part in message
@@ -1181,12 +1181,28 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
     assert "Last round: keep, metric 2.5, delta +1.5" in cont
     assert f"- Rules: {goal.DEFAULT_RULE}" in cont
     assert "Acceptance: keep only a strict improvement of at least 1e-09 (max)" in cont
+    assert "- Target: score max 3.0" in cont
+    assert "- Baseline: score=1.0 at attempt 000" in cont
     assert "Reviewer advice: Vectorize the inner loop." in cont
     assert "4 of 5 rounds left" in cont
     state["stops"] = 2
     later = goal.continuation(state)
     assert "Goal round 3" in later and "Reviewer advice" not in later
     assert "Last round: keep, metric 2.5, delta +1.5" in later
+
+
+def test_continuation_keeps_target_and_measured_baseline_when_objective_is_long(isolated_home):
+    state = {
+        "version": 2, "text": "Long objective " + "x" * 500 + " prose baseline 123499", "stops": 1,
+        "spec": {"success": {"metric_key": "score", "direction": "min", "target": 118117,
+                             "min_delta": 1}, "budget": {}},
+        "baseline": {"attempt": "000", "valid": True, "metric": 123488},
+        "best": {"metric": 123429, "round": 1}, "last_eval": {"decision": "keep", "metric": 123429},
+    }
+    text = goal.continuation(state)
+    assert "- Target: score min 118117" in text
+    assert "- Baseline: score=123488 at attempt 000" in text
+    assert "Verified best: score=123429" in text
 
 
 def test_reviewer_achieved_stops_goal_mode_by_default(isolated_home, tmp_path):

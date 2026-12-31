@@ -1,6 +1,8 @@
 Goal round {{round}}: {{objective}}
 - Rounds completed: {{stops}}
 - Rules: {{rules}}
+- Target: {{target_text}}
+- Baseline: {{baseline_text}}
 - Verified best: {{best_text}}
 - Acceptance: keep only a {{accept_text}} over the verified best.
 {{#if last_text}}- Last round: {{last_text}}

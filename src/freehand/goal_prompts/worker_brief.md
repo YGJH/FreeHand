@@ -28,7 +28,8 @@ Direction: {{direction}}
 ## Instructions
 
 - Work only inside this working directory ({{work}}); do not edit files outside it.
-- Edit the artifact ({{artifact_or_workspace}}) to improve {{metric_key}} ({{direction_word}}).
+- Produce or update the artifact ({{artifact_or_workspace}}) according to the project rules to improve
+  {{metric_key}} ({{direction_word}}).
 - Finish the artifact before you stop. Do not claim or report a score; scoring is done out-of-band after you
   finish.
 - Return a concise report: what you changed, why, and any uncertainty or follow-up.
