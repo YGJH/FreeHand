@@ -1277,6 +1277,57 @@ def test_reviewer_v2_structured_verdicts_triggers_and_cost(isolated_home, tmp_pa
         reviewer.close()
 
 
+def test_review_audit_keeps_every_review_and_records_trigger_and_cost(isolated_home, tmp_path):
+    script = [{"content": '{"verdict":"continue","reason":"ok","advice":""}'} for _ in range(6)]
+    reviewer = FakeChat(script, usage={"prompt_tokens": 100, "completion_tokens": 20, "cost": 0.01})
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, _, _, _ = _start(tmp_path, changes={
+            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None}})
+        for _ in range(6):
+            assert goal.advance(session_dir)["action"] == "continue"
+        state = goal.status(session_dir)
+        assert len(state["review_history"]) == 5
+        assert len(state["review_audit"]) == 6
+        assert [row["round"] for row in state["review_audit"]] == [1, 2, 3, 4, 5, 6]
+        assert state["review_audit"][0]["trigger"] == "periodic"
+        assert state["review_audit"][0]["verdict"] == "continue"
+        assert state["review_audit"][0]["cost_usd"] == 0.01
+    finally:
+        reviewer.close()
+
+
+def test_review_state_summary_shows_effective_cadence_and_verdict_applied(isolated_home):
+    stats = [{"round": n, "elapsed_s": 10, "decision": "discard", "input_tokens": 100,
+              "model_calls": 1, "tool_calls": 1, "cost_usd": 0.01} for n in range(1, 13)]
+    state = {
+        "version": 2, "text": "goal", "created": 0.0, "stops": 12,
+        "spec": {"success": {"metric_key": "score", "direction": "max"},
+                 "review": {"every": 10}, "budget": {}},
+        "review_history": [{"round": 11, "verdict": "steer", "applied": "continue"}],
+        "review_audit": [], "round_stats": stats, "last_eval": {"decision": "discard"},
+    }
+    text = goal._state_summary(state, settings={"goal_review_every": 6})
+    assert "r11:steer->continue" in text
+    assert "Recent window: 6 rounds" in text
+    assert "effective cadence 6 from settings" in text
+    shown = goal.present(state, settings={"goal_review_every": 6}, now=10.0)
+    assert shown["review_every"] == 6 and shown["review_every_source"] == "settings"
+
+
+def test_review_input_labels_the_eight_ledger_entries_it_sends(isolated_home, tmp_path):
+    session_dir, _, state, _ = _start(tmp_path, name="ledger")
+    ledger = goal._ledger_path(session_dir)
+    with ledger.open("w", encoding="utf-8") as f:
+        for n in range(1, 11):
+            f.write(json.dumps({"attempt": f"{n:03d}", "round": n, "decision": "discard"}) + "\n")
+    text = goal._review_input(session_dir, state, {})
+    assert "ledger tail (last 8 attempts)" in text
+    assert '"attempt":"003"' in text and '"attempt":"010"' in text
+    assert '"attempt":"002"' not in text
+
+
 def test_reviewer_every_three_steers_with_rich_state_even_on_continue(isolated_home, tmp_path):
     rich = {
         "verdict": "continue",

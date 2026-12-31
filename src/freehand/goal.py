@@ -40,6 +40,7 @@ BRIEF_MAX = 12000
 ARTIFACT_COPY_LIMIT = 20 * 1024 * 1024
 OUTPUT_TAIL = 2000
 REVIEW_HISTORY_MAX = 5
+REVIEW_AUDIT_MAX = 200
 DEFAULT_CONTROL = {"version": 1, "revision": 0, "pause": False, "stop": False, "reason": None, "advice": []}
 DEFAULT_RULE = "Do not talk to other competitors."
 DEFAULT_DIRECTIONS = [
@@ -59,18 +60,26 @@ REVIEW_PROMPT = read_prompt("reviewer_legacy")
 REVIEW_V2_PROMPT = read_prompt("reviewer_v2")
 
 
-def _review_every(settings: dict[str, Any] | None, state: dict[str, Any]) -> int | None:
-    """The periodic review cadence: the Settings value when set, else the goal's own setting."""
+def _review_cadence(settings: dict[str, Any] | None,
+                    state: dict[str, Any]) -> tuple[int | None, str]:
+    """The periodic review cadence and where it came from: Settings, the goal spec or the legacy default."""
     data = session.load_settings() if settings is None else settings
     configured = data.get("goal_review_every")
     if isinstance(configured, int) and not isinstance(configured, bool) and configured >= 1:
-        return configured
+        return configured, "settings"
     if state.get("version") == 2:
         review = (state.get("spec") or {}).get("review") or {}
         every = review.get("every", SPEC_REVIEW_EVERY)
+        source = "spec"
     else:
         every = REVIEW_EVERY
-    return None if every is None else int(every)
+        source = "default"
+    return (None if every is None else int(every)), source
+
+
+def _review_every(settings: dict[str, Any] | None, state: dict[str, Any]) -> int | None:
+    """The periodic review cadence: the Settings value when set, else the goal's own setting."""
+    return _review_cadence(settings, state)[0]
 
 
 class GoalError(ValueError):
@@ -1394,7 +1403,7 @@ def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
         "active": True, "achieved": False, "created": now,
         "cost_start": float(cost_usd or 0.0), "reviewer_cost_usd": 0.0, "stops": 0, "reviews": 0,
         "paused_reason": None, "stopped_reason": None, "achieved_by": None, "best": None,
-        "last_eval": None, "no_progress_rounds": 0, "last_review_round": 0, "review_history": [],
+        "last_eval": None, "no_progress_rounds": 0, "last_review_round": 0, "review_history": [], "review_audit": [],
         "reviewer_failures": 0, "advice": None, "final": None,
     }
     _reset_run_dir(session_dir)
@@ -1485,7 +1494,7 @@ def start_auto(session_dir: Path, text: str, *, cwd: Path, cost_usd: float = 0.0
         "last_error": None, "paused_reason": None, "stopped_reason": None, "achieved_by": None,
         "best": None, "last_eval": None, "no_progress_rounds": 0, "reviewer_cost_usd": 0.0,
         "reviewer_failures": 0, "advice": None, "final": None, "last_review_round": 0,
-        "review_history": [],
+        "review_history": [], "review_audit": [],
     }
     write(session_dir, state)
     return state
@@ -1588,7 +1597,7 @@ def _start_runner(session_dir: Path, spec: dict[str, Any], spec_path: str | Path
         "cost_start": float(cost_usd or 0.0), "reviewer_cost_usd": 0.0, "stops": 0, "reviews": 0,
         "paused_reason": None, "stopped_reason": None, "achieved_by": None, "best": None,
         "baseline": None, "last_eval": None, "no_progress_rounds": 0, "last_review_round": 0,
-        "review_history": [], "reviewer_failures": 0, "advice": None, "final": None, "runner": runner,
+        "review_history": [], "review_audit": [], "reviewer_failures": 0, "advice": None, "final": None, "runner": runner,
     }
     _reset_run_dir(session_dir)
     if runner_spec.get("attach_only"):
@@ -1706,19 +1715,26 @@ def _review_extra_trigger(state: dict[str, Any], cost_usd: float | None) -> bool
     return False
 
 
-def _runner_review_trigger(state: dict[str, Any], settings: dict[str, Any] | None = None) -> bool:
-    review_spec = ((state.get("spec") or {}).get("review") or {})
+def _review_trigger_reason(state: dict[str, Any], settings: dict[str, Any] | None = None,
+                           *, cost_usd: float | None = None) -> str | None:
+    """Why a review is due at the current stop: periodic, stall or time_or_cost, else None."""
+    review_spec = (state.get("spec") or {}).get("review") or {}
     stops = int(state.get("stops") or 0)
-    last_review_round = int(state.get("last_review_round") or 0)
-    if last_review_round == stops:
-        return False
+    if int(state.get("last_review_round") or 0) == stops:
+        return None
     every = _review_every(settings, state)
     if every and stops >= 1 and stops % int(every) == 0:
-        return True
+        return "periodic"
     stall_rounds = review_spec.get("stall_rounds")
     if stall_rounds is not None and int(state.get("no_progress_rounds") or 0) >= int(stall_rounds):
-        return True
-    return _review_extra_trigger(state, None)
+        return "stall"
+    if _review_extra_trigger(state, cost_usd):
+        return "time_or_cost"
+    return None
+
+
+def _runner_review_trigger(state: dict[str, Any], settings: dict[str, Any] | None = None) -> bool:
+    return _review_trigger_reason(state, settings) is not None
 
 
 def _append_control_advice(session_dir: Path, state: dict[str, Any], round_no: int,
@@ -1753,7 +1769,9 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
                              "verdict": outcome.get("verdict"),
                              "reason": outcome.get("reason") or "",
                              "advice": outcome.get("advice") or "",
-                             "error": outcome.get("error")}
+                             "error": outcome.get("error"),
+                             "trigger": _review_trigger_reason(state, settings),
+                             "cost_usd": cost}
     if not outcome.get("ok"):
         state["reviewer_failures"] = int(state.get("reviewer_failures") or 0) + 1
         state["last_review"] = "unavailable"
@@ -2236,6 +2254,12 @@ def _append_history(state: dict[str, Any], entry: dict[str, Any]) -> None:
         history = []
     history.append(entry)
     state["review_history"] = history[-REVIEW_HISTORY_MAX:]
+    audit = state.get("review_audit")
+    audit = list(audit) if isinstance(audit, list) else []
+    audit.append({key: entry[key] for key in ("round", "at", "duration_s", "verdict", "applied",
+                                              "trigger", "cost_usd", "error", "override")
+                  if key in entry})
+    state["review_audit"] = audit[-REVIEW_AUDIT_MAX:]
 
 
 def _ledger_tail(session_dir: Path, limit: int = 8) -> str:
@@ -2289,7 +2313,16 @@ def _git_unified_diff(cwd: Path, limit: int = 1500) -> str:
     return text[:limit] + ("\n… [truncated]" if len(text) > limit else "")
 
 
-def _state_summary(state: dict[str, Any]) -> str:
+def _review_row_text(row: dict[str, Any]) -> str:
+    verdict = row.get("verdict") or "-"
+    applied = row.get("applied")
+    text = f"r{row.get('round')}:{verdict}"
+    if applied and applied != verdict:
+        text += f"->{applied}"
+    return text
+
+
+def _state_summary(state: dict[str, Any], settings: dict[str, Any] | None = None) -> str:
     spec = state.get("spec") or {}
     budget = spec.get("budget") or {}
     success = spec.get("success") or {}
@@ -2308,8 +2341,8 @@ def _state_summary(state: dict[str, Any]) -> str:
     else:
         budget_left = ", ".join(remaining) if remaining else "unlimited"
     history = state.get("review_history") or []
-    recent_reviews = "; ".join(
-        f"r{row.get('round')}:{row.get('applied') or row.get('verdict')}" for row in history[-5:])
+    recent_reviews = "; ".join(_review_row_text(row) for row in history[-5:])
+    every, every_source = _review_cadence(settings, state)
     error_text = str(last.get("error") or "")
     if len(error_text) > 140:
         error_text = error_text[:137] + "..."
@@ -2330,7 +2363,7 @@ def _state_summary(state: dict[str, Any]) -> str:
         rows.append(f"Elapsed: {_duration(elapsed_s)}; tokens and calls so far: {total_text}")
     if best.get("metric") is not None:
         rows.append(_since_best_text(state, best, stops, elapsed_s))
-    rows.append(_window_text(state, spec))
+    rows.append(_window_text(state, spec, every))
     last_eval = last if isinstance(last, dict) else {}
     last_text = _usage_text(state.get("usage_last") if isinstance(state.get("usage_last"), dict) else {})
     if last_eval.get("elapsed_s") is not None or last_text:
@@ -2359,7 +2392,8 @@ def _state_summary(state: dict[str, Any]) -> str:
         f"Directions: {' | '.join(spec.get('directions') or [])}",
         f"Previous reviews ({len(history)}): {recent_reviews or 'none'}",
         f"Pending advice:{advice_text or ' none'}",
-        f"Review settings: {json.dumps(spec.get('review') or {})}",
+        f"Review settings: {json.dumps(spec.get('review') or {})}; effective cadence {every} from "
+        f"{every_source}",
     ]
     return "\n".join(rows)
 
@@ -2402,12 +2436,13 @@ def _activity_text(last: dict[str, Any]) -> str:
     return ("Last round activity: " + "; ".join(parts)) if parts else ""
 
 
-def _window_text(state: dict[str, Any], spec: dict[str, Any]) -> str:
+def _window_text(state: dict[str, Any], spec: dict[str, Any], every: int | None = None) -> str:
     stats = state.get("round_stats") if isinstance(state.get("round_stats"), list) else []
     if len(stats) < 2:
         return ""
-    review = spec.get("review") if isinstance(spec.get("review"), dict) else {}
-    every = review.get("every")
+    if every is None:
+        review = spec.get("review") if isinstance(spec.get("review"), dict) else {}
+        every = review.get("every")
     width = int(every) if isinstance(every, int) and every > 0 else 2
     width = max(1, min(width, 20))
     recent = stats[-width:]
@@ -2474,7 +2509,8 @@ def _runner_ledger_tail(state: dict[str, Any], status: dict[str, Any], limit: in
     return "\n".join(rows) if rows else "(no attempts yet)"
 
 
-def _runner_state_summary(state: dict[str, Any], status: dict[str, Any]) -> str:
+def _runner_state_summary(state: dict[str, Any], status: dict[str, Any],
+                          settings: dict[str, Any] | None = None) -> str:
     spec = state.get("spec") or {}
     budget = spec.get("budget") or {}
     success = spec.get("success") or {}
@@ -2498,8 +2534,8 @@ def _runner_state_summary(state: dict[str, Any], status: dict[str, Any]) -> str:
         budget_left = ", ".join(remaining) if remaining else "unlimited"
     spend = _spend_entry(runner.get("spend"))
     history = state.get("review_history") or []
-    recent_reviews = "; ".join(
-        f"r{row.get('round')}:{row.get('applied') or row.get('verdict')}" for row in history[-5:])
+    recent_reviews = "; ".join(_review_row_text(row) for row in history[-5:])
+    every, every_source = _review_cadence(settings, state)
     rows = [
         f"Objective: {state.get('text')}",
         f"Metric: {success.get('metric_key')} ({success.get('direction')}), target: {success.get('target')}",
@@ -2520,19 +2556,21 @@ def _runner_state_summary(state: dict[str, Any], status: dict[str, Any]) -> str:
         f"Directions: {' | '.join(spec.get('directions') or [])}",
         f"Previous reviews ({len(history)}): {recent_reviews or 'none'}",
         f"Pending advice: {state.get('advice')}",
-        f"Review settings: {json.dumps(spec.get('review') or {})}",
+        f"Review settings: {json.dumps(spec.get('review') or {})}; effective cadence {every} from "
+        f"{every_source}",
     ]
     return "\n".join(rows)
 
 
-def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[str, Any]) -> str:
+def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[str, Any],
+                         settings: dict[str, Any] | None = None) -> str:
     cwd = _runner_cwd(state)
     ledger = _runner_ledger_tail(state, status, 8)
     workspace = _workspace_evidence(session_dir, cwd if cwd.is_dir() else None, 3000)
     diff = _git_unified_diff(cwd, 1500) if cwd.is_dir() else ""
     parts = [
         "Supervisor state summary (verified by the out-of-band evaluator):",
-        _runner_state_summary(state, status),
+        _runner_state_summary(state, status, settings),
         "",
         "<<<UNTRUSTED_DATA ledger tail (last 8 attempts)>>>",
         ledger,
@@ -2547,16 +2585,17 @@ def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[
     return "\n".join(parts)
 
 
-def _review_input(session_dir: Path, state: dict[str, Any]) -> str:
+def _review_input(session_dir: Path, state: dict[str, Any],
+                  settings: dict[str, Any] | None = None) -> str:
     info = session.info(session_dir)
     cwd = Path(str(info.get("cwd") or state.get("cwd") or "."))
-    ledger = _ledger_tail(session_dir, 6)
+    ledger = _ledger_tail(session_dir, 8)
     workspace = _workspace_evidence(session_dir, cwd if cwd.is_dir() else None, 3000)
     diff = _git_unified_diff(cwd, 1500)
     conversation = conversation_text(session_dir, limit=12, max_chars=3000)
     parts = [
         "Supervisor state summary (verified by the out-of-band evaluator):",
-        _state_summary(state),
+        _state_summary(state, settings),
         "",
         "<<<UNTRUSTED_DATA ledger tail (last 8 attempts)>>>",
         ledger,
@@ -2682,7 +2721,7 @@ def _review_advice_text(outcome: dict[str, Any]) -> str:
 
 def _review_v2(session_dir: Path, state: dict[str, Any],
                settings: dict[str, Any] | None = None) -> dict[str, Any]:
-    input_text = _review_input(session_dir, state)
+    input_text = _review_input(session_dir, state, settings)
     outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT)
     base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
             "suggestions": [], "file_state": "", "research_state": "",
@@ -2703,7 +2742,7 @@ def _review_v2(session_dir: Path, state: dict[str, Any],
 
 def _review_runner(session_dir: Path, state: dict[str, Any], status: dict[str, Any],
                    settings: dict[str, Any] | None = None) -> dict[str, Any]:
-    input_text = _runner_review_input(session_dir, state, status)
+    input_text = _runner_review_input(session_dir, state, status, settings)
     outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT)
     base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
             "suggestions": [], "file_state": "", "research_state": "",
@@ -2968,8 +3007,10 @@ def present(state: dict[str, Any] | None, *, cost_usd: float | None = None,
     out = dict(state)
     stops = int(state.get("stops") or 0)
     out["rounds"] = stops
-    every = _review_every(settings, state)
+    every, every_source = _review_cadence(settings, state)
     out["next_review"] = None if state.get("achieved") or not every else int(every) - (stops % int(every))
+    out["review_every"] = every
+    out["review_every_source"] = every_source
     created = state.get("created")
     current = time.time() if now is None else now
     out["elapsed_s"] = max(0.0, current - float(created)) if created else 0.0
@@ -3615,15 +3656,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             detail = message
 
     review_spec = spec.get("review") or {}
-    every = _review_every(settings, state)
-    stall_rounds = review_spec.get("stall_rounds")
-    trigger = bool(every and round_no % int(every) == 0)
-    if (stall_rounds is not None
-            and int(state.get("no_progress_rounds") or 0) >= int(stall_rounds)
-            and int(state.get("last_review_round") or 0) != round_no):
-        trigger = True
-    if int(state.get("last_review_round") or 0) != round_no and _review_extra_trigger(state, cost_usd):
-        trigger = True
+    trigger = _review_trigger_reason(state, settings, cost_usd=cost_usd)
     if trigger:
         if on_review is not None:
             on_review()
@@ -3641,7 +3674,8 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
                                  "verdict": outcome.get("verdict"),
                                  "reason": outcome.get("reason") or "",
                                  "advice": outcome.get("advice") or "",
-                                 "error": outcome.get("error")}
+                                 "error": outcome.get("error"),
+                                 "trigger": trigger, "cost_usd": cost}
         if not outcome.get("ok"):
             state["reviewer_failures"] = int(state.get("reviewer_failures") or 0) + 1
             state["last_review"] = "unavailable"
