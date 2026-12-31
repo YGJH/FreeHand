@@ -1149,7 +1149,7 @@ def test_runner_reviewer_steer_writes_bounded_control_advice_and_continue(tmp_pa
         state = goal.status(d)
         assert state["active"] is True and state["reviews"] == 1
         assert state["last_review"] == "steer" and state["last_review_round"] == 1
-        assert state["advice"] == {"round": 1, "text": "use a vector"}
+        assert state["advice"]["round"] == 1 and state["advice"]["text"] == "use a vector"
         assert state["reviewer_cost_usd"] == pytest.approx(0.25)
         entry = state["review_history"][-1]
         assert entry["round"] == 1 and entry["verdict"] == "steer" and entry["applied"] == "continue"
@@ -1201,7 +1201,7 @@ def test_runner_reviewer_stalled_applies_no_progress_policy(
         assert control["reason"] == ctl_reason
         if action == "continue":
             assert state["active"] is True and "stall" in decision.get("detail", "").lower()
-            assert state["advice"] == {"round": 1, "text": "change approach"}
+            assert state["advice"]["round"] == 1 and state["advice"]["text"] == "change approach"
         elif action == "paused":
             assert state["active"] is False and state["paused_reason"] == paused_reason
         else:
@@ -1458,7 +1458,7 @@ def test_runner_reviewer_until_achieved_continues_needs_human_and_stalled(tmp_pa
         assert "continuing autonomously" in decision.get("detail", "")
         state = goal.status(d)
         assert state["active"] is True and state["last_review"] == "needs_human"
-        assert state["advice"] == {"round": 1, "text": "need an API key"}
+        assert state["advice"]["round"] == 1 and state["advice"]["text"] == "need an API key"
         assert state["review_history"][-1]["applied"] == "continue"
         control = _control(project)
         assert control["advice"] == ["[round 1] need an API key"]
@@ -1482,7 +1482,7 @@ def test_runner_reviewer_until_achieved_continues_needs_human_and_stalled(tmp_pa
         assert "stall" in decision.get("detail", "").lower()
         state = goal.status(d2)
         assert state["active"] is True and state["last_review"] == "stalled"
-        assert state["advice"] == {"round": 1, "text": "change approach"}
+        assert state["advice"]["round"] == 1 and state["advice"]["text"] == "change approach"
         assert state["review_history"][-1]["applied"] == "continue"
         control = _control(stalled_project)
         assert control["advice"] == ["[round 1] change approach"]

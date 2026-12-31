@@ -83,15 +83,14 @@ def test_continuation_warns_on_no_progress_and_duplicate_only_with_reviewer_advi
     assert "No-progress warning: 2 consecutive round(s) did not improve the verified metric." in stuck
     assert "Duplicate deliverable: the last artifact is structurally identical to attempt 000." in stuck
     assert "Reviewer advice:" not in stuck
+    assert "Do not repeat your previous reply or the same approach." in stuck
 
     state["advice"] = {"round": 2, "text": "Try a different method."}
     cont = goal.continuation(state)
     assert cont != goal.KEEP_GOING
     assert "No-progress warning: 2 consecutive round(s) did not improve the verified metric." in cont
     assert "Duplicate deliverable: the last artifact is structurally identical to attempt 000." in cont
-    assert "Do not repeat your previous reply or the same approach." in cont
-    assert "substantively different" in cont
-    assert "make a concrete change" in cont and "investigation step" in cont
+    assert "Do not repeat your previous reply or the same approach." not in cont
     assert "Reviewer advice: Try a different method." in cont
 
     state["stops"] = 3
@@ -160,7 +159,7 @@ def test_terminal_spec_goal_stuck_loop_steers_and_stops_at_max_rounds(isolated_h
         assert "Duplicate deliverable" in continuations[0]
         cont = continuations[-1]
         assert "No-progress warning:" in cont
-        assert "Do not repeat your previous reply" in cont
+        assert "Do not repeat your previous reply" not in cont
         assert "Duplicate deliverable: the last artifact is structurally identical to attempt 000." in cont
         assert "Reviewer advice: Read competition discussions and try a different algorithm." in cont
 

@@ -1175,7 +1175,8 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
     state["best"]["metric"] = 2.5
     state["last_eval"] = {"decision": "keep", "metric": 2.5, "delta": 1.5, "error": None}
     state["no_progress_rounds"] = 0
-    state["advice"] = {"round": 1, "text": "Vectorize the inner loop."}
+    state["advice"] = {"round": 1, "text": "Vectorize the inner loop.",
+                       "expires_after_round": 3}
     cont = goal.continuation(state)
     assert "Goal round 2" in cont and "Verified best: score=2.5 (max) (delta +1.5)" in cont
     assert "Last round: keep, metric 2.5, delta +1.5" in cont
@@ -1255,7 +1256,9 @@ def test_reviewer_v2_structured_verdicts_triggers_and_cost(isolated_home, tmp_pa
         assert "use a vector" in second["message"]
         state = goal.status(session_dir)
         assert state["reviews"] == 1 and state["last_review"] == "steer"
-        assert state["last_review_round"] == 2 and state["advice"] == {"round": 2, "text": "use a vector"}
+        assert state["last_review_round"] == 2
+        assert state["advice"]["round"] == 2 and state["advice"]["text"] == "use a vector"
+        assert state["advice"]["expires_after_round"] == 4
         assert state["reviewer_cost_usd"] == 0.25 and state["reviewer_failures"] == 0
         assert state["review_history"][0]["verdict"] == "steer"
         assert state["review_history"][0]["round"] == 2
@@ -1266,9 +1269,10 @@ def test_reviewer_v2_structured_verdicts_triggers_and_cost(isolated_home, tmp_pa
         assert "Supervisor state summary" in sent and "UNTRUSTED_DATA" in sent
         assert "artifact.txt" in sent or "Files:" in sent
 
-        # Round 3: no periodic review, and the old advice is not repeated.
+        # Round 3: no periodic review; the guidance is repeated as a short advisory reminder.
         third = goal.advance(session_dir)
         assert "Reviewer advice" not in third["message"]
+        assert "Reviewer guidance from round 2 (advisory): use a vector" in third["message"]
         assert len(reviewer.requests) == 1
 
         # Round 4: stalled under notify continues with a warning and stores advice.
@@ -1276,7 +1280,7 @@ def test_reviewer_v2_structured_verdicts_triggers_and_cost(isolated_home, tmp_pa
         assert fourth["action"] == "continue" and "stall" in fourth.get("detail", "").lower()
         state = goal.status(session_dir)
         assert state["last_review"] == "stalled"
-        assert state["advice"] == {"round": 4, "text": "change approach"}
+        assert state["advice"]["round"] == 4 and state["advice"]["text"] == "change approach"
         assert state["reviewer_cost_usd"] == 0.5
 
         # Round 6: needs_human pauses the goal.
@@ -1344,6 +1348,79 @@ def test_review_input_labels_the_eight_ledger_entries_it_sends(isolated_home, tm
     assert '"attempt":"002"' not in text
 
 
+def test_advice_delivery_is_bounded_and_expires_after_three_rounds(isolated_home):
+    advice = " ".join(["Act on the bottleneck."] * 200)
+    state = {
+        "version": 2, "text": "goal", "stops": 10, "created": 0.0,
+        "spec": {"success": {"metric_key": "score", "direction": "max", "target": 3},
+                 "budget": {}, "directions": ["Direction A"]},
+        "baseline": {"attempt": "000", "valid": True, "metric": 1.0},
+        "best": {"metric": 2.0, "round": 10},
+        "last_eval": {"decision": "keep", "metric": 2.0},
+        "advice": {"round": 10, "verdict": "steer", "text": advice,
+                   "reminder": "Act on the bottleneck.", "expires_after_round": 12},
+    }
+    full = goal.continuation(state)
+    assert "Reviewer advice: Act on the bottleneck." in full and full.count("Act on") <= 200
+    assert "[...]" in full.split("Reviewer advice:", 1)[1].split("\n", 1)[0]
+    state["stops"] = 11
+    reminder = goal.continuation(state)
+    assert "Reviewer guidance from round 10 (advisory): Act on the bottleneck." in reminder
+    state["stops"] = 12
+    assert "Reviewer guidance from round 10 (advisory):" in goal.continuation(state)
+    state["stops"] = 13
+    expired = goal.continuation(state)
+    assert "Reviewer advice" not in expired and "Reviewer guidance" not in expired
+
+
+def test_unavailable_review_keeps_unexpired_advice(isolated_home, tmp_path):
+    reviewer = FakeChat([
+        {"content": '{"verdict":"steer","reason":"slow","advice":"Use the cache."}'},
+        {"content": "not json"},
+    ])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, _, _, _ = _start(tmp_path, changes={
+            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None}})
+        assert goal.advance(session_dir)["action"] == "continue"
+        assert goal.status(session_dir)["advice"]["text"] == "Use the cache."
+        assert goal.advance(session_dir)["action"] == "continue"
+        state = goal.status(session_dir)
+        assert state["last_review"] == "unavailable"
+        assert state["advice"]["round"] == 1 and state["advice"]["text"] == "Use the cache."
+    finally:
+        reviewer.close()
+
+
+def test_reviewer_history_reports_latest_two_reviews_and_verified_delta(isolated_home, tmp_path):
+    session_dir, _, state, _ = _start(tmp_path, name="history")
+    state["review_history"] = [
+        {"round": 1, "verdict": "steer", "applied": "continue", "advice": "Old advice."},
+        {"round": 2, "verdict": "steer", "applied": "continue", "advice": "Second advice."},
+        {"round": 3, "verdict": "stalled", "applied": "continue", "advice": "Latest advice."},
+    ]
+    records = [
+        {"round": 1, "metric": 5.0}, {"round": 2, "metric": 4.0},
+        {"round": 3, "metric": 4.0}, {"round": 4, "metric": 3.5},
+    ]
+    text = goal._review_history_text(state, records)
+    assert "Old advice" not in text
+    assert "r2: verdict steer, applied continue" in text
+    assert "Second advice." in text
+    assert "verified metric 4 (r2) -> 3.5 (r4), delta -0.5" in text
+    assert "r3: verdict stalled" in text
+    assert "Latest advice." in text
+    ledger = goal._ledger_path(session_dir)
+    with ledger.open("w", encoding="utf-8") as f:
+        for row in records:
+            f.write(json.dumps({"attempt": f"{row['round']:03d}", "round": row["round"],
+                                "decision": "keep", "valid": True, "metric": row["metric"]}) + "\n")
+    sent = goal._review_input(session_dir, state, {})
+    assert "Recent reviews (latest two" in sent
+    assert "Latest advice." in sent and "verified metric 4 (r2) -> 3.5 (r4)" in sent
+
+
 def test_reviewer_every_three_steers_with_rich_state_even_on_continue(isolated_home, tmp_path):
     rich = {
         "verdict": "continue",
@@ -1376,7 +1453,7 @@ def test_reviewer_every_three_steers_with_rich_state_even_on_continue(isolated_h
                      "Ideas: Read competition discussions; Add embedding features",
                      "Research state: best 1.0 after 3 tries",
                      "File state: artifact.txt unchanged at 1.0",
-                     "Target not yet achieved; keep going with the reviewer's suggestion."):
+                     "Target not yet achieved; continue with the reviewer's guidance where the rules allow."):
             assert part in message
         next_decision = goal.advance(session_dir)
         assert "Reviewer advice" not in next_decision["message"]
@@ -2000,15 +2077,16 @@ def test_session_autonomy_until_achieved_reviewer_needs_human_and_stalled(isolat
         second = goal.advance(session_dir)
         assert second["action"] == "continue"
         assert "continuing autonomously" in second.get("detail", "")
-        assert "Reviewer advice: need an API key" in second["message"]
+        assert "Reviewer advice: ask for key" in second["message"]
         state = goal.status(session_dir)
         assert state["active"] is True and state["last_review"] == "needs_human"
-        assert state["advice"] == {"round": 2, "text": "need an API key"}
+        assert state["advice"]["round"] == 2 and state["advice"]["text"] == "ask for key"
         assert state["review_history"][-1]["applied"] == "continue"
         assert state["paused_reason"] is None
         third = goal.advance(session_dir)
         assert third["action"] == "continue"
         assert "Reviewer advice" not in third["message"]
+        assert "Reviewer guidance from round 2 (advisory): ask for key" in third["message"]
         assert len(reviewer.requests) == 1
     finally:
         reviewer.close()
@@ -2029,7 +2107,7 @@ def test_session_autonomy_until_achieved_reviewer_needs_human_and_stalled(isolat
         assert "stall" in result.get("detail", "").lower()
         state = goal.status(session_dir2)
         assert state["active"] is True and state["last_review"] == "stalled"
-        assert state["advice"] == {"round": 1, "text": "change approach"}
+        assert state["advice"]["round"] == 1 and state["advice"]["text"] == "change approach"
         assert state["review_history"][-1]["applied"] == "continue"
         assert state["paused_reason"] is None
     finally:
@@ -2268,7 +2346,7 @@ def test_spec_reviews_and_steers_every_round_by_default(isolated_home, tmp_path)
         assert len(reviewer.requests) == 1
         state = goal.status(session_dir)
         assert state["reviews"] == 1 and state["last_review_round"] == 2
-        assert state["advice"] == {"round": 2, "text": "Try approach A."}
+        assert state["advice"]["round"] == 2 and state["advice"]["text"] == "Try approach A."
     finally:
         reviewer.close()
 

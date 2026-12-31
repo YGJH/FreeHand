@@ -41,6 +41,9 @@ ARTIFACT_COPY_LIMIT = 20 * 1024 * 1024
 OUTPUT_TAIL = 2000
 REVIEW_HISTORY_MAX = 5
 REVIEW_AUDIT_MAX = 200
+REVIEW_ADVICE_LIMIT = 2400
+REVIEW_ADVICE_REMINDER_LIMIT = 500
+REVIEW_ADVICE_ROUNDS = 2
 DEFAULT_CONTROL = {"version": 1, "revision": 0, "pause": False, "stop": False, "reason": None, "advice": []}
 DEFAULT_RULE = "Do not talk to other competitors."
 DEFAULT_DIRECTIONS = [
@@ -1899,22 +1902,22 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
     state["last_review"] = verdict_value
     state["last_review_text"] = outcome.get("reason") or ""
     if verdict_value == "steer":
-        advice_text = _review_advice_text(outcome) or outcome.get("advice") or outcome.get("reason") or ""
-        state["advice"] = {"round": stops, "text": advice_text}
+        advice_text = _review_advice_text(outcome)
+        _set_advice(state, stops, verdict_value, advice_text)
         if advice_text:
             _append_control_advice(session_dir, state, stops, advice_text)
         entry["applied"] = "continue"
     elif verdict_value == "continue":
         advice_text = _review_advice_text(outcome)
         if advice_text:
-            state["advice"] = {"round": stops, "text": advice_text}
+            _set_advice(state, stops, verdict_value, advice_text)
             _append_control_advice(session_dir, state, stops, advice_text)
             entry["advice"] = advice_text
         entry["applied"] = "continue"
     elif verdict_value == "stalled":
-        advice_text = _review_advice_text(outcome) or outcome.get("advice") or outcome.get("reason") or ""
+        advice_text = _review_advice_text(outcome)
         if advice_text:
-            state["advice"] = {"round": stops, "text": advice_text}
+            _set_advice(state, stops, verdict_value, advice_text)
             _append_control_advice(session_dir, state, stops, advice_text)
         policy = ((spec.get("budget") or {}).get("on_no_progress") or "notify")
         if _until_achieved(state):
@@ -1939,9 +1942,9 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
     elif verdict_value == "needs_human":
         reason_text = outcome.get("reason") or "reviewer requested human input"
         if _until_achieved(state) and not _needs_human_pauses(state):
-            advice_text = outcome.get("reason") or outcome.get("advice") or ""
+            advice_text = _review_advice_text(outcome, reason_fallback=True)
             if advice_text:
-                state["advice"] = {"round": stops, "text": advice_text}
+                _set_advice(state, stops, verdict_value, advice_text)
                 _append_control_advice(session_dir, state, stops, advice_text)
             entry["applied"] = "continue"
             warning = f"Reviewer requested human input; continuing autonomously: {reason_text}."
@@ -2435,6 +2438,38 @@ def _review_row_text(row: dict[str, Any]) -> str:
     return text
 
 
+def _review_history_text(state: dict[str, Any], records: list[dict[str, Any]]) -> str:
+    """The latest two reviews with the verified metric movement that followed each one."""
+    rows = state.get("review_history") or []
+    lines: list[str] = []
+    for row in rows[-2:]:
+        r_round = int(row.get("round") or 0)
+        verdict = row.get("verdict") or "-"
+        applied = row.get("applied") or "-"
+        advice = _bounded_advice(str(row.get("advice") or ""), 300) or "(no advice)"
+        before: tuple[int, float] | None = None
+        after: tuple[int, float] | None = None
+        for record in records:
+            metric = record.get("metric")
+            if isinstance(metric, bool) or not isinstance(metric, (int, float)):
+                continue
+            rn = int(record.get("round") or 0)
+            if rn <= r_round:
+                before = (rn, float(metric))
+            elif rn > r_round:
+                after = (rn, float(metric))
+        if before and after:
+            movement = (f"verified metric {before[1]:g} (r{before[0]}) -> {after[1]:g} (r{after[0]}), "
+                        f"delta {after[1] - before[1]:+g}")
+        elif after:
+            movement = f"verified metric {after[1]:g} at r{after[0]} (no earlier metric)"
+        else:
+            movement = "no later verified evaluation"
+        lines.append(f"- r{r_round}: verdict {verdict}, applied {applied}; advice (delivered as advisory): "
+                     f"{advice}; {movement}")
+    return "\n".join(lines) if lines else "(no reviews yet)"
+
+
 def _state_summary(state: dict[str, Any], settings: dict[str, Any] | None = None) -> str:
     spec = state.get("spec") or {}
     budget = spec.get("budget") or {}
@@ -2502,7 +2537,8 @@ def _state_summary(state: dict[str, Any], settings: dict[str, Any] | None = None
     advice = state.get("advice")
     advice_text = ""
     if isinstance(advice, dict) and advice.get("text"):
-        advice_text = f" (round {advice.get('round')}) {str(advice['text'])[:400]}"
+        advice_text = (f" (round {advice.get('round')}, expires round "
+                       f"{advice.get('expires_after_round')}) {_bounded_advice(str(advice['text']), 500)}")
     rows += [
         f"Rules: {' | '.join(_spec_rules(spec))}",
         f"Directions: {' | '.join(spec.get('directions') or [])}",
@@ -2710,6 +2746,24 @@ def _runner_state_summary(state: dict[str, Any], status: dict[str, Any],
     return "\n".join(rows)
 
 
+def _runner_ledger_records(state: dict[str, Any], status: dict[str, Any]) -> list[dict[str, Any]]:
+    path = _runner_ledger_path(state, status)
+    out: list[dict[str, Any]] = []
+    try:
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                out.append(data)
+    except OSError:
+        pass
+    return out
+
+
 def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[str, Any],
                          settings: dict[str, Any] | None = None) -> str:
     cwd = _runner_cwd(state)
@@ -2719,6 +2773,9 @@ def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[
     parts = [
         "Supervisor state summary (verified by the out-of-band evaluator):",
         _runner_state_summary(state, status, settings),
+        "",
+        "Recent reviews (latest two, with verified movement since):",
+        _review_history_text(state, _runner_ledger_records(state, status)),
         "",
         "<<<UNTRUSTED_DATA ledger tail (last 8 attempts)>>>",
         ledger,
@@ -2744,6 +2801,9 @@ def _review_input(session_dir: Path, state: dict[str, Any],
     parts = [
         "Supervisor state summary (verified by the out-of-band evaluator):",
         _state_summary(state, settings),
+        "",
+        "Recent reviews (latest two, with verified movement since):",
+        _review_history_text(state, _ledger_records(session_dir)),
         "",
         "<<<UNTRUSTED_DATA ledger tail (last 8 attempts)>>>",
         ledger,
@@ -2846,25 +2906,57 @@ def _invoke_reviewer(session_dir: Path, input_text: str, *, settings: dict[str, 
             timer.cancel()
 
 
-def _review_advice_text(outcome: dict[str, Any]) -> str:
-    """Compose the reviewer's steering into one bounded line for the next agent prompt/control advice."""
+def _bounded_advice(text: str, limit: int) -> str:
+    """Join whitespace and cut at a sentence boundary with an explicit marker when too long."""
+    value = " ".join(str(text or "").split())
+    if len(value) <= limit:
+        return value
+    cut = value[:limit]
+    best = -1
+    for sep in (". ", "! ", "? ", "; ", ", "):
+        index = cut.rfind(sep)
+        if index > best and index >= int(limit * 0.5):
+            best = index + 1
+    if best > 0:
+        cut = cut[:best].rstrip()
+    elif " " in cut:
+        cut = cut.rsplit(" ", 1)[0].rstrip()
+    return cut + " [...]"
+
+
+def _set_advice(state: dict[str, Any], round_no: int, verdict: str | None, text: str) -> None:
+    full = _bounded_advice(text, REVIEW_ADVICE_LIMIT)
+    if not full:
+        return
+    state["advice"] = {
+        "round": int(round_no), "verdict": verdict, "text": full,
+        "reminder": _bounded_advice(full, REVIEW_ADVICE_REMINDER_LIMIT),
+        "expires_after_round": int(round_no) + REVIEW_ADVICE_ROUNDS,
+    }
+
+
+def _review_advice_text(outcome: dict[str, Any], *, reason_fallback: bool = False) -> str:
+    """Compose the reviewer's actionable steering for the next agent prompt/control advice."""
     parts: list[str] = []
     advice = str(outcome.get("advice") or "").strip()
     if advice:
         parts.append(advice)
-    opinion = str(outcome.get("opinion") or "").strip()
-    if opinion and opinion not in advice:
-        parts.append(f"Opinion: {opinion}")
     suggestions = outcome.get("suggestions")
     if isinstance(suggestions, list):
         items = [str(item).strip() for item in suggestions if str(item).strip()]
         if items:
             parts.append("Ideas: " + "; ".join(items))
+    opinion = str(outcome.get("opinion") or "").strip()
+    if opinion and opinion not in advice:
+        parts.append(f"Opinion: {opinion}")
     for key, label in (("research_state", "Research state"), ("file_state", "File state")):
         value = str(outcome.get(key) or "").strip()
         if value:
             parts.append(f"{label}: {value}")
-    return " | ".join(parts)[:1500]
+    text = " | ".join(parts)
+    if not text and reason_fallback:
+        text = str(outcome.get("reason") or "").strip()
+    return _bounded_advice(text, REVIEW_ADVICE_LIMIT)
 
 
 def _review_v2(session_dir: Path, state: dict[str, Any],
@@ -3000,9 +3092,19 @@ def continuation(state: dict[str, Any] | None) -> str:
         return KEEP_GOING
     stops = int(state.get("stops") or 0)
     advice = state.get("advice")
-    advice_text = ""
-    if isinstance(advice, dict) and advice.get("round") == stops and advice.get("text"):
-        advice_text = str(advice["text"])
+    advice_line = ""
+    if isinstance(advice, dict) and advice.get("text"):
+        advice_round = int(advice.get("round") or 0)
+        age = stops - advice_round
+        expires = advice.get("expires_after_round")
+        expired = isinstance(expires, int) and stops > expires
+        if age == 0:
+            advice_line = "Reviewer advice: " + _bounded_advice(str(advice["text"]), REVIEW_ADVICE_LIMIT)
+        elif age > 0 and not expired:
+            reminder = advice.get("reminder") or _bounded_advice(
+                str(advice["text"]), REVIEW_ADVICE_REMINDER_LIMIT)
+            advice_line = f"Reviewer guidance from round {advice_round} (advisory): {reminder}"
+    advice_text = advice_line
     spec = state.get("spec") or {}
     success = spec.get("success") or {}
     direction = str(success.get("direction") or "max")
@@ -3057,6 +3159,15 @@ def continuation(state: dict[str, Any] | None) -> str:
     action_line = (f"{action} according to the project rules; the evaluator runs after this round; "
                    "self-reported scores are ignored.")
     direction_text = "" if advice_text else directions[stops % len(directions)]
+    duplicate_of = last.get("duplicate_of") or ""
+    duplicate_line = (f"- Duplicate deliverable: the last artifact is structurally identical to "
+                      f"attempt {duplicate_of}." if duplicate_of else "")
+    no_progress_warning = (f"- No-progress warning: {no_progress} consecutive round(s) did not improve "
+                           f"the verified metric." if stuck else "")
+    stuck_line = ""
+    if stuck and not advice_line:
+        stuck_line = ("- Do not repeat your previous reply or the same approach. Try a substantively different "
+                      "method or new\n  evidence; make a concrete change or run a new investigation step.")
     min_delta = float(success.get("min_delta", 1e-9))
     accept_text = f"strict improvement of at least {min_delta:g} ({direction})"
     target = success.get("target")
@@ -3073,9 +3184,10 @@ def continuation(state: dict[str, Any] | None) -> str:
         "continuation", round=stops + 1, objective=objective, stops=stops,
         rules="; ".join(_spec_rules(spec)), best_text=best_text, last_text=last_text,
         accept_text=accept_text, target_text=target_text, baseline_text=baseline_text,
-        no_progress=no_progress, stuck=stuck, duplicate_of=last.get("duplicate_of") or "",
+        no_progress=no_progress, no_progress_warning=no_progress_warning,
+        duplicate_line=duplicate_line, stuck_line=stuck_line,
         budget_text=budget_text, direction=direction_text,
-        advice_text=advice_text, action_line=action_line,
+        advice_line=advice_line, action_line=action_line,
     )
     return "\n".join(line for line in rendered.splitlines() if line.strip())
 
@@ -3851,19 +3963,19 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
         state["last_review"] = verdict_value
         state["last_review_text"] = outcome.get("reason") or ""
         if verdict_value == "steer":
-            advice_text = _review_advice_text(outcome) or outcome.get("advice") or outcome.get("reason") or ""
-            state["advice"] = {"round": round_no, "text": advice_text}
+            advice_text = _review_advice_text(outcome, reason_fallback=True)
+            _set_advice(state, round_no, verdict_value, advice_text)
             entry["applied"] = "continue"
         elif verdict_value == "continue":
             advice_text = _review_advice_text(outcome)
             if advice_text:
-                state["advice"] = {"round": round_no, "text": advice_text}
+                _set_advice(state, round_no, verdict_value, advice_text)
                 entry["advice"] = advice_text
             entry["applied"] = "continue"
         elif verdict_value == "stalled":
-            advice_text = _review_advice_text(outcome) or outcome.get("advice") or outcome.get("reason") or ""
+            advice_text = _review_advice_text(outcome, reason_fallback=True)
             if advice_text:
-                state["advice"] = {"round": round_no, "text": advice_text}
+                _set_advice(state, round_no, verdict_value, advice_text)
             policy = ((spec.get("budget") or {}).get("on_no_progress") or "notify")
             if _until_achieved(state):
                 policy = "notify"
@@ -3890,8 +4002,8 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
         elif verdict_value == "needs_human":
             reason_text = outcome.get("reason") or "reviewer requested human input"
             if _until_achieved(state) and not _needs_human_pauses(state):
-                advice_text = outcome.get("reason") or outcome.get("advice") or reason_text
-                state["advice"] = {"round": round_no, "text": advice_text}
+                advice_text = _review_advice_text(outcome, reason_fallback=True)
+                _set_advice(state, round_no, verdict_value, advice_text)
                 entry["applied"] = "continue"
                 warning = f"Reviewer requested human input; continuing autonomously: {reason_text}."
                 detail = (detail + "\n" + warning).strip() if detail else warning
