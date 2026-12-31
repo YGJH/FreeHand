@@ -881,6 +881,21 @@ def test_prune_harness_notes_keeps_recent_status_and_progress():
     assert items == snapshot
 
 
+def test_compaction_resets_goal_prune_watermark(tmp_path):
+    a, _ = agent(tmp_path)
+    a.call_model = lambda: {"status": "completed", "output": [say("checkpoint")]}
+    a.meta["goal_prune"] = {"tokens": 500000, "at": 10}
+    assert a.compact_context()
+    assert "goal_prune" not in a.meta
+    rejected = tmp_path / "rejected"
+    rejected.mkdir()
+    a2, _ = agent(rejected)
+    a2.call_model = lambda: {"status": "completed", "output": [say("")]}
+    a2.meta["goal_prune"] = {"tokens": 500000, "at": 10}
+    assert not a2.compact_context()
+    assert a2.meta["goal_prune"] == {"tokens": 500000, "at": 10}
+
+
 def test_goal_prune_waits_for_context_growth_and_keeps_calibrated_estimate(tmp_path):
     a, _ = agent(tmp_path, provider=providers.RESPONSES)
     a.prompt = "Goal mode: follow the current goal.\n"

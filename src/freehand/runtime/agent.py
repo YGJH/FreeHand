@@ -1754,6 +1754,9 @@ class Agent:
         self.items = replacement
         self.request_ends = []
         self.meta.pop("compaction_usage", None)
+        # The old watermark described a transcript that no longer exists; kept, it blocks pruning until the new
+        # context grows past it.
+        self.meta.pop("goal_prune", None)
         self.context_est = _compaction.context_tokens(self)
         self.edited_pending = True
         self.save_transcript()
