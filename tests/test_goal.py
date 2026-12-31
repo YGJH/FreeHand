@@ -2338,6 +2338,41 @@ def test_poll_classification_separates_waiting_from_launching():
     assert not goal._is_poll_command("python3 -c 'import time; time.sleep(2)'")
 
 
+def test_round_activity_separates_mixed_wait_work_and_long_foreground_calls():
+    events = [
+        {"kind": "tool_call", "call_id": "a", "args": json.dumps(
+            {"command": "python3 write_notes.py; sleep 180; tail log"})},
+        {"kind": "tool_result", "call_id": "a", "duration_s": 180.0, "exit_code": 0},
+        {"kind": "tool_call", "call_id": "b", "args": json.dumps({"command": "python3 train.py"})},
+        {"kind": "tool_result", "call_id": "b", "duration_s": 50.0, "exit_code": 0},
+        {"kind": "tool_call", "call_id": "c", "args": json.dumps({"command": "sleep 30; tail log"})},
+        {"kind": "tool_result", "call_id": "c", "duration_s": 30.0, "exit_code": 0},
+        {"kind": "tool_call", "call_id": "d", "args": json.dumps({"command": "python3 fail.py"})},
+        {"kind": "tool_result", "call_id": "d", "duration_s": 2.0, "exit_code": 1},
+        {"kind": "tool_background", "call_id": "e", "job": 1, "command": "python3 slow.py"},
+    ]
+    activity = goal._round_activity(events, {})
+    assert activity["poll_calls"] == 1 and activity["poll_wait_s"] == 30.0
+    assert activity["mixed_calls"] == 1 and activity["mixed_wait_s"] == 180.0
+    assert activity["experiment_calls"] == 1 and activity["experiment_s"] == 50.0
+    assert activity["long_calls"] == 3 and activity["long_s"] == 260.0
+    assert activity["failed_tool_calls"] == 1 and activity["nonzero_exits"] == 1
+    assert activity["background_jobs"] == 1
+    assert activity["method"] == "python3 train.py"
+
+
+def test_round_activity_pairs_results_by_call_id_not_completion_order():
+    events = [
+        {"kind": "tool_call", "call_id": "a", "args": json.dumps({"command": "sleep 10; tail log"})},
+        {"kind": "tool_call", "call_id": "b", "args": json.dumps({"command": "python3 train.py"})},
+        {"kind": "tool_result", "call_id": "b", "duration_s": 50.0, "exit_code": 0},
+        {"kind": "tool_result", "call_id": "a", "duration_s": 10.0, "exit_code": 0},
+    ]
+    activity = goal._round_activity(events, {})
+    assert activity["poll_calls"] == 1 and activity["poll_wait_s"] == 10.0
+    assert activity["experiment_calls"] == 1 and activity["experiment_s"] == 50.0
+
+
 def test_round_activity_prefers_the_last_substantive_command_for_method():
     events = [
         {"kind": "tool_call", "args": json.dumps({"command": "python3 train.py", "description": "Train model"})},
@@ -2354,6 +2389,32 @@ def test_round_activity_prefers_the_last_substantive_command_for_method():
                                                             "description": "Wait for job"})},
                   {"kind": "tool_result", "duration_s": 10.0, "exit_code": 0}]
     assert goal._round_activity(only_polls, {})["method"] == "Wait for job"
+
+
+def test_boundary_metadata_and_activity_totals_are_recorded(isolated_home, tmp_path):
+    session_dir, project, _, _ = _start(tmp_path, artifact="5.0", name="boundarymeta",
+                                        changes={"review": {"every": None, "allow_achieved": False,
+                                                             "stall_rounds": None}})
+    goal.advance(session_dir)
+    state = goal.status(session_dir)
+    log = session_dir / "log"
+    log.mkdir(parents=True, exist_ok=True)
+    with open(log / "journal.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"kind": "goal_round_boundary", "reason": "seconds",
+                            "ts": state["last_round_at"] + 1, "seconds": 1863.4,
+                            "limit": 1800, "overrun": 63.4}) + "\n")
+        for i in range(1000):
+            f.write(json.dumps({"kind": "note", "ts": state["last_round_at"] + 2,
+                                "text": f"{i}:" + "x" * 80}) + "\n")
+    goal.advance(session_dir)
+    record = _records(session_dir)[-1]
+    assert record["decision"] == "discard" and record["checkpoint"] == "seconds"
+    assert record["boundary"]["reason"] == "seconds" and record["boundary"]["overrun"] == 63.4
+    state = goal.status(session_dir)
+    rounds = state["activity_totals"]["rounds"]
+    assert rounds >= 2 and state["activity_totals"]["poll_calls"] == 0
+    assert f"Activity totals: {rounds} rounds" in goal._state_summary(state)
+    assert "boundary seconds overrun 63.4s" in goal._activity_text(record)
 
 
 def test_identical_artifacts_share_one_stored_copy(isolated_home, tmp_path):

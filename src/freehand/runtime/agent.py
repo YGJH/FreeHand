@@ -1785,7 +1785,7 @@ class Agent:
     def out_path(self, k: int) -> Path:
         return self.out_dir / f"t{self.meta['turn']:03d}_c{k}.txt"
 
-    def tool_bash(self, args: dict[str, Any], k: int) -> str:
+    def tool_bash(self, args: dict[str, Any], k: int, call_id: str | None = None) -> str:
         gate = self.tools_gate
         while gate is not None and not gate.wait(0.2):   # no command before the snapshot it could be undone to
             self._check_cancel()
@@ -1831,7 +1831,8 @@ class Agent:
             try:
                 rc = self._wait_command(p, timeout, wait_deadline)
             except _BackgroundCommand:
-                bg_job = self._start_background(p, outfile, cmd, t1, wait_deadline, timeout, k)
+                bg_job = self._start_background(p, outfile, cmd, t1, wait_deadline, timeout, k,
+                                                call_id=call_id)
             except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
                 _osutil.kill_tree(p)
                 p.wait()
@@ -1858,10 +1859,11 @@ class Agent:
                 self.post_bash_hook(cmd, rc, dur)
             except Exception:  # noqa: BLE001
                 pass
-        return self._bash_result_text(outfile, cmd, rc, killed, dur, timeout)
+        return self._bash_result_text(outfile, cmd, rc, killed, dur, timeout, call_id=call_id)
 
     def _bash_result_text(self, outfile: Path, cmd: str, rc: int, killed: bool, dur: float, timeout: int,
-                          *, background: bool = False, job: int | None = None) -> str:
+                          *, background: bool = False, job: int | None = None,
+                          call_id: str | None = None) -> str:
         size = outfile.stat().st_size
         with open(outfile, "rb") as f:
             if size <= 4_000_000:
@@ -1876,7 +1878,7 @@ class Agent:
         self.meta["bash_calls"] += 1
         extra = {"background": True, "job": job} if background else {}
         self.journal("tool_result", tool="bash", exit_code=rc, killed=killed, duration_s=round(dur, 1),
-                     chars=len(text), output=str(outfile), **extra)
+                     chars=len(text), output=str(outfile), call_id=call_id, **extra)
         text = shorten_long_lines(text, output_limit(self.cfg, "tool_output_max_line_chars"))
         shown = truncate_middle(text, output_limit(self.cfg, "tool_output_max_chars"), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
@@ -1919,17 +1921,18 @@ class Agent:
                 continue
 
     def _start_background(self, p: subprocess.Popen, outfile: Path, cmd: str, t1: float,
-                          deadline: float, timeout: int, k: int) -> dict[str, Any]:
+                          deadline: float, timeout: int, k: int,
+                          call_id: str | None = None) -> dict[str, Any]:
         with self._bg_lock:
             self._bg_seq += 1
             job: dict[str, Any] = {
                 "id": self._bg_seq, "proc": p, "pid": p.pid, "command": cmd, "output": str(outfile),
                 "k": k, "t1": t1, "deadline": deadline, "timeout": timeout, "started": now(),
-                "rc": None, "killed": False, "dur": 0.0, "cancelled": False,
+                "rc": None, "killed": False, "dur": 0.0, "cancelled": False, "call_id": call_id,
             }
             self._jobs.append(job)
         self.journal("tool_background", tool="bash", job=job["id"], pid=p.pid, command=cmd,
-                     output=str(outfile), duration_s=round(now() - t1, 1))
+                     output=str(outfile), duration_s=round(now() - t1, 1), call_id=call_id)
         threading.Thread(target=self._monitor_background, args=(job,),
                          name=f"freehand-bg-{job['id']}", daemon=True).start()
         return job
@@ -1982,12 +1985,13 @@ class Agent:
             try:
                 text = self._bash_result_text(Path(job["output"]), job["command"], int(job["rc"] or 0),
                                               bool(job["killed"]), float(job["dur"]), int(job["timeout"]),
-                                              background=True, job=int(job["id"]))
+                                              background=True, job=int(job["id"]),
+                                              call_id=job.get("call_id"))
             except OSError as exc:
                 text = f"[harness] background job {job['id']} finished, but its output could not be read ({exc})"
                 self.journal("tool_result", tool="bash", exit_code=job["rc"], killed=job["killed"],
                              duration_s=round(job["dur"], 1), chars=0, output=job["output"], background=True,
-                             job=job["id"])
+                             job=job["id"], call_id=job.get("call_id"))
             if self.post_bash_hook:
                 try:
                     self.post_bash_hook(job["command"], int(job["rc"] or 0), float(job["dur"]))
@@ -2242,8 +2246,8 @@ class Agent:
         self.save_transcript()
         self.save_meta()
 
-    def _goal_round_boundary(self, start_calls: int, start: float) -> tuple[str, int, float] | None:
-        """The round boundary reason and counts once a goal round has run long enough, or None."""
+    def _goal_round_boundary(self, start_calls: int, start: float) -> tuple[str, int, float, float] | None:
+        """The round boundary reason, counts and limit once a goal round has run long enough, or None."""
         calls = int(self.meta.get("tool_calls") or 0) - start_calls
         elapsed = time.monotonic() - start
         limit_calls = self.cfg.get("goal_round_tool_calls")
@@ -2253,10 +2257,10 @@ class Agent:
         if limit_s is None:
             limit_s = DEFAULT_CONFIG["goal_round_seconds"]
         if (type(limit_calls) is int and limit_calls > 0 and calls >= limit_calls):
-            return "tool_calls", calls, round(elapsed, 1)
+            return "tool_calls", calls, round(elapsed, 1), float(limit_calls)
         if (isinstance(limit_s, (int, float)) and not isinstance(limit_s, bool)
               and limit_s > 0 and elapsed >= limit_s):
-            return "seconds", calls, round(elapsed, 1)
+            return "seconds", calls, round(elapsed, 1), float(limit_s)
         return None
 
     def run_turn(self, interactive: bool = False, goal_round: bool = False) -> tuple[str, str]:
@@ -2478,7 +2482,8 @@ class Agent:
                 else:
                     result = call.get("invalid") or invalid_arguments(name, args)
                 m["tool_calls"] += 1
-                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False))   # whole: replay and traces need it
+                self.journal("tool_call", tool=name, args=json.dumps(args, ensure_ascii=False),
+                             call_id=call.get("call_id"))   # whole: replay and traces need it
                 # output: where a bash command's output is being written, for a display to show it as it comes
                 self.observe("tool_start", name=name, args=args,
                              output=str(self.out_path(k)) if name == "bash" and result is None else None)
@@ -2487,10 +2492,11 @@ class Agent:
                     self._last_tool_bg = None
                     try:
                         if name == "bash":
-                            result = self.tool_bash(args, k)
+                            result = self.tool_bash(args, k, call.get("call_id"))
                         elif name == "request_user_input" and interactive and self.user_input is not None:
                             result = self.user_input(args, self._check_cancel)
-                            self.journal("tool_result", tool=name, result=result)
+                            self.journal("tool_result", tool=name, result=result,
+                                         call_id=call.get("call_id"))
                         else:
                             result = f"unknown tool {name}"
                     except Cancelled:
@@ -2545,8 +2551,11 @@ class Agent:
                     if self._budget_stop():
                         continue
                     self._check_cancel()
-                    reason, count, seconds = boundary
-                    self.journal("goal_round_boundary", reason=reason, tool_calls=count, seconds=seconds)
+                    reason, count, seconds, limit = boundary
+                    overrun = (round(max(0.0, seconds - limit), 1) if reason == "seconds"
+                               else float(max(0, count - int(limit))))
+                    self.journal("goal_round_boundary", reason=reason, tool_calls=count, seconds=seconds,
+                                 limit=limit, overrun=overrun)
                     return ("replied" if interactive else "done"), reply
 
 

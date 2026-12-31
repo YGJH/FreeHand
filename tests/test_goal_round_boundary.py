@@ -84,6 +84,7 @@ def test_goal_round_ends_at_the_tool_call_boundary(tmp_path):
         assert m["tool_calls"] == 2 and len(srv.requests) == 2
         boundary = [e for e in _journal(h) if e["kind"] == "goal_round_boundary"]
         assert boundary and boundary[-1]["reason"] == "tool_calls" and boundary[-1]["tool_calls"] == 2
+        assert boundary[-1]["limit"] == 2 and boundary[-1]["overrun"] == 0
         # The next round resumes the same session normally.
         assert agent.submit("continue", interactive=False, goal_round=True) == ("replied", "finished")
         assert len(srv.requests) == 3
@@ -106,6 +107,7 @@ def test_goal_round_ends_at_the_time_boundary(tmp_path):
         assert meta(h)["tool_calls"] == 1 and len(srv.requests) == 1
         boundary = [e for e in _journal(h) if e["kind"] == "goal_round_boundary"]
         assert boundary and boundary[-1]["reason"] == "seconds"
+        assert boundary[-1]["limit"] == 0.05 and boundary[-1]["overrun"] >= 0
     finally:
         srv.close()
 

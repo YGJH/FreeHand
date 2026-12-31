@@ -1025,14 +1025,18 @@ def _usage_text(usage: dict[str, Any]) -> str:
     return "; ".join(parts)
 
 
-def _boundary_reason(session_dir: Path, after: float | None) -> str:
+def _boundary_reason(session_dir: Path, after: float | None,
+                     state: dict[str, Any] | None = None) -> str:
     """The latest goal round boundary reason after *after*, or "" when the round ended on its own."""
     path = session_dir / "log" / "journal.jsonl"
     try:
+        size = path.stat().st_size
+        offset = state.get("last_journal_offset") if isinstance(state, dict) else None
         with open(path, "rb") as f:
-            f.seek(0, 2)
-            size = f.tell()
-            f.seek(max(0, size - 65536))
+            if isinstance(offset, int) and 0 <= offset <= size:
+                f.seek(offset)
+            else:
+                f.seek(max(0, size - 65536))
             tail = f.read().decode("utf-8", errors="replace")
     except OSError:
         return ""
@@ -1071,6 +1075,30 @@ def _is_poll_command(command: str) -> bool:
         if words[0] not in _POLL_WORDS:
             return False
     return True
+
+
+def _command_wait_seconds(command: str) -> float:
+    """Seconds a command explicitly sleeps before or between its work; heredoc bodies are ignored."""
+    text = command.split("<<", 1)[0] if "<<" in command else command
+    total = 0.0
+    for segment in re.split(r"[;\n]|&&|\|\|", text):
+        words = segment.strip().split()
+        if len(words) >= 2 and words[0] == "sleep":
+            try:
+                total += float(words[1])
+            except ValueError:
+                pass
+    return round(total, 1)
+
+
+def _command_kind(command: str) -> tuple[str, float]:
+    """(wait|mixed|work, requested sleep seconds) from the command text alone."""
+    if _is_poll_command(command):
+        return "wait", 0.0
+    wait_s = _command_wait_seconds(command)
+    if wait_s > 0:
+        return "mixed", wait_s
+    return "work", 0.0
 
 
 def _journal_new_events(session_dir: Path, state: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1153,16 +1181,32 @@ def _context_sizes(session_dir: Path) -> dict[str, int]:
 
 
 def _round_activity(events: list[dict[str, Any]], state: dict[str, Any]) -> dict[str, Any]:
-    activity: dict[str, Any] = {"poll_calls": 0, "poll_wait_s": 0.0, "experiment_calls": 0,
-                                "experiment_s": 0.0, "failed_tool_calls": 0, "repeated_tool_calls": 0}
+    activity: dict[str, Any] = {
+        "poll_calls": 0, "poll_wait_s": 0.0, "mixed_calls": 0, "mixed_wait_s": 0.0,
+        "experiment_calls": 0, "experiment_s": 0.0, "long_calls": 0, "long_s": 0.0,
+        "failed_tool_calls": 0, "timeout_calls": 0, "nonzero_exits": 0,
+        "background_jobs": 0, "background_results": 0, "background_s": 0.0,
+        "repeated_tool_calls": 0,
+    }
     pruned = {"tool_output": 0, "tool_args": 0, "reasoning": 0}
     pending: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
     recent = state.get("recent_commands") if isinstance(state.get("recent_commands"), list) else []
     seen = set(str(x) for x in recent[-200:])
     round_seen: set[str] = set()
     method = ""
     last_description = ""
     change = ""
+
+    def take(call_id: str | None) -> dict[str, Any]:
+        call: dict[str, Any] = {}
+        if call_id and call_id in by_id:
+            call = by_id.pop(call_id)
+            if call in pending:
+                pending.remove(call)
+            return call
+        return pending.pop(0) if pending else {}
+
     for event in events:
         kind = event.get("kind")
         if kind == "tool_call":
@@ -1175,30 +1219,66 @@ def _round_activity(events: list[dict[str, Any]], state: dict[str, Any]) -> dict
             args = args if isinstance(args, dict) else {}
             command = str(args.get("command") or "")
             description = str(args.get("description") or "")
+            command_kind, wait_s = _command_kind(command)
             if description:
                 last_description = description
-                if not _is_poll_command(command):
+                if command_kind == "work":
                     method = description
-            elif command and not method and not _is_poll_command(command):
+            elif command and not method and command_kind == "work":
                 method = command.strip().splitlines()[0][:100] if command.strip() else ""
             key = hashlib.sha1(" ".join(command.split()).encode("utf-8")).hexdigest()[:16]
             if key in seen or key in round_seen:
                 activity["repeated_tool_calls"] += 1
             round_seen.add(key)
-            pending.append({"command": command, "ts": event.get("ts")})
+            entry = {"command": command, "kind": command_kind, "wait_s": wait_s,
+                     "call_id": event.get("call_id"), "ts": event.get("ts")}
+            pending.append(entry)
+            if entry["call_id"]:
+                by_id[str(entry["call_id"])] = entry
+        elif kind == "tool_background":
+            activity["background_jobs"] += 1
+            call_id = event.get("call_id")
+            if call_id and str(call_id) in by_id:
+                call = by_id.pop(str(call_id))
+                if call in pending:
+                    pending.remove(call)
+            else:
+                command = str(event.get("command") or "")
+                for call in pending:
+                    if call["command"] == command:
+                        pending.remove(call)
+                        if call.get("call_id") in by_id:
+                            by_id.pop(str(call["call_id"]), None)
+                        break
         elif kind == "tool_result":
             duration = float(event.get("duration_s") or 0.0)
-            call = pending.pop(0) if pending else {}
+            if event.get("background"):
+                activity["background_results"] += 1
+                activity["background_s"] += duration
+                continue
+            call = take(event.get("call_id"))
             command = str(call.get("command") or "")
-            if _is_poll_command(command):
+            command_kind = str(call.get("kind") or _command_kind(command)[0])
+            if command_kind == "wait":
                 activity["poll_calls"] += 1
                 activity["poll_wait_s"] += duration
-            elif duration >= 30:
-                activity["experiment_calls"] += 1
-                activity["experiment_s"] += duration
+            elif command_kind == "mixed":
+                activity["mixed_calls"] += 1
+                activity["mixed_wait_s"] += float(call.get("wait_s") or 0.0)
+            else:
+                if duration >= 30:
+                    activity["experiment_calls"] += 1
+                    activity["experiment_s"] += duration
+            if duration >= 30:
+                activity["long_calls"] += 1
+                activity["long_s"] += duration
             code = event.get("exit_code")
             if event.get("killed") or (code not in (0, None)):
                 activity["failed_tool_calls"] += 1
+            if event.get("killed"):
+                activity["timeout_calls"] += 1
+            if code not in (0, None):
+                activity["nonzero_exits"] += 1
         elif kind == "assistant":
             text = " ".join(str(event.get("text") or "").split())
             if text:
@@ -1207,8 +1287,22 @@ def _round_activity(events: list[dict[str, Any]], state: dict[str, Any]) -> dict
             pruned["tool_output"] += int(event.get("chars_saved") or 0)
             pruned["tool_args"] += int(event.get("arguments_saved") or 0)
             pruned["reasoning"] += int(event.get("reasoning_saved") or 0)
-    activity["poll_wait_s"] = round(activity["poll_wait_s"], 1)
-    activity["experiment_s"] = round(activity["experiment_s"], 1)
+        elif kind == "goal_round_boundary":
+            boundary: dict[str, Any] = {}
+            for key in ("reason", "tool_calls", "seconds", "limit", "overrun"):
+                if event.get(key) is not None:
+                    boundary[key] = event[key]
+            if boundary.get("overrun") is None and isinstance(boundary.get("limit"), (int, float)):
+                if boundary.get("reason") == "seconds" and isinstance(boundary.get("seconds"), (int, float)):
+                    boundary["overrun"] = round(max(0.0, float(boundary["seconds"])
+                                                    - float(boundary["limit"])), 1)
+                elif boundary.get("reason") == "tool_calls":
+                    boundary["overrun"] = float(max(0, int(boundary.get("tool_calls") or 0)
+                                                    - int(boundary["limit"])))
+            if boundary:
+                activity["boundary"] = boundary
+    for key in ("poll_wait_s", "mixed_wait_s", "experiment_s", "long_s", "background_s"):
+        activity[key] = round(activity[key], 1)
     if method:
         activity["method"] = method[:120]
     elif last_description:
@@ -1219,7 +1313,6 @@ def _round_activity(events: list[dict[str, Any]], state: dict[str, Any]) -> dict
     kept = (recent + list(round_seen))[-200:]
     state["recent_commands"] = kept
     return activity
-
 
 def _evaluation_seconds(ev: dict[str, Any]) -> float:
     seconds = 0.0
@@ -1282,11 +1375,25 @@ def _stamp_round_usage(session_dir: Path, state: dict[str, Any], record: dict[st
         state["usage_last"] = delta
     events = _journal_new_events(session_dir, state)
     activity = _round_activity(events, state)
-    for key in ("poll_calls", "poll_wait_s", "experiment_calls", "experiment_s",
-                "failed_tool_calls", "repeated_tool_calls", "method", "change_summary"):
+    for key in ("poll_calls", "poll_wait_s", "mixed_calls", "mixed_wait_s", "experiment_calls",
+                "experiment_s", "long_calls", "long_s", "failed_tool_calls", "timeout_calls",
+                "nonzero_exits", "background_jobs", "background_results", "background_s",
+                "repeated_tool_calls", "method", "change_summary", "boundary"):
         if key in activity:
             record[key] = activity[key]
     record["pruned"] = activity["pruned"]
+    totals = state.get("activity_totals")
+    totals = dict(totals) if isinstance(totals, dict) else {}
+    for key in ("poll_calls", "poll_wait_s", "mixed_calls", "mixed_wait_s", "experiment_calls",
+                "experiment_s", "long_calls", "long_s", "failed_tool_calls", "timeout_calls",
+                "nonzero_exits", "background_jobs", "background_results", "background_s",
+                "repeated_tool_calls"):
+        value = activity.get(key) or 0
+        totals[key] = round(float(totals.get(key) or 0) + float(value), 1)
+    totals["rounds"] = int(totals.get("rounds") or 0) + 1
+    totals["elapsed_s"] = round(float(totals.get("elapsed_s") or 0)
+                                + float(record.get("elapsed_s") or 0), 1)
+    state["activity_totals"] = totals
     sizes = _context_sizes(session_dir)
     if sizes:
         record["context"] = sizes
@@ -1307,9 +1414,15 @@ def _stamp_round_usage(session_dir: Path, state: dict[str, Any], record: dict[st
     pruned_chars = record.get("pruned") if isinstance(record.get("pruned"), dict) else {}
     if pruned_chars:
         entry["pruned_chars"] = sum(int(value or 0) for value in pruned_chars.values())
-    for key in ("poll_wait_s", "failed_tool_calls"):
+    for key in ("poll_wait_s", "mixed_wait_s", "long_s", "failed_tool_calls", "timeout_calls",
+                "nonzero_exits", "background_jobs"):
         if key in record:
             entry[key] = record[key]
+    boundary = record.get("boundary") if isinstance(record.get("boundary"), dict) else {}
+    if boundary:
+        entry["boundary_reason"] = boundary.get("reason")
+        if boundary.get("overrun") is not None:
+            entry["boundary_overrun_s"] = boundary.get("overrun")
     state["round_stats"] = (stats + [entry])[-60:]
     state["last_round_at"] = at
 
@@ -2373,6 +2486,9 @@ def _state_summary(state: dict[str, Any], settings: dict[str, Any] | None = None
     activity = _activity_text(last_eval)
     if activity:
         rows.append(activity)
+    totals = state.get("activity_totals")
+    if isinstance(totals, dict) and totals:
+        rows.append(_activity_totals_text(totals))
     context = state.get("last_context") if isinstance(state.get("last_context"), dict) else {}
     if context:
         rows.append("Context retained (chars): " + ", ".join(
@@ -2422,18 +2538,50 @@ def _activity_text(last: dict[str, Any]) -> str:
     parts: list[str] = []
     if last.get("poll_calls") is not None or last.get("poll_wait_s") is not None:
         parts.append(f"polling {int(last.get('poll_calls') or 0)} calls/{float(last.get('poll_wait_s') or 0):.0f}s")
+    if last.get("mixed_calls"):
+        parts.append(f"wait/work {int(last.get('mixed_calls') or 0)} calls/"
+                     f"{float(last.get('mixed_wait_s') or 0):.0f}s sleep")
+    if last.get("long_calls"):
+        parts.append(f"long foreground {int(last.get('long_calls') or 0)} calls/"
+                     f"{float(last.get('long_s') or 0):.0f}s")
     if last.get("experiment_calls") is not None or last.get("experiment_s") is not None:
         parts.append(f"long experiments {int(last.get('experiment_calls') or 0)} calls/"
                      f"{float(last.get('experiment_s') or 0):.0f}s")
-    for key, label in (("failed_tool_calls", "failed tools"), ("repeated_tool_calls", "repeated commands")):
+    for key, label in (("failed_tool_calls", "failed tools"), ("timeout_calls", "timeouts"),
+                       ("nonzero_exits", "nonzero exits"), ("background_jobs", "background jobs"),
+                       ("repeated_tool_calls", "repeated commands")):
         if last.get(key):
             parts.append(f"{int(last[key])} {label}")
+    boundary = last.get("boundary") if isinstance(last.get("boundary"), dict) else {}
+    if boundary:
+        text = f"boundary {boundary.get('reason') or '-'}"
+        if boundary.get("overrun") is not None:
+            text += f" overrun {float(boundary['overrun']):g}s"
+        parts.append(text)
     if last.get("eval_s") is not None:
         parts.append(f"evaluator {float(last['eval_s']):.1f}s")
     pruned = last.get("pruned") if isinstance(last.get("pruned"), dict) else {}
     if any(pruned.values()):
         parts.append("pruned chars: " + ", ".join(f"{k}={int(v):,}" for k, v in pruned.items() if v))
     return ("Last round activity: " + "; ".join(parts)) if parts else ""
+
+
+def _activity_totals_text(totals: dict[str, Any]) -> str:
+    parts = [f"{int(totals.get('rounds') or 0)} rounds",
+             f"{float(totals.get('elapsed_s') or 0):.0f}s elapsed",
+             f"polling {int(totals.get('poll_calls') or 0)} calls/"
+             f"{float(totals.get('poll_wait_s') or 0):.0f}s"]
+    if totals.get("mixed_calls"):
+        parts.append(f"wait/work {int(totals.get('mixed_calls') or 0)} calls/"
+                     f"{float(totals.get('mixed_wait_s') or 0):.0f}s sleep")
+    if totals.get("long_calls"):
+        parts.append(f"long foreground {int(totals.get('long_calls') or 0)} calls/"
+                     f"{float(totals.get('long_s') or 0):.0f}s")
+    for key, label in (("timeout_calls", "timeouts"), ("nonzero_exits", "nonzero exits"),
+                       ("failed_tool_calls", "failed tools"), ("background_jobs", "background jobs")):
+        if totals.get(key):
+            parts.append(f"{int(totals[key])} {label}")
+    return "Activity totals: " + "; ".join(parts)
 
 
 def _window_text(state: dict[str, Any], spec: dict[str, Any], every: int | None = None) -> str:
@@ -3584,7 +3732,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
     if decision == "discard" and valid and ev.get("fingerprint"):
         previous = state.get("last_eval") or {}
         if previous.get("fingerprint") == ev.get("fingerprint"):
-            checkpoint = _boundary_reason(session_dir, state.get("last_round_at"))
+            checkpoint = _boundary_reason(session_dir, state.get("last_round_at"), state)
     if checkpoint:
         record["checkpoint"] = checkpoint
     _stamp_round_usage(session_dir, state, record)
