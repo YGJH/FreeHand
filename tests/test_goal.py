@@ -1337,6 +1337,7 @@ def test_review_audit_keeps_every_review_and_records_trigger_and_cost(isolated_h
         assert state["review_audit"][0]["trigger"] == "periodic"
         assert state["review_audit"][0]["verdict"] == "continue"
         assert state["review_audit"][0]["cost_usd"] == 0.01
+        assert goal.present(state)["last_review_trigger"] == "periodic"
     finally:
         reviewer.close()
 
@@ -1414,6 +1415,27 @@ def test_unavailable_review_keeps_unexpired_advice(isolated_home, tmp_path):
         assert state["advice"]["round"] == 1 and state["advice"]["text"] == "Use the cache."
     finally:
         reviewer.close()
+
+
+def test_continuation_shows_consecutive_stalled_reviews_without_forcing_stop(isolated_home):
+    state = {
+        "version": 2, "text": "goal", "stops": 6,
+        "spec": {"success": {"metric_key": "score", "direction": "max", "target": 3},
+                 "budget": {}},
+        "baseline": {"attempt": "000", "valid": True, "metric": 1.0},
+        "best": {"metric": 2.0, "round": 1},
+        "last_eval": {"decision": "discard", "metric": 2.0},
+        "review_history": [
+            {"round": 4, "verdict": "stalled", "applied": "continue", "advice": "A"},
+            {"round": 6, "verdict": "stalled", "applied": "continue", "advice": "B"},
+        ],
+    }
+    text = goal.continuation(state)
+    assert "- Reviewer verdict: stalled (2 consecutive review(s), latest round 6)." in text
+    state["review_history"] = [
+        {"round": 6, "verdict": "steer", "applied": "continue", "advice": "B"},
+    ]
+    assert "Reviewer verdict: stalled" not in goal.continuation(state)
 
 
 def test_reviewer_history_reports_latest_two_reviews_and_verified_delta(isolated_home, tmp_path):

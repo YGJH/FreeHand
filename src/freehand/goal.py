@@ -3201,11 +3201,22 @@ def continuation(state: dict[str, Any] | None) -> str:
                    "self-reported scores are ignored.")
     direction_text = "" if advice_text else directions[stops % len(directions)]
     receipt_text = _round_receipt(last)
+    history = state.get("review_history") or []
+    stall_count = 0
+    stall_round = None
+    for row in reversed(history):
+        if row.get("verdict") != "stalled":
+            break
+        stall_count += 1
+        if stall_round is None:
+            stall_round = row.get("round")
+    stall_line = (f"- Reviewer verdict: stalled ({stall_count} consecutive review(s), latest round "
+                  f"{stall_round})." if stall_count else "")
     duplicate_of = last.get("duplicate_of") or ""
     duplicate_line = (f"- Duplicate deliverable: the last artifact is structurally identical to "
                       f"attempt {duplicate_of}." if duplicate_of else "")
-    no_progress_warning = (f"- No-progress warning: {no_progress} consecutive round(s) did not improve "
-                           f"the verified metric." if stuck else "")
+    no_progress_line = (f"- No-progress warning: {no_progress} consecutive round(s) did not improve "
+                        f"the verified metric." if stuck else f"- No-progress rounds: {no_progress}")
     stuck_line = ""
     if stuck and not advice_line:
         stuck_line = ("- Do not repeat your previous reply or the same approach. Try a substantively different "
@@ -3226,8 +3237,9 @@ def continuation(state: dict[str, Any] | None) -> str:
         "continuation", round=stops + 1, objective=objective, stops=stops,
         rules="; ".join(_spec_rules(spec)), best_text=best_text, last_text=last_text,
         accept_text=accept_text, target_text=target_text, baseline_text=baseline_text,
-        no_progress=no_progress, no_progress_warning=no_progress_warning,
+        no_progress=no_progress, no_progress_line=no_progress_line,
         duplicate_line=duplicate_line, stuck_line=stuck_line, receipt_text=receipt_text,
+        stall_line=stall_line,
         budget_text=budget_text, direction=direction_text,
         advice_line=advice_line, action_line=action_line,
     )
@@ -3324,6 +3336,9 @@ def present(state: dict[str, Any] | None, *, cost_usd: float | None = None,
     out["next_review"] = None if state.get("achieved") or not every else int(every) - (stops % int(every))
     out["review_every"] = every
     out["review_every_source"] = every_source
+    audit = state.get("review_audit")
+    if isinstance(audit, list) and audit:
+        out["last_review_trigger"] = audit[-1].get("trigger")
     created = state.get("created")
     current = time.time() if now is None else now
     out["elapsed_s"] = max(0.0, current - float(created)) if created else 0.0
