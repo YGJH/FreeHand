@@ -399,3 +399,37 @@ def test_initial_message_shows_pending_contract_error(tmp_path):
     message = goal.initial_message("raise the score", state)
     assert message.startswith("Goal: raise the score\nContract pending: ")
     assert "no finite budget" in message
+
+
+def test_auto_adoption_round_verifies_and_min_delta_keep_is_not_tampering(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("3.0", encoding="utf-8")
+    _write_contract(project, objective="raise the score", target=10.0)
+    spec_path = project / "goal" / "spec.json"
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    spec["success"]["min_delta"] = 1.0
+    spec["budget"] = {}
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    session_dir = tmp_path / "session"
+    goal.start_auto(session_dir, "raise the score", cwd=project)
+    assert goal.status(session_dir)["mode"] == "setup"
+    spec["budget"] = {"max_rounds": 10}
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    adopted = goal.advance(session_dir)
+    assert "baseline" in adopted["detail"].lower()
+    assert goal.status(session_dir)["contract_adopted_round"] == 1
+    # A gain exactly equal to min_delta counts as keep and must verify without looking tampered.
+    (project / "artifact.txt").write_text("4.0", encoding="utf-8")
+    goal.advance(session_dir)
+    (project / "artifact.txt").write_text("6.0", encoding="utf-8")
+    goal.advance(session_dir)
+    report = goal.verify(session_dir)
+    assert report["ok"] is True, report.get("issues")
+    assert [row["attempt"] for row in _ledger(session_dir)] == ["000", "002", "003"]
+
+
+def test_attempt_sort_key_orders_numerically_past_999():
+    names = ["1000", "999", "101", "000"]
+    ordered = sorted((Path(name) for name in names), key=goal._attempt_sort_key)
+    assert [path.name for path in ordered] == ["000", "101", "999", "1000"]

@@ -2682,6 +2682,10 @@ def _state_summary(state: dict[str, Any], settings: dict[str, Any] | None = None
         elapsed = max(0.0, time.time() - float(state.get("created") or time.time()))
         left = max(0.0, float(budget["max_wall_clock_s"]) - elapsed)
         remaining.append(f"{_duration(left)} wall clock left")
+    # Cost is reported as remaining spend, like rounds and wall clock above.
+    spent = _spent(state, None) or 0.0
+    if budget.get("max_cost_usd") is not None:
+        remaining.append(f"${max(0.0, float(budget['max_cost_usd']) - spent):.2f} cost left")
     if _ignore_budgets(state):
         budget_left = "ignored by autonomy (user controls externally)"
     else:
@@ -5017,6 +5021,17 @@ def _poll_research(session_dir: Path, state: dict[str, Any], cwd: Path, round_no
         state.pop("research_notice", None)
 
 
+def _metric_improved(metric: Any, best_metric: Any, direction: str, min_delta: float) -> bool:
+    """Single improvement predicate shared by recording and offline verification."""
+    if metric is None or best_metric is None:
+        return False
+    delta = float(metric) - float(best_metric)
+    # min_delta is the minimum gain that counts: keep when the strict improvement is at least that much.
+    if direction == "max":
+        return delta > 0 and delta >= min_delta
+    return delta < 0 and -delta >= min_delta
+
+
 def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable[[], None] | None = None,
                 settings: dict[str, Any] | None = None, cost_usd: float | None = None,
                 grant: str | None = None) -> dict[str, Any]:
@@ -5072,6 +5087,9 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             _freeze_auto_contract(session_dir, state, cwd, loaded, baseline_ev=baseline_ev)
             state.pop("pending_spec", None)
             state["stops"] = int(state.get("stops") or 0) + 1
+            # Adoption completes a round continuation without writing a ledger attempt; remember the
+            # number so verify can tell an adoption gap from a lost attempt.
+            state["contract_adopted_round"] = int(state["stops"])
             state["lifecycle_notice"] = {
                 "round": int(state.get("stops") or 0),
                 "text": ("Contract frozen; only the reviewer can change it. Use "
@@ -5160,9 +5178,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
         else:
             best_metric = float(best["metric"])
             delta = metric - best_metric
-            # min_delta is the minimum gain that counts: keep when the strict improvement is at least that much.
-            improved = (delta > 0 and delta >= min_delta if direction == "max"
-                        else delta < 0 and -delta >= min_delta)
+            improved = _metric_improved(metric, best_metric, direction, min_delta)
         decision = "keep" if improved else "discard"
     record = _build_record(session_dir, state, cwd, round_no, decision, parent, ev)
     record["best_improved"] = improved
@@ -5561,6 +5577,11 @@ def _audit_duplicate_equal(left: Any, right: Any) -> bool:
     return str(left) == str(right)
 
 
+def _attempt_sort_key(path: Path) -> tuple[int, Any]:
+    name = path.name
+    return (0, int(name)) if name.isdigit() else (1, name)
+
+
 def verify(session_dir: Path) -> dict[str, Any]:
     """Audit a goal's state, ledger, records, artifacts, frozen files and gate offline."""
     session_dir = Path(session_dir)
@@ -5620,7 +5641,7 @@ def verify(session_dir: Path) -> dict[str, Any]:
     records: list[tuple[str, dict[str, Any]]] = []
     if attempts_dir.is_dir():
         try:
-            dirs = sorted((p for p in attempts_dir.iterdir() if p.is_dir()), key=lambda p: p.name)
+            dirs = sorted((p for p in attempts_dir.iterdir() if p.is_dir()), key=_attempt_sort_key)
         except OSError as exc:
             add_issue(f"cannot read attempts directory: {exc}")
             dirs = []
@@ -5653,6 +5674,8 @@ def verify(session_dir: Path) -> dict[str, Any]:
             row_ids.append(str(raw_id))
     record_ids = [rid for rid, _ in records]
 
+    adopted_round = _audit_int(state.get("contract_adopted_round"))
+
     def check_sequence(ids: list[str], label: str) -> None:
         if not ids:
             return
@@ -5662,8 +5685,18 @@ def verify(session_dir: Path) -> dict[str, Any]:
                 add_issue(f"{label} attempt ids are not numeric: {ids}")
                 return
             numbers.append(int(str(attempt_id)))
-        if numbers != list(range(len(numbers))):
-            add_issue(f"{label} attempt ids are not sequential from 000: {ids}")
+        if not numbers or numbers[0] != 0 or any(b <= a for a, b in zip(numbers, numbers[1:])):
+            add_issue(f"{label} attempt ids are not strictly increasing from 000: {ids}")
+            return
+        missing = sorted(set(range(numbers[-1] + 1)) - set(numbers))
+        allowed = {adopted_round} if adopted_round is not None and adopted_round > 0 else set()
+        if not allowed and state.get("mode") == "auto" and state.get("contract_frozen") \
+                and len(missing) == 1:
+            # Sessions adopted before contract_adopted_round existed have one adoption gap.
+            allowed = set(missing)
+        unexplained = [n for n in missing if n not in allowed]
+        if unexplained:
+            add_issue(f"{label} attempt ids have unexplained gaps: {ids}")
 
     check_sequence(record_ids, "records")
     check_sequence(row_ids, "ledger")
@@ -5734,10 +5767,7 @@ def verify(session_dir: Path) -> dict[str, Any]:
             if best_before is None:
                 expected_decision = "keep"
             else:
-                if direction == "max":
-                    beats = metric is not None and metric > best_before["metric"] + min_delta
-                else:
-                    beats = metric is not None and metric < best_before["metric"] - min_delta
+                beats = _metric_improved(metric, best_before["metric"], direction, min_delta)
                 expected_decision = "keep" if beats else "discard"
         if row.get("decision") != expected_decision:
             add_issue(f"decision mismatch at attempt {attempt}: expected {expected_decision}, "
@@ -5802,9 +5832,15 @@ def verify(session_dir: Path) -> dict[str, Any]:
         if state_stops_raw is not None:
             add_issue(f"state stops is not an integer: {state_stops_raw!r}")
         state_stops = 0
+    adopted_stops = 1 if adopted_round is not None and adopted_round > 0 else 0
+    if not adopted_stops and state.get("mode") == "auto" and state.get("contract_frozen"):
+        row_numbers = [int(str(r)) for r in row_ids if str(r).isdigit()]
+        gaps = sorted(set(range(row_numbers[-1] + 1)) - set(row_numbers)) if row_numbers else []
+        adopted_stops = 1 if len(gaps) == 1 and gaps[0] > 0 else 0
     if mode == "session":
-        if state_stops != non_baseline_count:
-            add_issue(f"stops mismatch: state {state_stops} != ledger rows {non_baseline_count}")
+        if state_stops != non_baseline_count + adopted_stops:
+            add_issue(f"stops mismatch: state {state_stops} != ledger rows "
+                      f"{non_baseline_count} + adoption stops {adopted_stops}")
     else:
         if state_stops > non_baseline_count:
             add_issue(f"stops mismatch: state stops {state_stops} exceeds ledger rows {non_baseline_count}")
