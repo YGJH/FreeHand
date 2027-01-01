@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from fakes import FakeResponses, call, load_runtime, make_session, meta, say
+from fakes import FakeResponses, call, load_runtime, make_session, meta, say, transcript
 from repl_driver import wait_until
 from freehand import goal, session, workbench
 
@@ -109,6 +109,60 @@ def test_goal_round_ends_at_the_time_boundary(tmp_path):
         boundary = [e for e in _journal(h) if e["kind"] == "goal_round_boundary"]
         assert boundary and boundary[-1]["reason"] == "seconds"
         assert boundary[-1]["limit"] == 0.05 and boundary[-1]["overrun"] >= 0
+    finally:
+        srv.close()
+
+
+def test_bash_timeout_is_capped_at_the_goal_round_deadline(tmp_path):
+    """One blocking bash call must not stretch a goal round past its seconds limit (a round overran by 536s)."""
+    srv = FakeResponses([
+        [call("bash", 1, command="sleep 20", timeout_s=60)],
+        [call("bash", 2, command="true")],
+        [say("finished")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url, goal_round_tool_calls=None, goal_round_seconds=2)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        t0 = time.monotonic()
+        assert agent.submit("go", interactive=False, goal_round=True) == ("replied", "")
+        assert time.monotonic() - t0 < 15
+        assert meta(h)["tool_calls"] == 1 and len(srv.requests) == 1
+        outs = [i["output"] for i in transcript(h) if i.get("type") == "function_call_output"]
+        assert "timeout_s 60 capped to" in outs[0] and "goal round ends in" in outs[0]
+        assert "[killed after" in outs[0]
+        boundary = [e for e in _journal(h) if e["kind"] == "goal_round_boundary"]
+        assert boundary and boundary[-1]["reason"] == "seconds" and boundary[-1]["overrun"] < 2
+    finally:
+        srv.close()
+
+
+def test_bash_timeout_is_not_capped_outside_a_goal_round(tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="sleep 3", timeout_s=1)], [say("ok")]])
+    try:
+        h = make_session(tmp_path, srv.url, goal_round_seconds=2)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        assert agent.submit("go", interactive=False) == ("replied", "ok")
+        outs = [i["output"] for i in transcript(h) if i.get("type") == "function_call_output"]
+        assert "[killed after 1s timeout]" in outs[0] and "capped" not in outs[0]
+    finally:
+        srv.close()
+
+
+def test_bash_timeout_reports_the_child_processes_it_ended(tmp_path):
+    """`nohup job & wait` in one call loses the job at the timeout; the result has to say so."""
+    srv = FakeResponses([[call("bash", 1, command="sleep 30 & sleep 30", timeout_s=1)], [say("ok")]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        assert agent.submit("go", interactive=False) == ("replied", "ok")
+        outs = [i["output"] for i in transcript(h) if i.get("type") == "function_call_output"]
+        assert "child process(es) this call started" in outs[0]
     finally:
         srv.close()
 

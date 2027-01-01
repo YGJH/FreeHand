@@ -1806,6 +1806,14 @@ class Agent:
             return f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; the command was not run"
         if timeout < 1 or timeout > 86400:
             return f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
+        requested = timeout
+        round_deadline = getattr(self, "_round_deadline", None)
+        if round_deadline is not None:
+            left = round_deadline - time.monotonic()
+            if left <= 0:
+                return "[harness] the goal round's time limit is reached; the command was not run"
+            if left < timeout:
+                timeout = max(1, int(left) + (1 if left % 1 else 0))
         cwd = self.cfg.get("workdir") or "/app"
         Path(cwd).mkdir(parents=True, exist_ok=True)
         outfile = self.out_path(k)
@@ -1835,6 +1843,7 @@ class Agent:
                 _osutil.kill_tree(p)
             wait_deadline = time.monotonic() + timeout
             killed = False
+            killed_children: list[int] = []
             bg_job: dict[str, Any] | None = None
             try:
                 rc = self._wait_command(p, timeout, wait_deadline)
@@ -1847,6 +1856,7 @@ class Agent:
                 raise
             except subprocess.TimeoutExpired:
                 killed = True
+                killed_children = _osutil.descendants(p.pid)
                 _osutil.kill_tree(p)
                 rc = p.wait()
             finally:
@@ -1867,11 +1877,16 @@ class Agent:
                 self.post_bash_hook(cmd, rc, dur)
             except Exception:  # noqa: BLE001
                 pass
-        return self._bash_result_text(outfile, cmd, rc, killed, dur, timeout, call_id=call_id)
+        text = self._bash_result_text(outfile, cmd, rc, killed, dur, timeout, call_id=call_id,
+                                      killed_children=len(killed_children))
+        if timeout < requested:
+            text += (f" [harness] timeout_s {requested} capped to {timeout}: the goal round ends in {timeout}s; "
+                     f"detach a longer job in a call that returns instead of waiting for it")
+        return text
 
     def _bash_result_text(self, outfile: Path, cmd: str, rc: int, killed: bool, dur: float, timeout: int,
                           *, background: bool = False, job: int | None = None,
-                          call_id: str | None = None) -> str:
+                          call_id: str | None = None, killed_children: int = 0) -> str:
         size = outfile.stat().st_size
         with open(outfile, "rb") as f:
             if size <= 4_000_000:
@@ -1890,6 +1905,10 @@ class Agent:
         text = shorten_long_lines(text, output_limit(self.cfg, "tool_output_max_line_chars"))
         shown = truncate_middle(text, output_limit(self.cfg, "tool_output_max_chars"), str(outfile))
         tail = f"[killed after {timeout}s timeout]" if killed else f"[exit {rc}, {dur:.1f}s]"
+        if killed and killed_children:
+            tail += (f" [it also ended {killed_children} child process(es) this call started: a job started with "
+                     f"`nohup ... &` in the same call dies with the timeout, so start it in a call that returns "
+                     f"and read its log later]")
         conflict = _timeout_conflict(cmd, timeout) if killed else None
         if conflict is not None:
             tail += (f" [the command sleeps or sets a shell timeout of {conflict}s, which meets or exceeds this "
@@ -2271,6 +2290,16 @@ class Agent:
             return "seconds", calls, round(elapsed, 1), float(limit_s)
         return None
 
+    def _round_deadline_at(self, start: float) -> float | None:
+        """When the goal round's seconds limit runs out (monotonic), or None if it has none. Bash calls a goal
+        round starts are bounded by this too, so one blocking command cannot stretch the round past its limit."""
+        limit_s = self.cfg.get("goal_round_seconds")
+        if limit_s is None:
+            limit_s = DEFAULT_CONFIG["goal_round_seconds"]
+        if isinstance(limit_s, (int, float)) and not isinstance(limit_s, bool) and limit_s > 0:
+            return start + float(limit_s)
+        return None
+
     def run_turn(self, interactive: bool = False, goal_round: bool = False) -> tuple[str, str]:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
@@ -2284,6 +2313,7 @@ class Agent:
         deadline = latest_deadline(self.items) if persistent and (not interactive or goal_round) else None
         round_calls = int(self.meta.get("tool_calls") or 0)
         round_t0 = time.monotonic()
+        self._round_deadline = self._round_deadline_at(round_t0) if goal_round else None
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0

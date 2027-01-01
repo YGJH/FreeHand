@@ -216,6 +216,11 @@ def _proc_children() -> dict[int, list[int]] | None:
     return children
 
 
+def descendants(pid: int) -> list[int]:
+    """Every live process below *pid* right now (empty when the process table cannot be read or there are none)."""
+    return _descendants(pid)
+
+
 def _descendants(pid: int) -> list[int]:
     table = _proc_children()
     if table is None:
