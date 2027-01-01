@@ -174,11 +174,11 @@ def _guard_replace(session_dir: Path, *, replace: bool = False,
 def _legacy_budget(raw: Any) -> dict[str, Any]:
     source = raw if isinstance(raw, dict) else {}
     budget: dict[str, Any] = {}
-    for key in ("max_rounds", "max_wall_clock_s", "max_cost_usd", "max_no_progress_rounds"):
+    for key in ("max_rounds", "max_wall_clock_s", "max_cost_usd"):
         value = source.get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
             continue
-        budget[key] = int(value) if key == "max_rounds" or key == "max_no_progress_rounds" else value
+        budget[key] = int(value) if key == "max_rounds" else value
     on_no_progress = source.get("on_no_progress")
     if on_no_progress in ("notify", "pause", "stop"):
         budget["on_no_progress"] = on_no_progress
