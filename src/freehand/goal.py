@@ -849,14 +849,12 @@ def _artifact_meta(abs_path: Path, rel: str | None, attempt_dir: Path, copy: boo
     return {"path": rel, "exists": True, "sha256": sha, "size": size, "copy": copy_rel}
 
 
-def _baseline_copy_present(session_dir: Path, ev: dict[str, Any]) -> bool:
+def _artifact_copy_rel(ev: dict[str, Any]) -> str | None:
     artifact = ev.get("artifact") if isinstance(ev, dict) else None
     if not isinstance(artifact, dict):
-        return False
+        return None
     copy_rel = artifact.get("copy")
-    if not isinstance(copy_rel, str) or not copy_rel.strip():
-        return True
-    return (_run_root(session_dir) / copy_rel).is_file()
+    return copy_rel.strip() if isinstance(copy_rel, str) and copy_rel.strip() else None
 
 
 def _evaluate(state: dict[str, Any], cwd: Path, attempt_dir: Path, *,
@@ -1664,14 +1662,31 @@ def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
         "last_eval": None, "no_progress_rounds": 0, "last_review_round": 0, "review_history": [], "review_audit": [],
         "reviewer_failures": 0, "advice": None, "final": None,
     }
+    probe_name: str | None = None
+    probe_tmp: Path | None = None
+    if baseline_ev is not None:
+        copy_rel = _artifact_copy_rel(baseline_ev)
+        if copy_rel:
+            candidate = _run_root(session_dir) / copy_rel
+            if candidate.is_file():
+                # The probe evaluated into auto-check/, which the reset removes; park the copy in
+                # .state so attempts/000 can keep it for the baseline record verify audits.
+                probe_tmp = session_dir / ".state" / f".goal-probe-{os.getpid()}.tmp"
+                shutil.copyfile(candidate, probe_tmp)
+                probe_name = candidate.name
+            else:
+                baseline_ev = None
     _reset_run_dir(session_dir)
     write(session_dir, state)
     attempt_no = "000"
     attempt_dir = _attempt_dir(session_dir, attempt_no)
-    if baseline_ev is not None and not _baseline_copy_present(session_dir, baseline_ev):
-        # The probe evaluated into auto-check/, which the reset just removed; re-run so the
-        # baseline record points at a stored copy verify can audit.
-        baseline_ev = None
+    if baseline_ev is not None and probe_tmp is not None and probe_name:
+        attempt_dir.mkdir(parents=True, exist_ok=True)
+        dest = attempt_dir / probe_name
+        os.replace(probe_tmp, dest)
+        baseline_ev["artifact"]["copy"] = dest.relative_to(_run_root(session_dir)).as_posix()
+    elif probe_tmp is not None:
+        probe_tmp.unlink(missing_ok=True)
     ev = baseline_ev if baseline_ev is not None else _evaluate(state, cwd, attempt_dir)
     decision = "baseline" if ev.get("valid") else "invalid"
     record = _build_record(session_dir, state, cwd, 0, decision, None, ev)
