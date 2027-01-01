@@ -8,6 +8,7 @@ workers and speaks the /goal runner status/control protocol. Standard library on
 """
 from __future__ import annotations
 
+from freehand.goal import _metric_improved
 from freehand.promptfiles import render_prompt
 import argparse
 import hashlib
@@ -2027,10 +2028,8 @@ class GoalRunner:
                 else:
                     best_metric = float(best_before["metric"])
                     delta = metric - best_metric
-                    if direction == "max":
-                        improved = metric > best_metric + min_delta
-                    else:
-                        improved = metric < best_metric - min_delta
+                    # Same threshold as goal recording/verify: a gain of exactly min_delta is a keep.
+                    improved = _metric_improved(metric, best_metric, direction, min_delta)
                 decision = "keep" if improved else "discard"
             else:
                 decision = "invalid"

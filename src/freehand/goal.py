@@ -2409,9 +2409,15 @@ def _spent(state: dict[str, Any], cost_usd: float | None) -> float | None:
     runner_cost = _runner_cost(state)
     child_cost = _children_cost(state)
     if cost_usd is None:
-        if state.get("mode") == "runner":
+        # Reviewer/status summaries have no live cost argument; fall back to the last snapshot.
+        usage = state.get("usage_total") or {}
+        if isinstance(usage, dict) and usage.get("cost_known", True) \
+                and isinstance(usage.get("cost_usd"), (int, float)):
+            cost_usd = float(usage["cost_usd"])
+        elif state.get("mode") == "runner":
             return runner_cost + reviewer_cost + child_cost
-        return None
+        else:
+            return None
     return (max(0.0, float(cost_usd) - float(state.get("cost_start") or 0.0))
             + reviewer_cost + runner_cost + child_cost)
 
@@ -2683,9 +2689,12 @@ def _state_summary(state: dict[str, Any], settings: dict[str, Any] | None = None
         left = max(0.0, float(budget["max_wall_clock_s"]) - elapsed)
         remaining.append(f"{_duration(left)} wall clock left")
     # Cost is reported as remaining spend, like rounds and wall clock above.
-    spent = _spent(state, None) or 0.0
+    spent = _spent(state, None)
     if budget.get("max_cost_usd") is not None:
-        remaining.append(f"${max(0.0, float(budget['max_cost_usd']) - spent):.2f} cost left")
+        if spent is None:
+            remaining.append("cost left unknown")
+        else:
+            remaining.append(f"${max(0.0, float(budget['max_cost_usd']) - spent):.2f} cost left")
     if _ignore_budgets(state):
         budget_left = "ignored by autonomy (user controls externally)"
     else:
@@ -3560,9 +3569,7 @@ def _ask_advice_round(state: dict[str, Any]) -> int:
 def _record_ask(session_dir: Path, state: dict[str, Any], outcome: dict[str, Any],
                 question: str, trigger: str) -> None:
     cost = float(outcome.get("cost_usd") or 0.0)
-    state["reviews"] = int(state.get("reviews") or 0) + 1
     state["last_review_at"] = time.time()
-    state["last_ask_round"] = int(state.get("stops") or 0)
     state["reviewer_cost_usd"] = round(float(state.get("reviewer_cost_usd") or 0.0) + cost, 6)
     state["reviewer_time_s"] = round(float(state.get("reviewer_time_s") or 0.0)
                                      + float(outcome.get("duration_s") or 0.0), 2)
@@ -3582,6 +3589,9 @@ def _record_ask(session_dir: Path, state: dict[str, Any], outcome: dict[str, Any
         entry["applied"] = "none"
         _append_history(state, entry)
         return
+    # A failed ask must not count as the first review or suppress a review due at this stop.
+    state["reviews"] = int(state.get("reviews") or 0) + 1
+    state["last_ask_round"] = int(state.get("stops") or 0)
     verdict_value = str(outcome.get("verdict") or "continue")
     state["last_review"] = verdict_value
     state["last_review_text"] = outcome.get("reason") or ""
@@ -4955,6 +4965,10 @@ def _auto_baseline(session_dir: Path, state: dict[str, Any], cwd: Path,
     usage = _session_usage(session_dir)
     if usage:
         state["usage_total"] = usage
+    try:
+        state["last_journal_offset"] = (session_dir / "log" / "journal.jsonl").stat().st_size
+    except OSError:
+        state["last_journal_offset"] = 0
     return {"ev": ev, "record": record}
 
 
@@ -5692,8 +5706,13 @@ def verify(session_dir: Path) -> dict[str, Any]:
         allowed = {adopted_round} if adopted_round is not None and adopted_round > 0 else set()
         if not allowed and state.get("mode") == "auto" and state.get("contract_frozen") \
                 and len(missing) == 1:
-            # Sessions adopted before contract_adopted_round existed have one adoption gap.
-            allowed = set(missing)
+            # Sessions adopted before contract_adopted_round existed have one adoption gap: the
+            # setup round consumed that round number, so it is missing from ledger rounds too.
+            gap = missing[0]
+            ledger_rounds = {_audit_int(row.get("round")) for row in rows}
+            stops_value = _audit_int(state.get("stops")) or 0
+            if gap > 0 and gap not in ledger_rounds and gap < numbers[-1] and gap <= stops_value:
+                allowed = {gap}
         unexplained = [n for n in missing if n not in allowed]
         if unexplained:
             add_issue(f"{label} attempt ids have unexplained gaps: {ids}")

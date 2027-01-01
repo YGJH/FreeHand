@@ -433,3 +433,36 @@ def test_attempt_sort_key_orders_numerically_past_999():
     names = ["1000", "999", "101", "000"]
     ordered = sorted((Path(name) for name in names), key=goal._attempt_sort_key)
     assert [path.name for path in ordered] == ["000", "101", "999", "1000"]
+
+
+def test_failed_ask_does_not_count_as_review_or_set_ask_round(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    _write_contract(project, objective="raise the score", target=5.0)
+    session_dir = tmp_path / "failed-ask"
+    goal.start_auto(session_dir, "raise the score", cwd=project)
+    goal.advance(session_dir)
+    goal.advance(session_dir)
+    monkeypatch.setattr(goal, "_review_v2",
+                        lambda *args, **kwargs: {"ok": False, "error": "reviewer down"})
+    result = goal.ask_reviewer(session_dir, "which direction?")
+    assert result["ok"] is False and "reviewer down" in result["error"]
+    state = goal.status(session_dir)
+    assert state["reviews"] == 0 and state.get("last_ask_round") is None
+    assert state["reviewer_failures"] == 1
+
+
+def test_state_summary_reports_remaining_cost_from_usage_snapshot(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    _write_contract(project, objective="raise the score", target=5.0, budget={"max_cost_usd": 5.0})
+    session_dir = tmp_path / "summary"
+    goal.start_auto(session_dir, "raise the score", cwd=project)
+    goal.advance(session_dir)
+    goal.advance(session_dir)
+    state = goal.read(session_dir)
+    state["usage_total"] = {"cost_usd": 1.25, "cost_known": True}
+    text = goal._state_summary(state, None, include_reviews=False)
+    assert "$3.75 cost left" in text
