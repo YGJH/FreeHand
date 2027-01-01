@@ -1558,7 +1558,7 @@ def _reset_run_dir(session_dir: Path) -> None:
 # ---- start / baseline ------------------------------------------------------------------------------------------
 
 def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
-               cost_usd: float = 0.0, replace: bool = False) -> dict[str, Any]:
+               cost_usd: float = 0.0, replace: bool = False, auto: bool = False) -> dict[str, Any]:
     cwd = Path(cwd).resolve()
     if not cwd.is_dir():
         raise GoalError(f"Working directory not found: {cwd}")
@@ -1580,7 +1580,8 @@ def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
     if spec.get("runner"):
         return _start_runner(session_dir, spec, spec_path, cwd, brief, frozen, now, cost_usd)
     state: dict[str, Any] = {
-        "version": 2, "text": spec["objective"], "spec": spec, "spec_hash": _spec_hash(spec),
+        "version": 2, **({"mode": "auto"} if auto else {}),
+        "text": spec["objective"], "spec": spec, "spec_hash": _spec_hash(spec),
         "spec_path": str(spec_path), "brief": brief, "frozen": frozen, "cwd": str(cwd),
         "active": True, "achieved": False, "created": now,
         "cost_start": float(cost_usd or 0.0), "reviewer_cost_usd": 0.0, "stops": 0, "reviews": 0,
@@ -1684,13 +1685,14 @@ def start_auto(session_dir: Path, text: str, *, cwd: Path, cost_usd: float = 0.0
     session_dir = Path(session_dir)
     if _reuse_auto_contract(session_dir, cwd, goal_hash):
         return start_spec(session_dir, AUTO_SPEC_PATH, cwd=cwd, cost_usd=cost_usd,
-                          replace=True)
+                          replace=True, auto=True)
     try:
         load_spec(AUTO_SPEC_PATH, cwd)
     except GoalError:
         pass
     else:
-        return start_spec(session_dir, AUTO_SPEC_PATH, cwd=cwd, cost_usd=cost_usd, replace=True)
+        return start_spec(session_dir, AUTO_SPEC_PATH, cwd=cwd, cost_usd=cost_usd, replace=True,
+                          auto=True)
     _reset_run_dir(session_dir)
     now = time.time()
     state: dict[str, Any] = {
