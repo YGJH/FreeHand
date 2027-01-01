@@ -363,3 +363,21 @@ def test_goal_final_continue_achieved_stopped_and_error(isolated_home, tmp_path,
     out = _json_lines(capsys.readouterr().out)[-1]
     assert out["status"] == "stopped" and out["goal"]["achieved"] is False
     assert goal.status(d3)["stopped_reason"] == "final_failed"
+
+
+def test_goal_ask_wraps_long_advice_so_tool_output_lines_stay_readable(isolated_home, tmp_path, capsys,
+                                                                     monkeypatch):
+    project, spec_path = _project(tmp_path)
+    d = session.create(project, interactive=False)
+    goal.start_spec(d, spec_path, cwd=project)
+    words = " ".join(f"word{i}" for i in range(120))
+    monkeypatch.setattr(goal, "ask_reviewer", lambda session_dir, question: {
+        "ok": True, "advice": words, "contract_changed": False})
+    assert cli.main(["goal", "ask", "what next?", d.name]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) > 1 and max(len(line) for line in lines) <= 100
+    assert " ".join(lines) == words
+    # JSON stays machine-readable and complete.
+    assert cli.main(["goal", "ask", "what next?", d.name, "--json"]) == 0
+    payload = _json_lines(capsys.readouterr().out)[-1]
+    assert payload["advice"] == words

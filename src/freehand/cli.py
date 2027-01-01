@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 from collections import Counter
 from pathlib import Path
@@ -860,6 +861,12 @@ def _goal_research_finding(item: dict[str, Any]) -> dict[str, Any]:
             "candidate": (item.get("candidate") or {}).get("path")}
 
 
+def _wrap_line(text: str, width: int) -> str:
+    """Wrap one paragraph onto continuation lines so long reviewer advice survives tool-output limits."""
+    return "\n".join(textwrap.wrap(text, width=width, break_long_words=False, break_on_hyphens=False)) \
+        if len(text) > width else text
+
+
 def _cmd_goal_research(d: Path, args: argparse.Namespace, as_json: bool) -> int:
     from freehand import goal, goal_research, session
 
@@ -1033,7 +1040,9 @@ def cmd_goal(args: argparse.Namespace) -> int:
         elif not result.get("ok"):
             print(str(result.get("error") or "Goal reviewer is unavailable."), file=sys.stderr)
         else:
-            print(str(result.get("advice") or ""))
+            # One long paragraph would be middle-shortened as a single bash output line (>500 chars).
+            advice = str(result.get("advice") or "")
+            print("\n".join(_wrap_line(part, 100) for part in advice.splitlines()) if advice else "")
             if result.get("contract_changed"):
                 print("Reviewer updated the contract.", file=sys.stderr)
         return 0 if result.get("ok") else 1
