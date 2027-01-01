@@ -901,8 +901,8 @@ def test_runner_reviewer_evidence_reads_runner_status_ledger_and_workspace(tmp_p
         assert "No-progress rounds: 1" in sent and "reserved $0.25" in sent
         assert "reviewer $0.00" in sent and "runner message here" in sent
         assert "last error here" in sent and "explore alpha" in sent
-        assert "worker-10" in sent and "fp10" in sent and "worker-3" in sent
-        assert "worker-2" not in sent and "SHOULD_NOT_APPEAR" not in sent
+        assert "worker-10" in sent and "fp10" in sent and "worker-7" in sent
+        assert "worker-6" not in sent and "SHOULD_NOT_APPEAR" not in sent
         assert "Files:" in sent and "artifact.txt" in sent
         assert "SECRET_SESSION_LEDGER" not in sent and "SECRET_TRANSCRIPT" not in sent
         state = goal.status(d)
@@ -1021,6 +1021,10 @@ def test_runner_reviewer_trigger_schedule_every_and_stall_rounds(tmp_path):
         _status(project3, rounds={"attempts_started": 2, "attempts_completed": 2, "attempts_failed": 0},
                 no_progress_rounds=2)
         assert goal.sync_runner(d3, cost_usd=0.0)["action"] == "continue"
+        assert len(reviewer3.requests) == 1
+        _status(project3, rounds={"attempts_started": 3, "attempts_completed": 3, "attempts_failed": 0},
+                no_progress_rounds=3)
+        assert goal.sync_runner(d3, cost_usd=0.0)["action"] == "continue"
         assert len(reviewer3.requests) == 2
     finally:
         reviewer3.close()
@@ -1114,9 +1118,8 @@ def test_runner_reviewer_every_three_continue_steers_control_with_rich_state(tmp
         assert state["last_review_round"] == 3
         text = state["advice"]["text"]
         for part in ("Try a stronger model family.", "Opinion: Current features may be too weak.",
-                     "Ideas: Read discussions; Add embedding features",
-                     "Research state: best 1.0 after 3 tries",
-                     "File state: artifact.txt unchanged at 1.0"):
+                     "Idea: Read discussions",
+                     "Idea: Add embedding features"):
             assert part in text
         control = _control(project)
         assert len(control["advice"]) == 1

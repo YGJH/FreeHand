@@ -1467,9 +1467,9 @@ def test_review_input_labels_the_eight_ledger_entries_it_sends(isolated_home, tm
         for n in range(1, 11):
             f.write(json.dumps({"attempt": f"{n:03d}", "round": n, "decision": "discard"}) + "\n")
     text = goal._review_input(session_dir, state, {})
-    assert "ledger tail (last 8 attempts)" in text
-    assert '"attempt":"003"' in text and '"attempt":"010"' in text
-    assert '"attempt":"002"' not in text
+    assert "ledger tail (last 4 attempts)" in text
+    assert '"attempt":"007"' in text and '"attempt":"010"' in text
+    assert '"attempt":"006"' not in text
 
 
 def test_advice_appears_only_on_the_review_round_and_is_bounded(isolated_home):
@@ -1580,10 +1580,12 @@ def test_reviewer_research_block_is_parsed_and_reaches_advice(isolated_home, tmp
         message = decision["message"]
         for part in ("Bottleneck: local search", "Direction: global circuit synthesis",
                      "Next experiment: exact 5-op rebuild", "Stop doing: more polling",
-                     "Confidence: medium", "Evidence: E1", "recommend", "search is limited"):
+                     "recommend", "search is limited"):
             assert part in message, part
         state = goal.status(session_dir)
         assert state["review_history"][-1]["research"]["bottleneck"] == "local search"
+        assert state["review_history"][-1]["research"]["confidence"] == "medium"
+        assert state["review_history"][-1]["research"]["evidence_ids"] == ["E1"]
     finally:
         reviewer.close()
 
@@ -1638,6 +1640,59 @@ def test_reviewer_receives_recent_context_and_main_agent_can_ask(isolated_home, 
         state = goal.status(session_dir)
         assert state["stops"] == 0 and state["reviews"] == 1
         assert state["review_audit"][-1]["trigger"] == "ask"
+    finally:
+        reviewer.close()
+
+
+def test_contract_pending_continuation_shows_validation_error(isolated_home, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    session_dir = tmp_path / "pending"
+    state = goal.start_auto(session_dir, "raise the score", cwd=project)
+    goal.write(session_dir, state)
+    goal.advance(session_dir)
+    state = goal.status(session_dir)
+    text = goal.continuation(state)
+    assert "Contract pending:" in text and "goal/spec.json" in text
+    assert text.endswith("keep going, don't give up.")
+
+
+def test_frozen_contract_restore_notice_appears_once(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    session_dir = tmp_path / "restore"
+    goal.start_auto(session_dir, "raise the score", cwd=project)
+    goal.advance(session_dir)
+    from test_goal_auto_setup import _write_contract
+    _write_contract(project, objective="raise the score", target=5.0)
+    goal.advance(session_dir)
+    state = goal.status(session_dir)
+    assert state["mode"] == "auto"
+    _write_contract(project, objective="raise the score", target=9.0, scale=2.0)
+    decision = goal.advance(session_dir)
+    assert "frozen" in decision["message"].lower() and "goal/evaluate.py" in decision["message"]
+    assert decision["message"].endswith("keep going, don't give up.")
+    state = goal.status(session_dir)
+    assert state["spec"]["success"]["target"] == 5.0
+    next_message = goal.continuation({**state, "stops": int(state.get("stops") or 0) + 1})
+    assert "cannot edit" not in next_message
+
+
+def test_repeated_ask_on_same_evidence_reuses_answer(isolated_home, tmp_path):
+    reviewer = FakeChat([{"content": json.dumps({
+        "verdict": "steer", "reason": "help", "advice": "Try method X."})}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, _, _, _ = _start(tmp_path, changes={
+            "review": {"every": None, "allow_achieved": False, "stall_rounds": None}})
+        first = goal.ask_reviewer(session_dir, "What next?")
+        second = goal.ask_reviewer(session_dir, "  What   next? ")
+        assert first["ok"] and second["ok"]
+        assert first["advice"] == second["advice"] == "Try method X."
+        assert second.get("cached") is True
+        assert len(reviewer.requests) == 1
     finally:
         reviewer.close()
 
@@ -1767,9 +1822,8 @@ def test_reviewer_every_three_steers_with_rich_state_even_on_continue(isolated_h
         message = third["message"]
         for part in ("Reviewer advice: Try a stronger model family.",
                      "Opinion: Current features may be too weak.",
-                     "Ideas: Read competition discussions; Add embedding features",
-                     "Research state: best 1.0 after 3 tries",
-                     "File state: artifact.txt unchanged at 1.0"):
+                     "Idea: Read competition discussions",
+                     "Idea: Add embedding features"):
             assert part in message
         next_decision = goal.advance(session_dir)
         assert "Reviewer advice" not in next_decision["message"]

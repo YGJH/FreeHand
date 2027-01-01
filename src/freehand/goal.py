@@ -1558,7 +1558,8 @@ def _reset_run_dir(session_dir: Path) -> None:
 # ---- start / baseline ------------------------------------------------------------------------------------------
 
 def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
-               cost_usd: float = 0.0, replace: bool = False, auto: bool = False) -> dict[str, Any]:
+               cost_usd: float = 0.0, replace: bool = False, auto: bool = False,
+               baseline_ev: dict[str, Any] | None = None) -> dict[str, Any]:
     cwd = Path(cwd).resolve()
     if not cwd.is_dir():
         raise GoalError(f"Working directory not found: {cwd}")
@@ -1593,7 +1594,7 @@ def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
     write(session_dir, state)
     attempt_no = "000"
     attempt_dir = _attempt_dir(session_dir, attempt_no)
-    ev = _evaluate(state, cwd, attempt_dir)
+    ev = baseline_ev if baseline_ev is not None else _evaluate(state, cwd, attempt_dir)
     decision = "baseline" if ev.get("valid") else "invalid"
     record = _build_record(session_dir, state, cwd, 0, decision, None, ev)
     record["best_improved"] = bool(ev.get("valid"))
@@ -1613,6 +1614,11 @@ def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
     if auto:
         state["contract_frozen"] = True
         state["contract_pending"] = False
+        state["lifecycle_notice"] = {
+            "round": 1,
+            "text": ("Contract frozen; only the reviewer can change it. Use "
+                     "`freehand goal ask \"...\"` for direction or contract changes."),
+        }
         _auto_write_manifest(state, cwd, spec)
         _snapshot_contract(session_dir, state, cwd, spec)
     write(session_dir, state)
@@ -1621,44 +1627,47 @@ def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
 
 # ---- automatic goal setup --------------------------------------------------------------------------------------
 
-def _reuse_auto_contract(session_dir: Path, cwd: Path, goal_hash: str) -> bool:
+def _reuse_auto_contract(session_dir: Path, cwd: Path,
+                         goal_hash: str) -> tuple[bool, dict[str, Any] | None]:
     frozen_path = cwd / AUTO_FROZEN_PATH
     try:
         manifest = json.loads(frozen_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return False, None
     if not isinstance(manifest, dict):
-        return False
+        return False, None
     if "version" in manifest and manifest.get("version") != 1:
-        return False
+        return False, None
     if manifest.get("goal_hash") != goal_hash:
-        return False
+        return False, None
     spec_path = cwd / AUTO_SPEC_PATH
     try:
         spec = load_spec(spec_path, cwd)
     except GoalError:
-        return False
+        return False, None
     if _spec_hash(spec) != manifest.get("spec_hash"):
-        return False
+        return False, None
     spec_frozen = spec["success"].get("frozen_files") or []
     frozen = manifest.get("frozen")
     if not spec_frozen or not isinstance(frozen, dict) or not frozen:
-        return False
+        return False, None
     if set(frozen.keys()) != set(spec_frozen):
-        return False
+        return False, None
     for rel, expected in frozen.items():
         if not isinstance(rel, str) or not isinstance(expected, str) or not expected:
-            return False
+            return False, None
         path = cwd / rel
         if not _inside(path, cwd) or not path.is_file():
-            return False
+            return False, None
         try:
             if _sha256_file(path) != expected:
-                return False
+                return False, None
         except OSError:
-            return False
+            return False, None
     ev = _evaluate({"spec": spec}, cwd, _run_root(session_dir) / "auto-check")
-    return bool(ev.get("valid")) and _finite_metric(ev.get("metric"))
+    if not (bool(ev.get("valid")) and _finite_metric(ev.get("metric"))):
+        return False, None
+    return True, ev
 
 
 def _existing_contract_block(state: dict[str, Any], cwd: Path) -> str:
@@ -1698,9 +1707,10 @@ def start_auto(session_dir: Path, text: str, *, cwd: Path, cost_usd: float = 0.0
         raise GoalError("Goal description must be non-empty.")
     goal_hash = _goal_hash(goal_text)
     session_dir = Path(session_dir)
-    if _reuse_auto_contract(session_dir, cwd, goal_hash):
+    reused, ev = _reuse_auto_contract(session_dir, cwd, goal_hash)
+    if reused:
         return start_spec(session_dir, AUTO_SPEC_PATH, cwd=cwd, cost_usd=cost_usd,
-                          replace=True, auto=True)
+                          replace=True, auto=True, baseline_ev=ev)
     try:
         load_spec(AUTO_SPEC_PATH, cwd)
     except GoalError:
@@ -1934,20 +1944,32 @@ def _review_extra_trigger(state: dict[str, Any], cost_usd: float | None) -> bool
     return False
 
 
+def _review_evidence_key(state: dict[str, Any]) -> str:
+    last = state.get("last_eval") or {}
+    payload = "|".join(str(x) for x in (
+        state.get("spec_hash"), int(state.get("stops") or 0), last.get("fingerprint"),
+        last.get("metric"), last.get("decision"), state.get("no_progress_rounds"),
+        state.get("contract_updated_by_reviewer"), state.get("last_contract_restore"),
+    ))
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+
+
 def _review_trigger_reason(state: dict[str, Any], settings: dict[str, Any] | None = None,
                            *, cost_usd: float | None = None) -> str | None:
     """Why a review is due at the current stop: periodic, stall or time_or_cost, else None."""
     review_spec = (state.get("spec") or {}).get("review") or {}
     stops = int(state.get("stops") or 0)
-    if int(state.get("last_review_round") or 0) == stops:
+    last_round = int(state.get("last_review_round") or 0)
+    if last_round == stops or int(state.get("last_ask_round") or 0) == stops:
         return None
     every = _review_every(settings, state)
     if every and stops >= 1 and stops % int(every) == 0:
         return "periodic"
     stall_rounds = review_spec.get("stall_rounds")
-    if stall_rounds is not None and int(state.get("no_progress_rounds") or 0) >= int(stall_rounds):
+    if (stall_rounds is not None and int(state.get("no_progress_rounds") or 0) >= int(stall_rounds)
+            and (not last_round or stops - last_round >= 2)):
         return "stall"
-    if _review_extra_trigger(state, cost_usd):
+    if _review_extra_trigger(state, cost_usd) and (not last_round or stops - last_round >= 1):
         return "time_or_cost"
     return None
 
@@ -2579,7 +2601,8 @@ def _review_history_text(state: dict[str, Any], records: list[dict[str, Any]]) -
     return "\n".join(lines) if lines else "(no reviews yet)"
 
 
-def _state_summary(state: dict[str, Any], settings: dict[str, Any] | None = None) -> str:
+def _state_summary(state: dict[str, Any], settings: dict[str, Any] | None = None, *,
+                   include_reviews: bool = True) -> str:
     spec = state.get("spec") or {}
     budget = spec.get("budget") or {}
     success = spec.get("success") or {}
@@ -2648,14 +2671,19 @@ def _state_summary(state: dict[str, Any], settings: dict[str, Any] | None = None
     if isinstance(advice, dict) and advice.get("text"):
         advice_text = (f" (round {advice.get('round')}, expires round "
                        f"{advice.get('expires_after_round')}) {_bounded_advice(str(advice['text']), 500)}")
-    rows += [
-        f"Rules: {' | '.join(_spec_rules(spec))}",
-        f"Directions: {' | '.join(spec.get('directions') or [])}",
-        f"Previous reviews ({len(history)}): {recent_reviews or 'none'}",
-        f"Pending advice:{advice_text or ' none'}",
-        f"Review settings: {json.dumps(spec.get('review') or {})}; effective cadence {every} from "
-        f"{every_source}",
-    ]
+    if include_reviews:
+        rows += [
+            f"Rules: {' | '.join(_spec_rules(spec))}",
+            f"Directions: {' | '.join(spec.get('directions') or [])}",
+            f"Previous reviews ({len(history)}): {recent_reviews or 'none'}",
+            f"Pending advice:{advice_text or ' none'}",
+            f"Review settings: {json.dumps(spec.get('review') or {})}; effective cadence {every} from "
+            f"{every_source}",
+        ]
+    else:
+        rows += [f"Review settings: effective cadence {every} from {every_source}"]
+        if advice_text:
+            rows.append(f"Pending advice:{advice_text}")
     return "\n".join(rows)
 
 
@@ -2803,7 +2831,8 @@ def _runner_ledger_tail(state: dict[str, Any], status: dict[str, Any], limit: in
 
 
 def _runner_state_summary(state: dict[str, Any], status: dict[str, Any],
-                          settings: dict[str, Any] | None = None) -> str:
+                          settings: dict[str, Any] | None = None, *,
+                          include_reviews: bool = True) -> str:
     spec = state.get("spec") or {}
     budget = spec.get("budget") or {}
     success = spec.get("success") or {}
@@ -2845,13 +2874,18 @@ def _runner_state_summary(state: dict[str, Any], status: dict[str, Any],
         f"phase: {runner.get('phase') or status.get('phase')}",
         f"Runner message: {runner.get('message') or status.get('message') or ''}",
         f"Runner last error: {runner.get('last_error') or status.get('last_error') or ''}",
-        f"Rules: {' | '.join(_spec_rules(spec))}",
-        f"Directions: {' | '.join(spec.get('directions') or [])}",
-        f"Previous reviews ({len(history)}): {recent_reviews or 'none'}",
-        f"Pending advice: {state.get('advice')}",
-        f"Review settings: {json.dumps(spec.get('review') or {})}; effective cadence {every} from "
-        f"{every_source}",
     ]
+    if include_reviews:
+        rows += [
+            f"Rules: {' | '.join(_spec_rules(spec))}",
+            f"Directions: {' | '.join(spec.get('directions') or [])}",
+            f"Previous reviews ({len(history)}): {recent_reviews or 'none'}",
+            f"Pending advice: {state.get('advice')}",
+            f"Review settings: {json.dumps(spec.get('review') or {})}; effective cadence {every} from "
+            f"{every_source}",
+        ]
+    else:
+        rows.append(f"Review settings: effective cadence {every} from {every_source}")
     return "\n".join(rows)
 
 
@@ -2963,17 +2997,18 @@ def _recent_context(session_dir: Path, max_chars: int = 7000, limit: int = 80) -
 def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[str, Any],
                          settings: dict[str, Any] | None = None) -> str:
     cwd = _runner_cwd(state)
-    ledger = _runner_ledger_tail(state, status, 8)
-    workspace = _workspace_evidence(session_dir, cwd if cwd.is_dir() else None, 3000)
-    diff = _git_unified_diff(cwd, 1500) if cwd.is_dir() else ""
+    ledger = _runner_ledger_tail(state, status, 4)
+    workspace = _workspace_evidence(session_dir, cwd if cwd.is_dir() else None, 2000,
+                                    include_commands=False)
+    diff = _git_unified_diff(cwd, 1000) if cwd.is_dir() else ""
     parts = [
         "Supervisor state summary (verified by the out-of-band evaluator):",
-        _runner_state_summary(state, status, settings),
+        _runner_state_summary(state, status, settings, include_reviews=False),
         "",
         "Recent reviews (latest two, with verified movement since):",
         _review_history_text(state, _runner_ledger_records(state, status)),
         "",
-        "<<<UNTRUSTED_DATA ledger tail (last 8 attempts)>>>",
+        "<<<UNTRUSTED_DATA ledger tail (last 4 attempts)>>>",
         ledger,
         "",
         "<<<UNTRUSTED_DATA workspace evidence>>>",
@@ -2981,10 +3016,10 @@ def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[
     ]
     if diff:
         parts += ["", "<<<UNTRUSTED_DATA git diff>>>", diff]
-    evidence = _evidence_packet(cwd, state)
+    recent = _recent_context(session_dir, max_chars=6000)
+    evidence = _evidence_packet(cwd, state, avoid=recent)
     if evidence:
         parts += ["", "<<<UNTRUSTED_DATA project evidence>>>", evidence]
-    recent = _recent_context(session_dir)
     if recent:
         parts += ["", "<<<UNTRUSTED_DATA recent context>>>", recent]
     parts += ["", "<<<UNTRUSTED_DATA runner transcript>>>", "(runner mode has no session conversation)",
@@ -3025,7 +3060,8 @@ def _evidence_excerpt(cwd: Path, rel: str, section: str | None, tail_chars: int 
     return text[:max_chars], "truncated" if truncated else None
 
 
-def _evidence_packet(cwd: Path, state: dict[str, Any], max_total: int = 3000) -> str:
+def _evidence_packet(cwd: Path, state: dict[str, Any], max_total: int = 3000,
+                     avoid: str = "") -> str:
     """Bounded, provenance-tagged project excerpts requested by spec review.evidence."""
     spec = state.get("spec") or {}
     entries = (spec.get("review") or {}).get("evidence")
@@ -3039,6 +3075,8 @@ def _evidence_packet(cwd: Path, state: dict[str, Any], max_total: int = 3000) ->
         rel = str(entry.get("path"))
         text, problem = _evidence_excerpt(cwd, rel, entry.get("section"), entry.get("tail_chars"),
                                           max_chars=min(1500, max_total - used))
+        if text and avoid and " ".join(text[:200].split())[:160] in avoid:
+            continue
         try:
             import hashlib as _hashlib
             path = (cwd / rel).resolve()
@@ -3060,26 +3098,39 @@ def _review_input(session_dir: Path, state: dict[str, Any],
                   settings: dict[str, Any] | None = None, question: str | None = None) -> str:
     info = session.info(session_dir)
     cwd = Path(str(info.get("cwd") or state.get("cwd") or "."))
-    ledger = _ledger_tail(session_dir, 8)
-    workspace = _workspace_evidence(session_dir, cwd if cwd.is_dir() else None, 3000)
-    diff = _git_unified_diff(cwd, 1500)
-    conversation = conversation_text(session_dir, limit=12, max_chars=3000)
-    recent = _recent_context(session_dir)
+    ledger = _ledger_tail(session_dir, 4)
+    recent = _recent_context(session_dir, max_chars=6000)
     parts = [
         "Supervisor state summary (verified by the out-of-band evaluator):",
-        _state_summary(state, settings),
+        _state_summary(state, settings, include_reviews=False),
         "",
         "Recent reviews (latest two, with verified movement since):",
         _review_history_text(state, _ledger_records(session_dir)),
     ]
     if question:
         parts += ["", "Main agent question:", question[:3000]]
+        parts += [
+            "",
+            "<<<UNTRUSTED_DATA Recent context (newest last)>>>",
+            recent or "(no recent events)",
+            "",
+            "<<<UNTRUSTED_DATA ledger tail (last 4 attempts)>>>",
+            ledger,
+        ]
+        evidence = _evidence_packet(cwd, state, avoid=recent)
+        if evidence:
+            parts += ["", "<<<UNTRUSTED_DATA project evidence>>>", evidence]
+        parts += ["", "<<<END_UNTRUSTED_DATA>>>"]
+        return "\n".join(parts)
+    workspace = _workspace_evidence(session_dir, cwd if cwd.is_dir() else None, 2000,
+                                    include_commands=False)
+    diff = _git_unified_diff(cwd, 1000)
     parts += [
         "",
         "<<<UNTRUSTED_DATA Recent context (newest last)>>>",
         recent or "(no recent events)",
         "",
-        "<<<UNTRUSTED_DATA ledger tail (last 8 attempts)>>>",
+        "<<<UNTRUSTED_DATA ledger tail (last 4 attempts)>>>",
         ledger,
         "",
         "<<<UNTRUSTED_DATA workspace evidence>>>",
@@ -3087,12 +3138,14 @@ def _review_input(session_dir: Path, state: dict[str, Any],
     ]
     if diff:
         parts += ["", "<<<UNTRUSTED_DATA git diff>>>", diff]
-    evidence = _evidence_packet(cwd, state)
+    evidence = _evidence_packet(cwd, state, avoid=recent)
     if evidence:
         parts += ["", "<<<UNTRUSTED_DATA project evidence>>>", evidence]
-    parts += ["", "<<<UNTRUSTED_DATA conversation tail>>>", conversation, "<<<END_UNTRUSTED_DATA>>>"]
+    if not recent:
+        conversation = conversation_text(session_dir, limit=12, max_chars=3000)
+        parts += ["", "<<<UNTRUSTED_DATA conversation tail>>>", conversation]
+    parts += ["", "<<<END_UNTRUSTED_DATA>>>"]
     return "\n".join(parts)
-
 
 def _parse_review_json(text: str) -> dict[str, str]:
     raw = (text or "").strip()
@@ -3301,42 +3354,55 @@ def _apply_advice(state: dict[str, Any], round_no: int, verdict: str | None, tex
 
 
 def _review_advice_text(outcome: dict[str, Any], *, reason_fallback: bool = False) -> str:
-    """Compose the reviewer's actionable steering for the next agent prompt/control advice."""
-    parts: list[str] = []
+    """Compose one concise actionable instruction; keep structured fields for audit, not repetition."""
     advice = str(outcome.get("advice") or "").strip()
-    if advice:
-        parts.append(advice)
+    reason = str(outcome.get("reason") or "").strip()
+
+    def unique(text: str, base: str, limit: int = 240) -> str:
+        value = " ".join(str(text or "").split())[:limit]
+        return "" if not value or value.lower() in base.lower() else value
+
+    parts: list[str] = []
+    base = advice or (reason if reason_fallback else "")
+    if not base:
+        research = outcome.get("research") if isinstance(outcome.get("research"), dict) else {}
+        base = (str(research.get("direction") or research.get("next_experiment") or
+                    research.get("bottleneck") or "")).strip()
+    if base:
+        parts.append(base)
+    combined = " ".join(parts)
     suggestions = outcome.get("suggestions")
     if isinstance(suggestions, list):
-        items = [str(item).strip() for item in suggestions if str(item).strip()]
-        if items:
-            parts.append("Ideas: " + "; ".join(items))
-    opinion = str(outcome.get("opinion") or "").strip()
-    if opinion and opinion not in advice:
-        parts.append(f"Opinion: {opinion}")
-    for key, label in (("research_state", "Research state"), ("file_state", "File state")):
-        value = str(outcome.get(key) or "").strip()
+        for item in suggestions:
+            value = unique(item, combined)
+            if value:
+                parts.append("Idea: " + value)
+                combined += " " + value
+    research = outcome.get("research") if isinstance(outcome.get("research"), dict) else {}
+    for key, label in (("direction", "Direction"), ("next_experiment", "Next experiment"),
+                       ("bottleneck", "Bottleneck")):
+        value = unique(research.get(key), combined)
         if value:
             parts.append(f"{label}: {value}")
-    research = outcome.get("research") if isinstance(outcome.get("research"), dict) else {}
-    if research:
-        for key, label in (("bottleneck", "Bottleneck"), ("direction", "Direction"),
-                           ("next_experiment", "Next experiment"), ("confidence", "Confidence")):
-            value = str(research.get(key) or "").strip()
-            if value:
-                parts.append(f"{label}: {value}")
-        if research.get("stop_doing"):
-            parts.append("Stop doing: " + "; ".join(str(x) for x in research["stop_doing"]))
-        if research.get("evidence_ids"):
-            parts.append("Evidence: " + ", ".join(str(x) for x in research["evidence_ids"]))
-        if research.get("recommend_replan"):
-            parts.append("Reviewer recommends replanning")
-        if research.get("search_limited"):
-            parts.append("Reviewer thinks the current search is limited")
-    text = " | ".join(parts)
-    if not text and reason_fallback:
-        text = str(outcome.get("reason") or "").strip()
-    return _bounded_advice(text, REVIEW_ADVICE_LIMIT)
+            combined += " " + value
+    stop = research.get("stop_doing")
+    if isinstance(stop, list):
+        items = [unique(x, combined) for x in stop]
+        items = [x for x in items if x]
+        if items:
+            text = "Stop doing: " + "; ".join(items)
+            parts.append(text)
+            combined += " " + text
+    opinion = unique(outcome.get("opinion"), combined)
+    if opinion:
+        parts.append("Opinion: " + opinion)
+    if research.get("search_limited") and "search is limited" not in combined.lower():
+        parts.append("Reviewer thinks the current search is limited")
+    if research.get("recommend_replan") and "replan" not in combined.lower():
+        parts.append("Reviewer recommends replanning")
+    if not parts and reason_fallback and reason:
+        parts.append(reason)
+    return _bounded_advice(" | ".join(parts), REVIEW_ADVICE_LIMIT)
 
 
 def _review_v2(session_dir: Path, state: dict[str, Any],
@@ -3401,6 +3467,7 @@ def _record_ask(session_dir: Path, state: dict[str, Any], outcome: dict[str, Any
     cost = float(outcome.get("cost_usd") or 0.0)
     state["reviews"] = int(state.get("reviews") or 0) + 1
     state["last_review_at"] = time.time()
+    state["last_ask_round"] = int(state.get("stops") or 0)
     state["reviewer_cost_usd"] = round(float(state.get("reviewer_cost_usd") or 0.0) + cost, 6)
     state["reviewer_time_s"] = round(float(state.get("reviewer_time_s") or 0.0)
                                      + float(outcome.get("duration_s") or 0.0), 2)
@@ -3438,10 +3505,18 @@ def ask_reviewer(session_dir: Path, question: str,
     state = read(session_dir)
     if not state or not state.get("text"):
         return {"ok": False, "error": "No goal is set."}
-    question = str(question or "").strip()
+    question = " ".join(str(question or "").split())
     if not question:
         return {"ok": False, "error": "Question must be non-empty."}
-    if state.get("version") == 2 and isinstance(state.get("spec"), dict):
+    key = _review_evidence_key(state)
+    last_ask = state.get("last_ask") if isinstance(state.get("last_ask"), dict) else {}
+    if last_ask.get("question") == question and last_ask.get("key") == key:
+        return {"ok": True, "advice": last_ask.get("advice") or "",
+                "research": last_ask.get("research") or {},
+                "contract_changed": bool(last_ask.get("contract_changed")),
+                "contract_note": last_ask.get("contract_note") or "",
+                "verdict": last_ask.get("verdict"), "cached": True}
+    if state.get("version") == 2:
         outcome = _review_v2(session_dir, state, settings, question=question)
         cwd = Path(str(state.get("cwd") or "."))
         changed, note = _apply_outcome_contract(session_dir, state, cwd, outcome)
@@ -3452,10 +3527,15 @@ def ask_reviewer(session_dir: Path, question: str,
                                            settings, question=question)
         changed, note = False, ""
     _record_ask(session_dir, state, outcome, question, "ask")
-    write(session_dir, state)
     if not outcome.get("ok"):
+        write(session_dir, state)
         return {"ok": False, "error": str(outcome.get("error") or "Goal reviewer is unavailable.")}
     advice = _review_advice_text(outcome, reason_fallback=True)
+    state["last_ask"] = {"question": question, "key": key, "advice": advice,
+                         "research": outcome.get("research") or {},
+                         "contract_changed": bool(changed), "contract_note": note,
+                         "verdict": outcome.get("verdict")}
+    write(session_dir, state)
     return {"ok": True, "advice": advice, "research": outcome.get("research") or {},
             "contract_changed": bool(changed), "contract_note": note,
             "verdict": outcome.get("verdict")}
@@ -3628,6 +3708,19 @@ def _legacy_continuation(state: dict[str, Any] | None) -> str:
     return f"{KEEP_GOING}\n{line}" if line else KEEP_GOING
 
 
+def _lifecycle_line(state: dict[str, Any]) -> str:
+    stops = int(state.get("stops") or 0)
+    notice = state.get("lifecycle_notice")
+    if isinstance(notice, dict) and int(notice.get("round") or 0) == stops and notice.get("text"):
+        return _bounded_advice(str(notice["text"]), 500)
+    if state.get("mode") in ("auto", "setup") and state.get("contract_pending"):
+        error = " ".join(str(state.get("last_error") or "no valid goal/spec.json yet").split())
+        if len(error) > 240:
+            error = error[:237] + "..."
+        return f"Contract pending: {error} Create or fix goal/spec.json."
+    return ""
+
+
 def continuation(state: dict[str, Any] | None) -> str:
     if not state or state.get("version") != 2:
         return _legacy_continuation(state)
@@ -3638,9 +3731,10 @@ def continuation(state: dict[str, Any] | None) -> str:
     target = success.get("target")
     target_text = f"{metric_key} {direction} {target}" if target is not None else "not set"
     advice_line = _advice_line(state, reminders=False)
+    lifecycle_line = _lifecycle_line(state)
     rendered = render_prompt(
         "continuation", target_text=target_text, advice_line=advice_line,
-        keep_going=KEEP_GOING,
+        lifecycle_line=lifecycle_line, keep_going=KEEP_GOING,
     )
     return "\n".join(line for line in rendered.splitlines() if line.strip())
 
@@ -3994,7 +4088,8 @@ def _recent_commands(session_dir: Path, limit: int = 5, max_chars: int = 4000) -
         return ""
 
 
-def _workspace_evidence(session_dir: Path, cwd: Path | None, max_chars: int) -> str:
+def _workspace_evidence(session_dir: Path, cwd: Path | None, max_chars: int, *,
+                        include_commands: bool = True) -> str:
     sections: list[str] = []
     if cwd is not None:
         sections.append(f"Working directory: {cwd}")
@@ -4002,7 +4097,7 @@ def _workspace_evidence(session_dir: Path, cwd: Path | None, max_chars: int) -> 
         git = _git_evidence(cwd)
         if git:
             sections.append(git)
-    commands = _recent_commands(session_dir)
+    commands = _recent_commands(session_dir) if include_commands else ""
     if commands:
         sections.append("Recent commands (last 8):\n" + commands)
     text = "\n\n".join(sections) or "(no workspace evidence)"
@@ -4318,15 +4413,50 @@ def _contract_root(session_dir: Path) -> Path:
     return _run_root(session_dir) / "contract"
 
 
+def _contract_files(spec: dict[str, Any], cwd: Path) -> list[str]:
+    files: list[str] = list(spec["success"].get("frozen_files") or [])
+    commands = [spec["success"].get("evaluate"), spec["success"].get("validator")]
+    for command in commands:
+        if not isinstance(command, str) or not command:
+            continue
+        try:
+            parts = shlex.split(command)
+        except ValueError:
+            parts = command.split()
+        for token in parts:
+            candidate = Path(token)
+            if not candidate.is_absolute():
+                candidate = cwd / candidate
+            try:
+                resolved = candidate.resolve()
+                rel = resolved.relative_to(cwd.resolve()).as_posix()
+            except (OSError, ValueError):
+                continue
+            if resolved.is_file() and rel not in files and not rel.startswith("state/"):
+                files.append(rel)
+    return files
+
+
 def _snapshot_contract(session_dir: Path, state: dict[str, Any], cwd: Path,
                        spec: dict[str, Any]) -> None:
     root = _contract_root(session_dir)
     if root.exists():
         shutil.rmtree(root)
     root.mkdir(parents=True, exist_ok=True)
-    (root / "spec.json").write_text(json.dumps(spec, ensure_ascii=False, indent=1),
-                                     encoding="utf-8")
-    files = list(spec["success"].get("frozen_files") or [])
+    rel = str(state.get("spec_path") or AUTO_SPEC_PATH)
+    candidate = Path(rel)
+    if candidate.is_absolute():
+        try:
+            rel = candidate.resolve().relative_to(cwd.resolve()).as_posix()
+        except ValueError:
+            rel = AUTO_SPEC_PATH
+    spec_file = cwd / rel
+    if spec_file.is_file() and not spec_file.is_symlink():
+        (root / "spec.json").write_bytes(spec_file.read_bytes())
+    else:
+        (root / "spec.json").write_text(json.dumps(spec, ensure_ascii=False, indent=1),
+                                         encoding="utf-8")
+    files = _contract_files(spec, cwd)
     for rel in files:
         src = (cwd / rel).resolve()
         if not _inside(src, cwd) or not src.is_file() or src.is_symlink():
@@ -4415,6 +4545,14 @@ def _apply_contract_patch(session_dir: Path, state: dict[str, Any], cwd: Path,
     spec_in = state.get("spec") if isinstance(state.get("spec"), dict) else None
     if not spec_in:
         return False, "No contract is set."
+    _restore_contract(session_dir, state, cwd)
+    before_files = _contract_files(spec_in, cwd)
+    before_hashes = {}
+    for rel in before_files:
+        try:
+            before_hashes[rel] = _sha256_file(cwd / rel)
+        except OSError:
+            before_hashes[rel] = None
     spec = json.loads(json.dumps(spec_in))
     success = spec.setdefault("success", {})
     rel = str(state.get("spec_path") or AUTO_SPEC_PATH)
@@ -4497,7 +4635,15 @@ def _apply_contract_patch(session_dir: Path, state: dict[str, Any], cwd: Path,
     new_success = loaded.get("success") or {}
     metric_changed = (old_success.get("metric_key") != new_success.get("metric_key")
                       or old_success.get("direction") != new_success.get("direction"))
-    eval_changed = old_success.get("evaluate") != new_success.get("evaluate")
+    after_files = _contract_files(loaded, cwd)
+    after_hashes = {}
+    for rel in after_files:
+        try:
+            after_hashes[rel] = _sha256_file(cwd / rel)
+        except OSError:
+            after_hashes[rel] = None
+    eval_changed = (old_success.get("evaluate") != new_success.get("evaluate")
+                    or before_hashes != after_hashes)
     state["spec"] = loaded
     state["spec_hash"] = _spec_hash(loaded)
     state["contract_updated_by_reviewer"] = time.time()
@@ -4585,11 +4731,22 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
                 return {"action": "continue", "message": continuation(state),
                         "detail": f"Goal contract pending: {error}"}
             _freeze_auto_contract(session_dir, state, cwd, loaded)
+            state["lifecycle_notice"] = {
+                "round": int(state.get("stops") or 0),
+                "text": ("Contract frozen; only the reviewer can change it. Use "
+                         "`freehand goal ask \"...\"` for direction or contract changes."),
+            }
+            write(session_dir, state)
             return {"action": "continue", "message": continuation(state),
                     "detail": "Goal contract adopted; baseline recorded."}
         restored = _restore_contract(session_dir, state, cwd)
         if restored:
             state["last_contract_restore"] = {"at": time.time(), "paths": restored}
+            state["lifecycle_notice"] = {
+                "round": int(state.get("stops") or 0) + 1,
+                "text": ("The contract is frozen and the main agent cannot edit it; restored "
+                         + ", ".join(restored) + ". Ask the reviewer with `freehand goal ask \"...\"`."),
+            }
             write(session_dir, state)
         if not state.get("baseline"):
             _auto_baseline(session_dir, state, cwd)

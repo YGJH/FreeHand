@@ -283,9 +283,12 @@ reviewer advice on reviewer rounds.
 A later `/goal --auto TEXT` reuses an existing valid `goal/spec.json` immediately; otherwise setup rounds record
 `contract_pending` without blocking the main model until a valid contract exists. `goal/frozen.json` records the
 current goal hash, spec hash, frozen file hashes and baseline so later runs can inspect or reuse the contract.
-Reviewer input includes recent session context (assistant messages, reasoning, tool calls/results and changes)
-as well as the latest ledger, workspace evidence and conversation. Optional `review.evidence` entries (`path`,
-optional `section` and `tail_chars`) add bounded, provenance-tagged and untrusted project excerpts. Reviewer JSON
+Reviewer input includes one bounded recent-session context stream (assistant messages, reasoning, tool
+calls/results and changes) plus the latest ledger, workspace evidence and, if needed, conversation fallback.
+Optional `review.evidence` entries (`path`, optional `section` and `tail_chars`) add bounded,
+provenance-tagged and untrusted project excerpts; excerpts already present in recent context are skipped.
+Setup continuations show the contract-pending validation error, and a frozen or restored contract produces one
+short lifecycle notice instead of silent retries. Reviewer JSON
 may include an optional `research` object with `bottleneck`, `direction`, `next_experiment`, `stop_doing`,
 `confidence`, `evidence_ids`, `recommend_replan` and `search_limited`; these are advisory steering only. Main
 agents can ask the reviewer for help with `freehand goal ask "question"`; `/goal review` asks for one manual

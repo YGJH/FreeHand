@@ -146,7 +146,9 @@ def test_terminal_spec_goal_stuck_loop_steers_and_stops_at_max_rounds(isolated_h
                  if e.get("kind") == "user"]
         continuations = [text for text in users if text.startswith("Target:")]
         assert len(continuations) == 2
-        assert continuations[0] == "Target: score max 200000.0\nkeep going, don't give up."
+        assert continuations[0].startswith("Target: score max 200000.0\n")
+        assert "Contract frozen" in continuations[0]
+        assert continuations[0].endswith("keep going, don't give up.")
         cont = continuations[-1]
         assert cont == ("Target: score max 200000.0\nReviewer advice: Read competition discussions and "
                         "try a different algorithm.\nkeep going, don't give up.")
