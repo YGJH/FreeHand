@@ -2663,9 +2663,9 @@ def _review_history_text(state: dict[str, Any], records: list[dict[str, Any]]) -
                 after = (rn, float(metric))
         if before and after:
             movement = (f"verified metric {before[1]:g} (r{before[0]}) -> {after[1]:g} (r{after[0]}), "
-                        f"delta {after[1] - before[1]:+g}")
+                        f"delta {after[1] - before[1]:+g}, attribution unknown")
         elif after:
-            movement = f"verified metric {after[1]:g} at r{after[0]} (no earlier metric)"
+            movement = f"verified metric {after[1]:g} at r{after[0]} (no earlier metric), attribution unknown"
         else:
             movement = "no later verified evaluation"
         lines.append(f"- r{r_round}: verdict {verdict}, applied {applied}; advice (delivered as advisory): "
@@ -3005,8 +3005,21 @@ def _recent_context(session_dir: Path, max_chars: int = 7000, limit: int = 80) -
         if isinstance(event, dict):
             events.append(event)
     rows: list[str] = []
-    used = 0
+    # The latest assistant message is the round's hand-off: the most direct record of what
+    # the round tried and concluded. 700-char rows can clip it or push it out of the window
+    # behind trailing tool calls, so reserve room for it before packing the rest.
+    handoff, handoff_event = "", None
     for event in reversed(events):
+        if event.get("kind") == "assistant":
+            text = " ".join(str(event.get("text") or "").split())
+            if text:
+                handoff = "ASSISTANT HAND-OFF (unverified, latest assistant message): " + text[:2000]
+                handoff_event = event
+                break
+    used = len(handoff) + 1 if handoff else 0
+    for event in reversed(events):
+        if event is handoff_event:
+            continue
         kind = event.get("kind")
         row = ""
         if kind == "assistant":
@@ -3070,6 +3083,8 @@ def _recent_context(session_dir: Path, max_chars: int = 7000, limit: int = 80) -
         if len(rows) >= limit:
             break
     rows.reverse()
+    if handoff and len(handoff) + 1 <= max_chars:
+        rows.append(handoff)
     return "\n".join(rows)
 
 
@@ -3569,7 +3584,6 @@ def _ask_advice_round(state: dict[str, Any]) -> int:
 def _record_ask(session_dir: Path, state: dict[str, Any], outcome: dict[str, Any],
                 question: str, trigger: str) -> None:
     cost = float(outcome.get("cost_usd") or 0.0)
-    state["last_review_at"] = time.time()
     state["reviewer_cost_usd"] = round(float(state.get("reviewer_cost_usd") or 0.0) + cost, 6)
     state["reviewer_time_s"] = round(float(state.get("reviewer_time_s") or 0.0)
                                      + float(outcome.get("duration_s") or 0.0), 2)
@@ -3589,9 +3603,12 @@ def _record_ask(session_dir: Path, state: dict[str, Any], outcome: dict[str, Any
         entry["applied"] = "none"
         _append_history(state, entry)
         return
-    # A failed ask must not count as the first review or suppress a review due at this stop.
+    # A failed ask must not count as the first review, suppress a review due at this stop, or
+    # move the time/cost review baselines.
     state["reviews"] = int(state.get("reviews") or 0) + 1
     state["last_ask_round"] = int(state.get("stops") or 0)
+    state["last_review_at"] = time.time()
+    state["last_review_spend_usd"] = _spent(state, None)
     verdict_value = str(outcome.get("verdict") or "continue")
     state["last_review"] = verdict_value
     state["last_review_text"] = outcome.get("reason") or ""

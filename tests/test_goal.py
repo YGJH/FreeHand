@@ -1801,6 +1801,7 @@ def test_reviewer_history_reports_latest_two_reviews_and_verified_delta(isolated
     assert "r2: verdict steer, applied continue" in text
     assert "Second advice." in text
     assert "verified metric 4 (r2) -> 3.5 (r4), delta -0.5" in text
+    assert "attribution unknown" in text
     assert "r3: verdict stalled" in text
     assert "Latest advice." in text
     ledger = goal._ledger_path(session_dir)
@@ -2972,3 +2973,45 @@ def test_reviewer_contract_patch_cannot_overwrite_spec_or_manifest(isolated_home
         "files": [{"path": "goal/frozen.json", "content": "{}"}]})
     assert changed is False and "may not overwrite" in (error or "")
     assert json.loads((project / "goal" / "spec.json").read_text(encoding="utf-8"))["version"] == 2
+
+
+def test_recent_context_reserves_room_for_latest_assistant_handoff(tmp_path):
+    session_dir = tmp_path / "session"
+    log = session_dir / "log"
+    log.mkdir(parents=True)
+    handoff = "Round 7 kept score 123159. " + ("finding " * 200)
+    with open(log / "journal.jsonl", "w", encoding="utf-8") as f:
+        f.write(json.dumps({"kind": "assistant", "text": handoff}) + "\n")
+        for i in range(40):
+            f.write(json.dumps({"kind": "tool_call", "args": json.dumps(
+                {"command": f"python3 probe_{i}.py", "description": "Probe " + "x" * 300})}) + "\n")
+            f.write(json.dumps({"kind": "tool_result", "exit_code": 0, "duration_s": 1.0,
+                                "output": ""}) + "\n")
+    text = goal._recent_context(session_dir, max_chars=6000)
+    assert len(text) <= 6000
+    assert "ASSISTANT HAND-OFF (unverified, latest assistant message): " in text
+    assert " ".join(handoff.split()) in text
+
+
+def test_failed_ask_does_not_move_review_baselines(isolated_home, tmp_path):
+    reviewer = FakeChat([("error", 500, {"error": {"message": "upstream failure"}})] * 4
+                        + [{"content": json.dumps({"verdict": "steer", "reason": "try B",
+                                                   "advice": "Try B."})}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, _, _, _ = _start(tmp_path, name="ask-baseline", changes={
+            "review": {"every": 100, "allow_achieved": False, "stall_rounds": None},
+        })
+        failed = goal.ask_reviewer(session_dir, "First question?")
+        assert failed["ok"] is False
+        state = goal.status(session_dir)
+        assert state.get("last_review_at") is None
+        assert state["reviewer_failures"] == 1
+        ok = goal.ask_reviewer(session_dir, "Second question?")
+        assert ok["ok"] is True and "Try B." in ok["advice"]
+        state = goal.status(session_dir)
+        assert isinstance(state.get("last_review_at"), float)
+        assert state["reviews"] == 1
+    finally:
+        reviewer.close()
