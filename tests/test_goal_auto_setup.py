@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -136,6 +137,31 @@ def test_auto_records_pending_then_adopts_contract_and_continues(tmp_path):
     assert achieved["action"] == "achieved"
     state = goal.status(session_dir)
     assert state["achieved"] is True and state["best"]["metric"] == 5.0
+
+
+def test_adoption_resets_round_clock_so_setup_time_is_not_counted(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    session_dir = tmp_path / "session"
+    goal.start_auto(session_dir, "raise the score", cwd=project)
+    goal.advance(session_dir)
+    _write_contract(project, objective="raise the score", target=5.0)
+
+    early = time.time() - 2000.0
+    raw = json.loads((session_dir / ".state" / "goal.json").read_text(encoding="utf-8"))
+    raw["created"] = early
+    raw["last_round_at"] = early
+    (session_dir / ".state" / "goal.json").write_text(json.dumps(raw), encoding="utf-8")
+
+    goal.advance(session_dir)
+    state = goal.status(session_dir)
+    assert state["mode"] == "auto"
+
+    (project / "artifact.txt").write_text("2.0", encoding="utf-8")
+    goal.advance(session_dir)
+    record = [row for row in _ledger(session_dir) if row["decision"] in ("keep", "discard")][-1]
+    assert record["elapsed_s"] < 60
 
 
 def test_main_agent_contract_changes_are_restored_after_freeze(tmp_path):

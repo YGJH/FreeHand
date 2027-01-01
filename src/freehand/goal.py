@@ -4945,6 +4945,12 @@ def _auto_baseline(session_dir: Path, state: dict[str, Any], cwd: Path,
         state["best"] = _best_entry(success, record, "000", 0, state.get("usage_total"))
     _record_ledger(session_dir, record)
     _auto_write_manifest(state, cwd, spec)
+    # Adoption/baseline return without stamping a round; start the first auto round's clock now so
+    # its elapsed_s and usage delta do not include the whole setup phase.
+    state["last_round_at"] = time.time()
+    usage = _session_usage(session_dir)
+    if usage:
+        state["usage_total"] = usage
     return {"ev": ev, "record": record}
 
 
