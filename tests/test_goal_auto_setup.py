@@ -88,22 +88,21 @@ def test_parse_command_auto_flag_and_errors():
             goal.parse_command(removed)
 
 
-def test_start_auto_fresh_starts_immediately_without_setup(tmp_path):
+def test_start_auto_fresh_starts_in_setup_mode(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     (project / "artifact.txt").write_text("1.0", encoding="utf-8")
     session_dir = tmp_path / "session"
     state = goal.start_auto(session_dir, "  Improve   the solver  ", cwd=project)
-    assert state["version"] == 2 and state["mode"] == "auto"
+    assert state["version"] == 2 and state["mode"] == "setup"
     assert state["text"] == "Improve the solver" and state["active"] is True
     assert state["contract_pending"] is True and state["cwd"] == str(project.resolve())
     assert state["spec_path"] == "goal/spec.json"
-    assert "setup" not in state
-    assert "setup_rounds" not in state and "setup_history" not in state
     message = goal.initial_message(state["text"], state)
-    assert "Start working" in message and "goal/spec.json" in message
-    assert "Do not stop to ask for a contract first" in message
-    assert goal.describe(goal.present(goal.status(session_dir)))
+    assert message.startswith("Goal: Improve the solver")
+    assert "goal/spec.json" in message and "freehand goal ask" in message
+    assert "Do not stop to ask for a contract first" not in message
+    assert "contract pending" in goal.describe(goal.present(goal.status(session_dir)))
     with pytest.raises(goal.GoalError):
         goal.start_auto(session_dir, "   ", cwd=project)
     with pytest.raises(goal.GoalError):
@@ -126,7 +125,8 @@ def test_auto_records_pending_then_adopts_contract_and_continues(tmp_path):
     adopted = goal.advance(session_dir)
     assert adopted["action"] == "continue" and "baseline" in adopted["detail"].lower()
     state = goal.status(session_dir)
-    assert state["contract_pending"] is False and state["baseline"]["metric"] == 1.0
+    assert state["mode"] == "auto" and state["contract_pending"] is False
+    assert state["baseline"]["metric"] == 1.0
     assert state["best"]["metric"] == 1.0
     assert any(row["decision"] == "baseline" for row in _ledger(session_dir))
 
@@ -137,7 +137,7 @@ def test_auto_records_pending_then_adopts_contract_and_continues(tmp_path):
     assert state["achieved"] is True and state["best"]["metric"] == 5.0
 
 
-def test_auto_updates_target_and_evaluator_without_pausing(tmp_path):
+def test_main_agent_contract_changes_are_restored_after_freeze(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     (project / "artifact.txt").write_text("1.0", encoding="utf-8")
@@ -147,17 +147,49 @@ def test_auto_updates_target_and_evaluator_without_pausing(tmp_path):
     _write_contract(project, objective="raise the score", target=5.0)
     assert goal.advance(session_dir)["action"] == "continue"
     state = goal.status(session_dir)
-    assert state["spec"]["success"]["target"] == 5.0
+    assert state["mode"] == "auto" and state["spec"]["success"]["target"] == 5.0
 
     _write_contract(project, objective="raise the score", target=9.0, scale=2.0)
     decision = goal.advance(session_dir)
     assert decision["action"] == "continue"
     state = goal.status(session_dir)
-    assert state["spec"]["success"]["target"] == 9.0 and state["active"] is True
-    assert state["spec_changed"] is True
-    manifest = json.loads((project / "goal" / "frozen.json").read_text(encoding="utf-8"))
-    assert manifest["frozen"]["goal/evaluate.py"] == _sha(project / "goal" / "evaluate.py")
-    assert manifest["spec_hash"] == goal._spec_hash(state["spec"])
+    assert state["spec"]["success"]["target"] == 5.0
+    assert state["active"] is True
+    assert state["last_contract_restore"]["paths"]
+    assert json.loads((project / "goal" / "spec.json").read_text(encoding="utf-8"))["success"]["target"] == 5.0
+    assert "value * 1.0" in (project / "goal" / "evaluate.py").read_text(encoding="utf-8")
+
+
+def test_reviewer_can_update_contract_after_freeze(isolated_home, tmp_path):
+    from fake_providers import FakeChat
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    session_dir = tmp_path / "session"
+    goal.start_auto(session_dir, "raise the score", cwd=project)
+    goal.advance(session_dir)
+    _write_contract(project, objective="raise the score", target=5.0)
+    goal.advance(session_dir)
+    reviewer = FakeChat([{"content": json.dumps({
+        "verdict": "steer", "reason": "target too easy", "advice": "Raise the target.",
+        "contract": {"target": 10.0}})},
+    ])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        state = goal.status(session_dir)
+        state["spec"]["review"]["every"] = 1
+        goal.write(session_dir, state)
+        decision = goal.advance(session_dir)
+        assert decision["action"] == "continue"
+        state = goal.status(session_dir)
+        assert state["spec"]["success"]["target"] == 10.0
+        assert state["active"] is True
+        manifest = json.loads((project / "goal" / "frozen.json").read_text(encoding="utf-8"))
+        assert manifest["spec_hash"] == goal._spec_hash(state["spec"])
+    finally:
+        reviewer.close()
 
 
 def test_start_auto_reuses_existing_contract_and_budget(tmp_path):

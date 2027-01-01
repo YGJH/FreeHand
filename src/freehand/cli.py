@@ -754,6 +754,9 @@ def _goal_overrides(args: argparse.Namespace) -> dict[str, Any]:
 def _goal_session(wanted: str | None) -> tuple[Path | None, str | None, str]:
     from freehand import session
     if wanted:
+        candidate = Path(wanted)
+        if candidate.is_dir() and ((candidate / "session.json").exists() or (candidate / ".state").is_dir()):
+            return candidate, None, ""
         matches = session.matching_sessions(wanted)
         if len(matches) != 1:
             if not matches:
@@ -927,9 +930,26 @@ def cmd_goal(args: argparse.Namespace) -> int:
         if summary and not as_json:
             print(summary, file=sys.stdout if rc == 0 else sys.stderr)
         return rc
-    d, problem, code = _goal_session(getattr(args, "session", None))
+    wanted = getattr(args, "session", None)
+    if action == "ask" and not wanted:
+        wanted = os.environ.get("FREEHAND_SESSION")
+    d, problem, code = _goal_session(wanted)
     if d is None:
         return startup_error(problem or "No session found.", code, as_json)
+    if action == "ask":
+        question = " ".join(getattr(args, "question", []) or []).strip()
+        if not question:
+            return startup_error("Question must be non-empty.", "invalid_question", as_json)
+        result = goal.ask_reviewer(d, question)
+        if as_json:
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+        elif not result.get("ok"):
+            print(str(result.get("error") or "Goal reviewer is unavailable."), file=sys.stderr)
+        else:
+            print(str(result.get("advice") or ""))
+            if result.get("contract_changed"):
+                print("Reviewer updated the contract.", file=sys.stderr)
+        return 0 if result.get("ok") else 1
     if action == "verify":
         result = goal.verify(d)
         if as_json:
@@ -1945,6 +1965,11 @@ def main(argv: list[str] | None = None) -> int:
     goal_leaf("verify", "audit a goal's ledger, records, artifacts and gates offline")
     rp = goal_leaf("report", "render a markdown audit report for a goal session")
     rp.add_argument("--write", action="store_true", help="write report.md under the goal's run directory")
+    ap = g.add_parser("ask", help="ask the goal reviewer for help with a question")
+    ap.add_argument("question", nargs="+", metavar="QUESTION", help="question for the reviewer")
+    ap.add_argument("--session", metavar="SESSION", default=None, help="session ID (default: FREEHAND_SESSION or latest)")
+    ap.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print JSON on stdout")
+    ap.set_defaults(func=cmd_goal)
     rn = g.add_parser("runner", help="run the built-in parallel /goal worker orchestrator in the foreground")
     from freehand import goal_runner as goal_runner_cli
     goal_runner_cli.add_run_arguments(rn)

@@ -1298,17 +1298,21 @@ def test_continuation_sends_only_target_advice_and_keep_going(isolated_home, tmp
     assert "Rules" not in changed["message"]
 
 
-def test_auto_starts_without_setup_and_records_contract_pending(isolated_home, tmp_path):
+def test_auto_starts_in_setup_and_records_contract_pending(isolated_home, tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     session_dir = tmp_path / "auto-pending"
     state = goal.start_auto(session_dir, "raise the score", cwd=project)
-    assert state["mode"] == "auto" and state["contract_pending"] is True
-    assert "goal/spec.json" in goal.initial_message(state["text"], state)
+    assert state["mode"] == "setup" and state["contract_pending"] is True
+    message = goal.initial_message(state["text"], state)
+    assert message.startswith("Goal: raise the score") and "goal/spec.json" in message
+    assert "Do not stop to ask for a contract first" not in message
+    (project / "HANDOFF.md").write_text("handoff", encoding="utf-8")
+    assert goal.initial_message(state["text"], state) == "Goal: raise the score"
     decision = goal.advance(session_dir)
     assert decision["action"] == "continue" and "contract pending" in decision["detail"].lower()
     state = goal.status(session_dir)
-    assert state["stops"] == 1 and state["contract_pending"] is True
+    assert state["stops"] == 1 and state["contract_pending"] is True and state["mode"] == "setup"
     ledger = _ledger(session_dir)
     assert ledger[-1]["decision"] == "contract_pending"
 
@@ -1602,6 +1606,106 @@ def test_manual_review_is_advisory_and_does_not_advance_the_round(isolated_home,
         assert state["review_audit"][-1]["trigger"] == "manual"
         assert state["advice"]["text"] == "Test the global method."
         assert len(reviewer.requests) == 1
+    finally:
+        reviewer.close()
+
+
+def test_reviewer_receives_recent_context_and_main_agent_can_ask(isolated_home, tmp_path):
+    session_dir, project, state, _ = _start(tmp_path, name="recent-ctx")
+    log = session_dir / "log"
+    log.mkdir(parents=True, exist_ok=True)
+    with open(log / "journal.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"kind": "assistant", "text": "Examined the solver bottleneck."}) + "\n")
+        f.write(json.dumps({"kind": "tool_call", "args": json.dumps(
+            {"command": "python3 probe.py", "description": "Probe the solver"})}) + "\n")
+        f.write(json.dumps({"kind": "tool_result", "exit_code": 0, "duration_s": 1.2,
+                            "output": ""}) + "\n")
+    reviewer = FakeChat([{"content": json.dumps({
+        "verdict": "steer", "reason": "need a new direction",
+        "advice": "Try the global circuit method."})}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        text = goal._review_input(session_dir, state, {})
+        assert "Recent context" in text
+        assert "Examined the solver bottleneck." in text
+        assert "Probe the solver" in text
+        result = goal.ask_reviewer(session_dir, "What should I do next?")
+        assert result["ok"] is True and "Try the global circuit method." in result["advice"]
+        sent = json.dumps(reviewer.requests[0])
+        assert "Main agent question:" in sent and "What should I do next?" in sent
+        assert "Recent context" in sent
+        state = goal.status(session_dir)
+        assert state["stops"] == 0 and state["reviews"] == 1
+        assert state["review_audit"][-1]["trigger"] == "ask"
+    finally:
+        reviewer.close()
+
+
+def test_goal_ask_cli_returns_reviewer_advice_without_advancing_round(isolated_home, tmp_path, capsys, monkeypatch):
+    from freehand import cli
+
+    reviewer = FakeChat([{"content": json.dumps({
+        "verdict": "steer", "reason": "helpful", "advice": "Try the second method."})}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, _, _, _ = _start(tmp_path, changes={
+            "review": {"every": None, "allow_achieved": False, "stall_rounds": None}})
+        monkeypatch.setenv("FREEHAND_SESSION", str(session_dir))
+        rc = cli.main(["goal", "ask", "Which direction should I try?"])
+        out = capsys.readouterr().out
+        assert rc == 0 and "Try the second method." in out
+        state = goal.status(session_dir)
+        assert state["stops"] == 0 and state["reviews"] == 1
+        assert state["review_audit"][-1]["trigger"] == "ask"
+        assert "Main agent question:" in json.dumps(reviewer.requests[0])
+    finally:
+        reviewer.close()
+
+
+def test_reviewer_contract_patch_can_update_evaluator_files(isolated_home, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "goal").mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    eval_path = project / "goal" / "evaluate.py"
+    eval_path.write_text(
+        "import json, os\nfrom pathlib import Path\n"
+        "print(json.dumps({'score': float(Path(os.environ['GOAL_ARTIFACT']).read_text())}))\n",
+        encoding="utf-8")
+    spec = _merge(_base_spec(f'"{sys.executable}" "{eval_path}"'), {
+        "success": {"frozen_files": ["goal/evaluate.py"]},
+    })
+    spec_path = _write_spec(project, spec)
+    session_dir = tmp_path / "session"
+    state = goal.start_spec(session_dir, spec_path, cwd=project)
+    new_code = ("import json, os\nfrom pathlib import Path\n"
+                "print(json.dumps({'score': float(Path(os.environ['GOAL_ARTIFACT']).read_text()) * 2}))\n")
+    changed, error = goal._apply_contract_patch(session_dir, state, project, {
+        "target": 8.0,
+        "files": [{"path": "goal/evaluate.py", "content": new_code}],
+    })
+    assert changed is True and error is None
+    assert eval_path.read_text(encoding="utf-8") == new_code
+    assert state["spec"]["success"]["target"] == 8.0
+    assert state["frozen"]["goal/evaluate.py"] == goal._sha256_file(eval_path)
+
+
+def test_invalid_reviewer_contract_patch_is_rejected_without_changing_contract(isolated_home, tmp_path):
+    reviewer = FakeChat([{"content": json.dumps({
+        "verdict": "steer", "reason": "bad patch", "advice": "advice",
+        "contract": {"unknown_field": 1}})}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, _, _, _ = _start(tmp_path, changes={
+            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None}})
+        before = goal.status(session_dir)["spec_hash"]
+        decision = goal.advance(session_dir)
+        assert decision["action"] == "continue"
+        assert goal.status(session_dir)["spec_hash"] == before
+        assert "invalid response" in decision.get("detail", "")
     finally:
         reviewer.close()
 
@@ -1958,11 +2062,13 @@ def test_terminal_goal_spec_end_to_end_baseline_rounds_target_and_invalid_spec(i
         assert len(main.requests) == 2
         users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
                  if i.get("role") == "user"]
-        assert "Goal:" in users[0] and any("Target:" in user for user in users)
+        assert users[0].endswith("Goal: reach five")
+        assert "goal/spec.json" not in users[0]
+        assert any("Target:" in user for user in users)
         journal_lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
         events = list(map(json.loads, journal_lines))
         journal_users = [e.get("text", "") for e in events if e.get("kind") == "user"]
-        assert any("Baseline: metric 1.0" in row for row in journal_users)
+        assert any(row.endswith("Goal: reach five") for row in journal_users)
         assert not any(e.get("kind") == "goal_context_reset" for e in events)
         assert len(_ledger(d)) == 3
         before = len(main.requests)
@@ -2549,7 +2655,7 @@ def test_spec_reviews_and_steers_every_round_by_default(isolated_home, tmp_path)
         session_dir = tmp_path / "session"
         state = goal.start_spec(session_dir, spec_path, cwd=project)
         assert state["spec"]["review"]["every"] == 2
-        assert len(goal.REVIEW_V2_PROMPT) < 1400
+        assert len(goal.REVIEW_V2_PROMPT) < 2200
         assert "steer" in goal.REVIEW_V2_PROMPT.lower()
 
         first = goal.advance(session_dir)

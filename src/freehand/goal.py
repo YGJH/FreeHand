@@ -1610,6 +1610,11 @@ def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
     state["last_eval"] = _eval_summary(record)
     state["no_progress_rounds"] = 0
     _record_ledger(session_dir, record)
+    if auto:
+        state["contract_frozen"] = True
+        state["contract_pending"] = False
+        _auto_write_manifest(state, cwd, spec)
+        _snapshot_contract(session_dir, state, cwd, spec)
     write(session_dir, state)
     return state
 
@@ -1671,9 +1676,19 @@ def _existing_contract_block(state: dict[str, Any], cwd: Path) -> str:
             + "; inspect and update them as needed.\n")
 
 
+def _goal_project_files(cwd: Path) -> bool:
+    for rel in (AUTO_SPEC_PATH, AUTO_BRIEF_PATH, "HANDOFF.md", "handoff.md"):
+        if (cwd / rel).is_file():
+            return True
+    goal_dir = cwd / "goal"
+    if goal_dir.is_dir() and any(p.is_file() for p in goal_dir.glob("*eval*.py")):
+        return True
+    return False
+
+
 def start_auto(session_dir: Path, text: str, *, cwd: Path, cost_usd: float = 0.0,
                replace: bool = False) -> dict[str, Any]:
-    """Start a self-managed goal immediately; the model creates or updates the contract as it works."""
+    """Start a setup mode; once a valid contract exists it is frozen and the loop runs."""
     cwd = Path(cwd).resolve()
     if not cwd.is_dir():
         raise GoalError(f"Working directory not found: {cwd}")
@@ -1696,25 +1711,30 @@ def start_auto(session_dir: Path, text: str, *, cwd: Path, cost_usd: float = 0.0
     _reset_run_dir(session_dir)
     now = time.time()
     state: dict[str, Any] = {
-        "version": 2, "mode": "auto", "text": goal_text, "cwd": str(cwd), "active": True,
+        "version": 2, "mode": "setup", "text": goal_text, "cwd": str(cwd), "active": True,
         "achieved": False, "created": now, "cost_start": float(cost_usd or 0.0),
         "stops": 0, "reviews": 0, "spec_path": AUTO_SPEC_PATH, "frozen_path": AUTO_FROZEN_PATH,
         "goal_hash": goal_hash, "last_error": None, "paused_reason": None, "stopped_reason": None,
         "achieved_by": None, "best": None, "baseline": None, "last_eval": None,
         "no_progress_rounds": 0, "reviewer_cost_usd": 0.0,
         "reviewer_failures": 0, "advice": None, "final": None, "last_review_round": 0,
-        "review_history": [], "review_audit": [], "reviewer_time_s": 0.0, "contract_pending": True,
+        "review_history": [], "review_audit": [], "reviewer_time_s": 0.0,
+        "contract_pending": True, "contract_frozen": False,
     }
     write(session_dir, state)
     return state
 
 
 def auto_initial_message(state: dict[str, Any]) -> str:
-    """The first message for /goal --auto: start working, build or update the contract along the way."""
+    """First message for /goal --auto: Goal: ...; add project layout only when it is missing."""
     text = _goal_text_key(str(state.get("text") or ""))
     cwd = Path(str(state.get("cwd") or "."))
-    return render_prompt("auto_initial", goal=text, rule=DEFAULT_RULE,
-                         existing=_existing_contract_block(state, cwd))
+    if _goal_project_files(cwd):
+        return f"Goal: {text}"
+    structure = ("goal/brief.md, goal/spec.json (version 2 with evaluator, metric, target and rules), "
+                 "an evaluator, and HANDOFF.md are the usual project files; create or update them as useful. "
+                 "You can ask the reviewer with `freehand goal ask \"...\"`.")
+    return render_prompt("auto_initial", goal=text, structure=structure, existing="")
 
 
 # ---- external runner supervision -------------------------------------------------------------------------------
@@ -1983,6 +2003,11 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
         return {"action": "continue",
                 "detail": (detail + "\n" + warning).strip() if detail else warning}
     verdict_value = str(outcome.get("verdict"))
+    contract_changed, contract_note = _apply_outcome_contract(
+        session_dir, state, _runner_cwd(state), outcome)
+    if contract_note:
+        detail = (detail + "\n" + contract_note).strip() if detail else contract_note
+        entry["contract_changed"] = contract_changed
     state["last_review"] = verdict_value
     state["last_review_text"] = outcome.get("reason") or ""
     if verdict_value == "steer":
@@ -2848,6 +2873,93 @@ def _runner_ledger_records(state: dict[str, Any], status: dict[str, Any]) -> lis
     return out
 
 
+def _recent_context(session_dir: Path, max_chars: int = 7000, limit: int = 80) -> str:
+    """Compact recent journal context: messages, tool calls/results and changes, newest last."""
+    path = session_dir / "log" / "journal.jsonl"
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            f.seek(max(0, size - 250_000))
+            raw = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    events: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    rows: list[str] = []
+    used = 0
+    for event in reversed(events):
+        kind = event.get("kind")
+        row = ""
+        if kind == "assistant":
+            text = " ".join(str(event.get("text") or "").split())
+            if text:
+                row = "ASSISTANT: " + text[:700]
+        elif kind == "reasoning":
+            text = " ".join(str(event.get("text") or "").split())
+            if text:
+                row = "THINKING: " + text[-400:]
+        elif kind == "user":
+            text = " ".join(str(event.get("text") or "").split())
+            if text and not text.startswith("[harness]") and not text.startswith("<context>") \
+                    and not text.startswith("Goal round") and not text.startswith("Target:") \
+                    and not text.startswith("Goal:"):
+                row = "USER: " + text[:500]
+        elif kind == "tool_call":
+            args = event.get("args")
+            try:
+                args = json.loads(args) if isinstance(args, str) else args
+            except ValueError:
+                args = {"command": str(args)[:300]}
+            args = args if isinstance(args, dict) else {}
+            command = str(args.get("command") or "")
+            description = str(args.get("description") or "")
+            label = description or command
+            if label:
+                row = "CALL: " + (" ".join(label.split())[:450])
+        elif kind == "tool_result":
+            if event.get("background"):
+                continue
+            output = ""
+            out = event.get("output")
+            if isinstance(out, str) and out:
+                try:
+                    with open(out, "rb") as f:
+                        f.seek(0, 2)
+                        n = f.tell()
+                        f.seek(max(0, n - 500))
+                        output = f.read().decode("utf-8", errors="replace").strip()
+                except OSError:
+                    output = ""
+            output = " ".join(output.split())
+            row = (f"RESULT: exit={event.get('exit_code')} dur={event.get('duration_s')}s "
+                   f"{(output[-350:] if output else '')}").strip()
+        elif kind == "changes":
+            files = event.get("files") or []
+            names = ", ".join(str(f.get("path") or "") for f in files if isinstance(f, dict))
+            if names:
+                row = "CHANGES: " + names[:400]
+        elif kind == "goal_round_boundary":
+            row = (f"BOUNDARY: {event.get('reason')} calls={event.get('tool_calls')} "
+                   f"seconds={event.get('seconds')}")
+        if not row:
+            continue
+        row = row.replace("\n", " ")[:700]
+        if used + len(row) + 1 > max_chars:
+            break
+        rows.append(row)
+        used += len(row) + 1
+        if len(rows) >= limit:
+            break
+    rows.reverse()
+    return "\n".join(rows)
+
+
 def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[str, Any],
                          settings: dict[str, Any] | None = None) -> str:
     cwd = _runner_cwd(state)
@@ -2872,6 +2984,9 @@ def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[
     evidence = _evidence_packet(cwd, state)
     if evidence:
         parts += ["", "<<<UNTRUSTED_DATA project evidence>>>", evidence]
+    recent = _recent_context(session_dir)
+    if recent:
+        parts += ["", "<<<UNTRUSTED_DATA recent context>>>", recent]
     parts += ["", "<<<UNTRUSTED_DATA runner transcript>>>", "(runner mode has no session conversation)",
               "<<<END_UNTRUSTED_DATA>>>"]
     return "\n".join(parts)
@@ -2942,19 +3057,27 @@ def _evidence_packet(cwd: Path, state: dict[str, Any], max_total: int = 3000) ->
 
 
 def _review_input(session_dir: Path, state: dict[str, Any],
-                  settings: dict[str, Any] | None = None) -> str:
+                  settings: dict[str, Any] | None = None, question: str | None = None) -> str:
     info = session.info(session_dir)
     cwd = Path(str(info.get("cwd") or state.get("cwd") or "."))
     ledger = _ledger_tail(session_dir, 8)
     workspace = _workspace_evidence(session_dir, cwd if cwd.is_dir() else None, 3000)
     diff = _git_unified_diff(cwd, 1500)
     conversation = conversation_text(session_dir, limit=12, max_chars=3000)
+    recent = _recent_context(session_dir)
     parts = [
         "Supervisor state summary (verified by the out-of-band evaluator):",
         _state_summary(state, settings),
         "",
         "Recent reviews (latest two, with verified movement since):",
         _review_history_text(state, _ledger_records(session_dir)),
+    ]
+    if question:
+        parts += ["", "Main agent question:", question[:3000]]
+    parts += [
+        "",
+        "<<<UNTRUSTED_DATA Recent context (newest last)>>>",
+        recent or "(no recent events)",
         "",
         "<<<UNTRUSTED_DATA ledger tail (last 8 attempts)>>>",
         ledger,
@@ -3032,10 +3155,67 @@ def _parse_review_json(text: str) -> dict[str, str]:
             raise ValueError(f"reviewer research.{key} must be true or false")
         if value:
             research[key] = True
+    contract_raw = data.get("contract", {})
+    if contract_raw is None:
+        contract_raw = {}
+    if not isinstance(contract_raw, dict):
+        raise ValueError("reviewer contract must be an object")
+    contract: dict[str, Any] = {}
+    allowed_contract = {"objective", "target", "direction", "min_delta", "timeout_s",
+                        "metric_key", "evaluate", "validator", "rules", "directions",
+                        "review", "brief", "files"}
+    unknown = set(contract_raw) - allowed_contract
+    if unknown:
+        raise ValueError("reviewer contract has unknown field(s): " + ", ".join(sorted(unknown)))
+    for key in ("objective", "metric_key", "evaluate", "brief"):
+        if key in contract_raw:
+            value = contract_raw[key]
+            if not isinstance(value, str):
+                raise ValueError(f"reviewer contract.{key} must be a string")
+            contract[key] = value.strip() if key != "brief" else value
+    if "validator" in contract_raw:
+        value = contract_raw["validator"]
+        if value is not None and not isinstance(value, str):
+            raise ValueError("reviewer contract.validator must be a string or null")
+        contract["validator"] = value
+    for key in ("target", "min_delta", "timeout_s"):
+        if key in contract_raw:
+            value = contract_raw[key]
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                      or not math.isfinite(float(value))):
+                raise ValueError(f"reviewer contract.{key} must be a number or null")
+            contract[key] = value
+    if "direction" in contract_raw:
+        if contract_raw["direction"] not in ("max", "min"):
+            raise ValueError("reviewer contract.direction must be max or min")
+        contract["direction"] = contract_raw["direction"]
+    for key in ("rules", "directions"):
+        if key in contract_raw:
+            value = contract_raw[key]
+            if not isinstance(value, list) or any(not isinstance(x, str) or not x.strip() for x in value):
+                raise ValueError(f"reviewer contract.{key} must be a list of non-empty strings")
+            contract[key] = [x.strip() for x in value]
+    if "review" in contract_raw:
+        if not isinstance(contract_raw["review"], dict):
+            raise ValueError("reviewer contract.review must be an object")
+        contract["review"] = contract_raw["review"]
+    if "files" in contract_raw:
+        files = contract_raw["files"]
+        if not isinstance(files, list):
+            raise ValueError("reviewer contract.files must be a list")
+        parsed_files: list[dict[str, str]] = []
+        for index, item in enumerate(files):
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str) \
+                    or not isinstance(item.get("content"), str):
+                raise ValueError(f"reviewer contract.files[{index}] must have path and content strings")
+            if len(item["content"]) > 200_000:
+                raise ValueError(f"reviewer contract.files[{index}] is too large")
+            parsed_files.append({"path": item["path"], "content": item["content"]})
+        contract["files"] = parsed_files
     return {"verdict": str(verdict_value), "reason": reason.strip(), "advice": advice.strip(),
             "opinion": opinion.strip(), "suggestions": [item.strip() for item in suggestions if item.strip()],
             "file_state": file_state.strip(), "research_state": research_state.strip(),
-            "research": research}
+            "research": research, "contract": contract}
 
 
 def _invoke_reviewer(session_dir: Path, input_text: str, *, settings: dict[str, Any] | None = None,
@@ -3160,12 +3340,12 @@ def _review_advice_text(outcome: dict[str, Any], *, reason_fallback: bool = Fals
 
 
 def _review_v2(session_dir: Path, state: dict[str, Any],
-               settings: dict[str, Any] | None = None) -> dict[str, Any]:
-    input_text = _review_input(session_dir, state, settings)
+               settings: dict[str, Any] | None = None, question: str | None = None) -> dict[str, Any]:
+    input_text = _review_input(session_dir, state, settings, question=question)
     outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT)
     base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
             "suggestions": [], "file_state": "", "research_state": "", "research": {},
-            "cost_usd": outcome.get("cost_usd", 0.0), "error": outcome.get("error")}
+            "contract": {}, "cost_usd": outcome.get("cost_usd", 0.0), "error": outcome.get("error")}
     if not outcome.get("ok"):
         return base
     try:
@@ -3177,6 +3357,7 @@ def _review_v2(session_dir: Path, state: dict[str, Any],
             "advice": parsed["advice"], "opinion": parsed["opinion"],
             "suggestions": parsed["suggestions"], "file_state": parsed["file_state"],
             "research_state": parsed["research_state"], "research": parsed.get("research") or {},
+            "contract": parsed.get("contract") or {},
             "cost_usd": outcome.get("cost_usd", 0.0), "error": None}
 
 
@@ -3186,7 +3367,7 @@ def _review_runner(session_dir: Path, state: dict[str, Any], status: dict[str, A
     outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT)
     base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
             "suggestions": [], "file_state": "", "research_state": "", "research": {},
-            "cost_usd": outcome.get("cost_usd", 0.0), "error": outcome.get("error")}
+            "contract": {}, "cost_usd": outcome.get("cost_usd", 0.0), "error": outcome.get("error")}
     if not outcome.get("ok"):
         return base
     try:
@@ -3198,7 +3379,86 @@ def _review_runner(session_dir: Path, state: dict[str, Any], status: dict[str, A
             "advice": parsed["advice"], "opinion": parsed["opinion"],
             "suggestions": parsed["suggestions"], "file_state": parsed["file_state"],
             "research_state": parsed["research_state"], "research": parsed.get("research") or {},
+            "contract": parsed.get("contract") or {},
             "cost_usd": outcome.get("cost_usd", 0.0), "error": None}
+
+
+def _apply_outcome_contract(session_dir: Path, state: dict[str, Any], cwd: Path,
+                            outcome: dict[str, Any]) -> tuple[bool, str]:
+    patch = outcome.get("contract")
+    if not isinstance(patch, dict) or not patch:
+        return False, ""
+    if state.get("version") != 2 or not isinstance(state.get("spec"), dict):
+        return False, "reviewer contract update ignored: no contract is set"
+    changed, error = _apply_contract_patch(session_dir, state, cwd, patch)
+    if error:
+        return False, f"reviewer contract update rejected: {error}"
+    return changed, "reviewer updated the contract"
+
+
+def _record_ask(session_dir: Path, state: dict[str, Any], outcome: dict[str, Any],
+                question: str, trigger: str) -> None:
+    cost = float(outcome.get("cost_usd") or 0.0)
+    state["reviews"] = int(state.get("reviews") or 0) + 1
+    state["last_review_at"] = time.time()
+    state["reviewer_cost_usd"] = round(float(state.get("reviewer_cost_usd") or 0.0) + cost, 6)
+    state["reviewer_time_s"] = round(float(state.get("reviewer_time_s") or 0.0)
+                                     + float(outcome.get("duration_s") or 0.0), 2)
+    entry: dict[str, Any] = {"round": int(state.get("stops") or 0), "at": time.time(),
+                             "duration_s": outcome.get("duration_s"),
+                             "verdict": outcome.get("verdict"),
+                             "reason": outcome.get("reason") or "",
+                             "advice": outcome.get("advice") or "",
+                             "research": outcome.get("research") or {},
+                             "error": outcome.get("error"), "trigger": trigger, "cost_usd": cost}
+    if question:
+        entry["question"] = question[:500]
+    if not outcome.get("ok"):
+        state["reviewer_failures"] = int(state.get("reviewer_failures") or 0) + 1
+        state["last_review"] = "unavailable"
+        state["last_review_text"] = str(outcome.get("error") or "")
+        entry["applied"] = "none"
+        _append_history(state, entry)
+        return
+    verdict_value = str(outcome.get("verdict") or "continue")
+    state["last_review"] = verdict_value
+    state["last_review_text"] = outcome.get("reason") or ""
+    if verdict_value != "achieved":
+        advice_text = _review_advice_text(outcome, reason_fallback=True)
+        _apply_advice(state, int(state.get("stops") or 0), verdict_value, advice_text)
+        entry["applied"] = "continue"
+    else:
+        entry["applied"] = "achieved"
+    _append_history(state, entry)
+
+
+def ask_reviewer(session_dir: Path, question: str,
+                 settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    """When the main agent asks the reviewer for help, return advisory steering and apply contract changes."""
+    state = read(session_dir)
+    if not state or not state.get("text"):
+        return {"ok": False, "error": "No goal is set."}
+    question = str(question or "").strip()
+    if not question:
+        return {"ok": False, "error": "Question must be non-empty."}
+    if state.get("version") == 2 and isinstance(state.get("spec"), dict):
+        outcome = _review_v2(session_dir, state, settings, question=question)
+        cwd = Path(str(state.get("cwd") or "."))
+        changed, note = _apply_outcome_contract(session_dir, state, cwd, outcome)
+        if changed:
+            outcome["contract_changed"] = True
+    else:
+        outcome = _review_legacy_structured(session_dir, str(state.get("text") or ""),
+                                           settings, question=question)
+        changed, note = False, ""
+    _record_ask(session_dir, state, outcome, question, "ask")
+    write(session_dir, state)
+    if not outcome.get("ok"):
+        return {"ok": False, "error": str(outcome.get("error") or "Goal reviewer is unavailable.")}
+    advice = _review_advice_text(outcome, reason_fallback=True)
+    return {"ok": True, "advice": advice, "research": outcome.get("research") or {},
+            "contract_changed": bool(changed), "contract_note": note,
+            "verdict": outcome.get("verdict")}
 
 
 def manual_review(session_dir: Path, settings: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -3211,6 +3471,9 @@ def manual_review(session_dir: Path, settings: dict[str, Any] | None = None) -> 
         outcome.setdefault("duration_s", 0.0)
     else:
         outcome = _review_legacy_structured(session_dir, str(state.get("text") or ""), settings)
+    contract_changed, contract_note = _apply_outcome_contract(
+        session_dir, state, Path(str(state.get("cwd") or ".")), outcome) if outcome.get("ok") \
+        else (False, "")
     cost = float(outcome.get("cost_usd") or 0.0)
     state["reviews"] = int(state.get("reviews") or 0) + 1
     state["last_review_at"] = time.time()
@@ -3247,6 +3510,8 @@ def manual_review(session_dir: Path, settings: dict[str, Any] | None = None) -> 
     detail = outcome.get("reason") or ""
     if outcome.get("research"):
         detail = (detail + " " + _review_advice_text(outcome, reason_fallback=True)).strip()
+    if contract_note:
+        detail = (detail + " " + contract_note).strip()
     return {"action": "reviewed", "message": continuation(state), "detail": detail}
 
 
@@ -3295,7 +3560,7 @@ def run_final(session_dir: Path) -> dict[str, Any]:
 def initial_message(text: str, state: dict[str, Any] | None = None) -> str:
     if not state or state.get("version") != 2:
         return render_prompt("legacy_initial", goal=text.strip())
-    if state.get("mode") == "auto":
+    if state.get("mode") in ("auto", "setup"):
         return auto_initial_message(state)
     spec = state.get("spec") or {}
     success = spec.get("success") or {}
@@ -3597,7 +3862,7 @@ def describe(state: dict[str, Any] | None) -> str:
     else:
         status = "paused"
     parts = [status, f"round {state.get('rounds', state.get('stops', 0))}"]
-    if state.get("version") == 2 and state.get("mode") == "auto" and state.get("contract_pending"):
+    if state.get("version") == 2 and state.get("mode") in ("auto", "setup") and state.get("contract_pending"):
         parts.append("contract pending")
     if state.get("version") == 2 and state.get("mode") == "runner":
         runner = state.get("runner") or {}
@@ -3846,21 +4111,26 @@ def _parse_legacy_review(text: str) -> dict[str, Any]:
     if parsed is not None:
         return parsed
     return {"verdict": verdict(raw), "reason": "", "advice": "", "opinion": "",
-            "suggestions": [], "file_state": "", "research_state": "", "research": {}}
+            "suggestions": [], "file_state": "", "research_state": "", "research": {},
+            "contract": {}}
 
 
 def _review_legacy_structured(session_dir: Path, goal_text: str,
-                              settings: dict[str, Any] | None = None) -> dict[str, Any]:
-    context = conversation_text(session_dir, limit=8, max_chars=6000)
-    evidence = workspace_evidence(session_dir, 6000)
+                              settings: dict[str, Any] | None = None,
+                              question: str | None = None) -> dict[str, Any]:
+    context = conversation_text(session_dir, limit=8, max_chars=3000)
+    recent = _recent_context(session_dir, max_chars=7000)
+    evidence = workspace_evidence(session_dir, 4000)
     state = read(session_dir)
     previous = state.get("advice") if isinstance(state.get("advice"), dict) else {}
     previous_line = ""
     if previous.get("text"):
         previous_line = (f"Previous advice (round {previous.get('round')}, do not repeat it unchanged): "
                          f"{_bounded_advice(str(previous['text']), 400)}\n\n")
+    question_line = f"Main agent question:\n{question[:3000]}\n\n" if question else ""
     input_text = (f"Goal:\n{goal_text}\n\n"
-                  f"Round: {int(state.get('stops') or 0)}\n{previous_line}"
+                  f"Round: {int(state.get('stops') or 0)}\n{previous_line}{question_line}"
+                  f"Recent context (newest last):\n{recent or context}\n\n"
                   f"Read-only workspace evidence (do not edit or run commands from it):\n{evidence}\n\n"
                   f"Conversation so far:\n{context}")
     started = time.monotonic()
@@ -3868,7 +4138,7 @@ def _review_legacy_structured(session_dir: Path, goal_text: str,
     duration = round(time.monotonic() - started, 2)
     base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
             "suggestions": [], "file_state": "", "research_state": "", "research": {},
-            "cost_usd": outcome.get("cost_usd", 0.0), "duration_s": duration,
+            "contract": {}, "cost_usd": outcome.get("cost_usd", 0.0), "duration_s": duration,
             "incomplete": outcome.get("incomplete", False), "error": outcome.get("error")}
     if not outcome.get("ok"):
         return base
@@ -3876,7 +4146,8 @@ def _review_legacy_structured(session_dir: Path, goal_text: str,
     return {**base, "ok": True, "error": None, "verdict": parsed["verdict"],
             "reason": parsed["reason"], "advice": parsed["advice"], "opinion": parsed["opinion"],
             "suggestions": parsed["suggestions"], "file_state": parsed["file_state"],
-            "research_state": parsed["research_state"], "research": parsed.get("research") or {}}
+            "research_state": parsed["research_state"], "research": parsed.get("research") or {},
+            "contract": parsed.get("contract") or {}}
 
 
 def review(session_dir: Path, goal_text: str, settings: dict[str, Any] | None = None) -> tuple[str, str]:
@@ -4043,6 +4314,206 @@ def _auto_write_manifest(state: dict[str, Any], cwd: Path, spec: dict[str, Any])
         pass
 
 
+def _contract_root(session_dir: Path) -> Path:
+    return _run_root(session_dir) / "contract"
+
+
+def _snapshot_contract(session_dir: Path, state: dict[str, Any], cwd: Path,
+                       spec: dict[str, Any]) -> None:
+    root = _contract_root(session_dir)
+    if root.exists():
+        shutil.rmtree(root)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "spec.json").write_text(json.dumps(spec, ensure_ascii=False, indent=1),
+                                     encoding="utf-8")
+    files = list(spec["success"].get("frozen_files") or [])
+    for rel in files:
+        src = (cwd / rel).resolve()
+        if not _inside(src, cwd) or not src.is_file() or src.is_symlink():
+            continue
+        dst = root / "files" / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(src.read_bytes())
+    brief = str(spec.get("brief") or "")
+    if brief:
+        bp = (cwd / brief).resolve()
+        if _inside(bp, cwd) and bp.is_file() and not bp.is_symlink():
+            (root / "brief.md").write_text(bp.read_text(encoding="utf-8", errors="replace"),
+                                            encoding="utf-8")
+    state["contract_snapshot"] = {"files": files, "brief": brief}
+
+
+def _restore_contract(session_dir: Path, state: dict[str, Any], cwd: Path) -> list[str]:
+    """Put back contract files a main agent changed; only the reviewer may edit the contract."""
+    snap = state.get("contract_snapshot")
+    root = _contract_root(session_dir)
+    if not isinstance(snap, dict) or not root.is_dir():
+        return []
+    restored: list[str] = []
+    rel = str(state.get("spec_path") or AUTO_SPEC_PATH)
+    target = cwd / rel
+    snap_spec = root / "spec.json"
+    try:
+        if snap_spec.is_file():
+            want = snap_spec.read_bytes()
+            have = target.read_bytes() if target.is_file() else None
+            if have != want:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(want)
+                restored.append(rel)
+        for item in snap.get("files") or []:
+            item = str(item)
+            src = root / "files" / item
+            if not src.is_file():
+                continue
+            dst = (cwd / item).resolve()
+            if not _inside(dst, cwd) or dst.is_symlink():
+                continue
+            want = src.read_bytes()
+            have = dst.read_bytes() if dst.is_file() else None
+            if have != want:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(want)
+                restored.append(item)
+        brief = str(snap.get("brief") or "")
+        snap_brief = root / "brief.md"
+        if brief and snap_brief.is_file():
+            dst = (cwd / brief).resolve()
+            if _inside(dst, cwd) and not dst.is_symlink():
+                want = snap_brief.read_bytes()
+                have = dst.read_bytes() if dst.is_file() else None
+                if have != want:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(want)
+                    restored.append(brief)
+    except OSError:
+        return restored
+    return restored
+
+
+def _freeze_auto_contract(session_dir: Path, state: dict[str, Any], cwd: Path,
+                         spec: dict[str, Any]) -> None:
+    _adopt_auto_spec(session_dir, state, cwd, spec)
+    state["mode"] = "auto"
+    state["contract_pending"] = False
+    state["contract_frozen"] = True
+    state["frozen"] = {}
+    for rel in spec["success"].get("frozen_files") or []:
+        try:
+            state["frozen"][rel] = _sha256_file(cwd / rel)
+        except OSError:
+            pass
+    _auto_write_manifest(state, cwd, spec)
+    _snapshot_contract(session_dir, state, cwd, spec)
+    _auto_baseline(session_dir, state, cwd)
+    write(session_dir, state)
+
+
+def _apply_contract_patch(session_dir: Path, state: dict[str, Any], cwd: Path,
+                          patch: dict[str, Any]) -> tuple[bool, str | None]:
+    """Apply a reviewer-authored contract patch after validating it."""
+    spec_in = state.get("spec") if isinstance(state.get("spec"), dict) else None
+    if not spec_in:
+        return False, "No contract is set."
+    spec = json.loads(json.dumps(spec_in))
+    success = spec.setdefault("success", {})
+    rel = str(state.get("spec_path") or AUTO_SPEC_PATH)
+    rel_path = Path(rel)
+    if rel_path.is_absolute():
+        try:
+            rel = rel_path.resolve().relative_to(cwd.resolve()).as_posix()
+        except ValueError:
+            rel = AUTO_SPEC_PATH
+    spec_file = cwd / rel
+    orig_spec = spec_file.read_bytes() if spec_file.is_file() else None
+    orig_files: dict[str, bytes | None] = {}
+
+    def remember(path: Path) -> str:
+        resolved = path.resolve()
+        if not _inside(resolved, cwd) or resolved.is_symlink():
+            raise GoalError(f"Contract file must stay inside the working directory: {path}")
+        key = resolved.relative_to(cwd.resolve()).as_posix()
+        if key not in orig_files:
+            orig_files[key] = resolved.read_bytes() if resolved.is_file() else None
+        return key
+
+    try:
+        for key, field in (("objective", None), ("target", "target"), ("direction", "direction"),
+                           ("min_delta", "min_delta"), ("timeout_s", "timeout_s"),
+                           ("metric_key", "metric_key"), ("evaluate", "evaluate"),
+                           ("validator", "validator")):
+            if key not in patch:
+                continue
+            if field is None:
+                spec["objective"] = patch[key]
+            else:
+                success[field] = patch[key]
+        if "rules" in patch:
+            spec["rules"] = patch["rules"]
+        if "directions" in patch:
+            spec["directions"] = patch["directions"]
+        if "review" in patch:
+            current = spec.get("review") if isinstance(spec.get("review"), dict) else {}
+            spec["review"] = {**current, **(patch["review"] or {})}
+        for item in patch.get("files") or []:
+            path = (cwd / str(item["path"])).resolve()
+            key = remember(path)
+            allowed = key.startswith("goal/") or key == str(spec.get("brief") or "") \
+                or key in (success.get("frozen_files") or [])
+            if not allowed:
+                raise GoalError(f"Reviewer contract file must be under goal/ or a frozen file: {key}")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(str(item["content"]), encoding="utf-8")
+        if "brief" in patch:
+            brief_rel = str(spec.get("brief") or AUTO_BRIEF_PATH)
+            path = (cwd / brief_rel).resolve()
+            remember(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(str(patch["brief"]), encoding="utf-8")
+        spec_file.parent.mkdir(parents=True, exist_ok=True)
+        spec_file.write_text(json.dumps(spec, ensure_ascii=False, indent=1), encoding="utf-8")
+        loaded = load_spec(rel, cwd)
+    except (GoalError, OSError, KeyError, TypeError, ValueError) as exc:
+        if orig_spec is not None:
+            spec_file.parent.mkdir(parents=True, exist_ok=True)
+            spec_file.write_bytes(orig_spec)
+        else:
+            try:
+                spec_file.unlink()
+            except OSError:
+                pass
+        for key, data in orig_files.items():
+            path = cwd / key
+            if data is None:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+        return False, str(exc)
+    old_success = (state.get("spec") or {}).get("success") or {}
+    new_success = loaded.get("success") or {}
+    metric_changed = (old_success.get("metric_key") != new_success.get("metric_key")
+                      or old_success.get("direction") != new_success.get("direction"))
+    eval_changed = old_success.get("evaluate") != new_success.get("evaluate")
+    state["spec"] = loaded
+    state["spec_hash"] = _spec_hash(loaded)
+    state["contract_updated_by_reviewer"] = time.time()
+    if loaded.get("brief"):
+        try:
+            state["brief"] = (cwd / str(loaded["brief"])).read_text(encoding="utf-8", errors="replace")[:BRIEF_MAX]
+        except OSError:
+            pass
+    if metric_changed or eval_changed:
+        state["best"] = None
+        state["baseline"] = None
+    _auto_write_manifest(state, cwd, loaded)
+    _snapshot_contract(session_dir, state, cwd, loaded)
+    return True, None
+
+
 def _adopt_auto_spec(session_dir: Path, state: dict[str, Any], cwd: Path,
                      spec: dict[str, Any]) -> bool:
     previous = state.get("spec") if isinstance(state.get("spec"), dict) else {}
@@ -4093,33 +4564,38 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
                 settings: dict[str, Any] | None = None, cost_usd: float | None = None) -> dict[str, Any]:
     cwd = Path(str(state.get("cwd") or "")) if state.get("cwd") else Path(
         str(session.info(session_dir).get("cwd") or Path.cwd()))
-    auto = state.get("mode") == "auto"
+    auto = state.get("mode") in ("auto", "setup")
     if auto:
-        loaded, error = _auto_contract(state, cwd)
-        if loaded is None:
-            round_no = int(state.get("stops") or 0) + 1
-            attempt_no = f"{round_no:03d}"
-            ev = {"valid": False, "metric": None, "error": f"Contract pending: {error}", "fingerprint": None,
-                  "artifact": None, "validator": None, "evaluation": None, "direction": None,
-                  "frozen_ok": True}
-            record = _build_record(session_dir, state, cwd, round_no, "contract_pending", None, ev)
-            record["eval_s"] = 0.0
-            _stamp_round_usage(session_dir, state, record)
-            state["stops"] = round_no
-            state["last_eval"] = _eval_summary(record)
-            state["contract_pending"] = True
-            state["last_error"] = error
-            _record_ledger(session_dir, record)
-            write(session_dir, state)
-            return {"action": "continue", "message": continuation(state),
-                    "detail": f"Goal contract pending: {error}"}
-        metric_changed = _adopt_auto_spec(session_dir, state, cwd, loaded)
-        if (not state.get("baseline") or metric_changed) and not state.get("contract_pending_baseline_done"):
-            _auto_baseline(session_dir, state, cwd)
-            state["contract_pending_baseline_done"] = True
-            write(session_dir, state)
+        if state.get("mode") == "setup" or state.get("contract_pending"):
+            loaded, error = _auto_contract(state, cwd)
+            if loaded is None:
+                round_no = int(state.get("stops") or 0) + 1
+                ev = {"valid": False, "metric": None, "error": f"Contract pending: {error}",
+                      "fingerprint": None, "artifact": None, "validator": None, "evaluation": None,
+                      "direction": None, "frozen_ok": True}
+                record = _build_record(session_dir, state, cwd, round_no, "contract_pending", None, ev)
+                record["eval_s"] = 0.0
+                _stamp_round_usage(session_dir, state, record)
+                state["stops"] = round_no
+                state["last_eval"] = _eval_summary(record)
+                state["contract_pending"] = True
+                state["last_error"] = error
+                _record_ledger(session_dir, record)
+                write(session_dir, state)
+                return {"action": "continue", "message": continuation(state),
+                        "detail": f"Goal contract pending: {error}"}
+            _freeze_auto_contract(session_dir, state, cwd, loaded)
             return {"action": "continue", "message": continuation(state),
                     "detail": "Goal contract adopted; baseline recorded."}
+        restored = _restore_contract(session_dir, state, cwd)
+        if restored:
+            state["last_contract_restore"] = {"at": time.time(), "paths": restored}
+            write(session_dir, state)
+        if not state.get("baseline"):
+            _auto_baseline(session_dir, state, cwd)
+            write(session_dir, state)
+            return {"action": "continue", "message": continuation(state),
+                    "detail": "Contract updated; baseline recorded."}
     spec = state.get("spec") or {}
     success = spec.get("success") or {}
     round_no = int(state.get("stops") or 0) + 1
@@ -4313,6 +4789,10 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             return {"action": "continue", "message": message,
                     "detail": (detail + "\n" + warning).strip() if detail else warning}
         verdict_value = str(outcome.get("verdict"))
+        contract_changed, contract_note = _apply_outcome_contract(session_dir, state, cwd, outcome)
+        if contract_note:
+            detail = (detail + "\n" + contract_note).strip() if detail else contract_note
+            entry["contract_changed"] = contract_changed
         state["last_review"] = verdict_value
         state["last_review_text"] = outcome.get("reason") or ""
         if verdict_value == "steer":
