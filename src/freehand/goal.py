@@ -834,7 +834,12 @@ def _artifact_meta(abs_path: Path, rel: str | None, attempt_dir: Path, copy: boo
             attempt_dir.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(abs_path, tmp)
             os.replace(tmp, dest)
-            copy_rel = f"attempts/{attempt_dir.name}/{dest.name}"
+            parent = attempt_dir.parent
+            root = parent.parent if parent.name == "attempts" else parent
+            try:
+                copy_rel = f"{attempt_dir.relative_to(root).as_posix()}/{dest.name}"
+            except ValueError:
+                copy_rel = f"attempts/{attempt_dir.name}/{dest.name}"
         except OSError:
             try:
                 tmp.unlink()
@@ -842,6 +847,16 @@ def _artifact_meta(abs_path: Path, rel: str | None, attempt_dir: Path, copy: boo
                 pass
             copy_rel = None
     return {"path": rel, "exists": True, "sha256": sha, "size": size, "copy": copy_rel}
+
+
+def _baseline_copy_present(session_dir: Path, ev: dict[str, Any]) -> bool:
+    artifact = ev.get("artifact") if isinstance(ev, dict) else None
+    if not isinstance(artifact, dict):
+        return False
+    copy_rel = artifact.get("copy")
+    if not isinstance(copy_rel, str) or not copy_rel.strip():
+        return True
+    return (_run_root(session_dir) / copy_rel).is_file()
 
 
 def _evaluate(state: dict[str, Any], cwd: Path, attempt_dir: Path, *,
@@ -976,11 +991,46 @@ def _record_ledger(session_dir: Path, record: dict[str, Any]) -> None:
     session._atomic_write_json(attempt_dir / "record.json", record)
     ledger = _ledger_path(session_dir)
     ledger.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+    try:
+        existing = ledger.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        existing = []
+    attempt = str(record["attempt"])
+    if any(_ledger_attempt(raw) == attempt for raw in existing):
+        # The round was committed once but not saved to state (crash or save conflict); a re-run
+        # of the same attempt replaces that row instead of appending a duplicate that verify rejects.
+        kept: list[str] = []
+        placed = False
+        for raw in existing:
+            if _ledger_attempt(raw) == attempt:
+                if not placed:
+                    kept.append(line)
+                    placed = True
+                continue
+            kept.append(raw)
+        text = "\n".join(kept) + "\n"
+        tmp = ledger.with_name(ledger.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, ledger)
+        return
     with open(ledger, "a", encoding="utf-8") as handle:
-        handle.write(line)
+        handle.write(line + "\n")
         handle.flush()
         os.fsync(handle.fileno())
+
+
+def _ledger_attempt(raw: str) -> str | None:
+    if not raw.strip():
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    return str(data.get("attempt")) if isinstance(data, dict) and data.get("attempt") is not None else None
 
 
 def _ledger_records(session_dir: Path) -> list[dict[str, Any]]:
@@ -1618,6 +1668,10 @@ def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
     write(session_dir, state)
     attempt_no = "000"
     attempt_dir = _attempt_dir(session_dir, attempt_no)
+    if baseline_ev is not None and not _baseline_copy_present(session_dir, baseline_ev):
+        # The probe evaluated into auto-check/, which the reset just removed; re-run so the
+        # baseline record points at a stored copy verify can audit.
+        baseline_ev = None
     ev = baseline_ev if baseline_ev is not None else _evaluate(state, cwd, attempt_dir)
     decision = "baseline" if ev.get("valid") else "invalid"
     record = _build_record(session_dir, state, cwd, 0, decision, None, ev)

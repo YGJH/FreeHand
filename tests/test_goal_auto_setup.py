@@ -466,3 +466,41 @@ def test_state_summary_reports_remaining_cost_from_usage_snapshot(tmp_path):
     state["usage_total"] = {"cost_usd": 1.25, "cost_known": True}
     text = goal._state_summary(state, None, include_reviews=False)
     assert "$3.75 cost left" in text
+
+
+def test_round_rerun_after_crash_before_state_save_replaces_ledger_row(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    _write_contract(project, objective="raise the score", target=10.0)
+    session_dir = tmp_path / "session"
+    goal.start_auto(session_dir, "raise the score", cwd=project)
+    goal.advance(session_dir)                      # adopt: baseline, stops=1
+    (project / "artifact.txt").write_text("3.0", encoding="utf-8")
+    goal.advance(session_dir)                      # attempt 002, stops=2
+    before = (session_dir / ".state" / "goal.json").read_text(encoding="utf-8")
+    (project / "artifact.txt").write_text("4.0", encoding="utf-8")
+    goal.advance(session_dir)                      # attempt 003 written, state saved
+    # Simulate a crash after the ledger append and before the state save: the round re-runs.
+    (session_dir / ".state" / "goal.json").write_text(before, encoding="utf-8")
+    (project / "artifact.txt").write_text("5.0", encoding="utf-8")
+    goal.advance(session_dir)
+    rows = _ledger(session_dir)
+    ids = [row["attempt"] for row in rows]
+    assert ids == sorted(set(ids))
+    assert ids[-1] == "003"
+    assert rows[-1]["metric"] == 5.0
+    report = goal.verify(session_dir)
+    assert report["ok"] is True, report.get("issues")
+
+
+def test_start_auto_reuse_baseline_copy_verifies(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("2.0", encoding="utf-8")
+    _write_contract(project, objective="reach five", target=5.0, budget={"max_rounds": 2}, scale=2.0)
+    session_dir = tmp_path / "session"
+    state = goal.start_auto(session_dir, "reach five", cwd=project)
+    assert state["mode"] == "auto"
+    report = goal.verify(session_dir)
+    assert report["ok"] is True, report.get("issues")
