@@ -70,7 +70,8 @@ def _review_cadence(settings: dict[str, Any] | None,
     if isinstance(configured, int) and not isinstance(configured, bool) and configured >= 1:
         return configured, "settings"
     if state.get("version") == 2:
-        review = (state.get("spec") or {}).get("review") or {}
+        spec = state.get("spec") or state.get("pending_spec") or {}
+        review = spec.get("review") or {}
         every = review.get("every", SPEC_REVIEW_EVERY)
         source = "spec"
     else:
@@ -3537,15 +3538,18 @@ def ask_reviewer(session_dir: Path, question: str,
                 "contract_changed": bool(last_ask.get("contract_changed")),
                 "contract_note": last_ask.get("contract_note") or "",
                 "verdict": last_ask.get("verdict"), "cached": True}
+    started = time.monotonic()
     if state.get("version") == 2:
-        outcome = _review_v2(session_dir, state, settings, question=question)
+        outcome = dict(_review_v2(session_dir, state, settings, question=question))
+        outcome["duration_s"] = round(time.monotonic() - started, 2)
         cwd = Path(str(state.get("cwd") or "."))
         changed, note = _apply_outcome_contract(session_dir, state, cwd, outcome)
         if changed:
             outcome["contract_changed"] = True
     else:
-        outcome = _review_legacy_structured(session_dir, str(state.get("text") or ""),
-                                           settings, question=question)
+        outcome = dict(_review_legacy_structured(session_dir, str(state.get("text") or ""),
+                                                settings, question=question))
+        outcome["duration_s"] = round(time.monotonic() - started, 2)
         changed, note = False, ""
     _record_ask(session_dir, state, outcome, question, "ask")
     if not outcome.get("ok"):
@@ -4817,6 +4821,50 @@ def _auto_baseline(session_dir: Path, state: dict[str, Any], cwd: Path,
     return {"ev": ev, "record": record}
 
 
+def _setup_review(session_dir: Path, state: dict[str, Any],
+                  on_review: Callable[[], None] | None, settings: dict[str, Any] | None,
+                  cost_usd: float | None) -> None:
+    """Setup branches return before the normal review block, so run the first review here."""
+    trigger = _review_trigger_reason(state, settings, cost_usd=cost_usd)
+    if not trigger:
+        return
+    if on_review is not None:
+        on_review()
+    started = time.monotonic()
+    outcome = _review_v2(session_dir, state, settings)
+    review_s = round(time.monotonic() - started, 2)
+    cost = float(outcome.get("cost_usd") or 0.0)
+    round_no = int(state.get("stops") or 0)
+    state["reviews"] = int(state.get("reviews") or 0) + 1
+    state["last_review_round"] = round_no
+    state["last_review_at"] = time.time()
+    state["last_review_spend_usd"] = _spent(state, cost_usd)
+    state["reviewer_cost_usd"] = round(float(state.get("reviewer_cost_usd") or 0.0) + cost, 6)
+    state["reviewer_time_s"] = round(float(state.get("reviewer_time_s") or 0.0) + review_s, 2)
+    entry: dict[str, Any] = {"round": round_no, "at": time.time(), "duration_s": review_s,
+                             "verdict": outcome.get("verdict"),
+                             "reason": outcome.get("reason") or "",
+                             "advice": outcome.get("advice") or "",
+                             "research": outcome.get("research") or {},
+                             "error": outcome.get("error"),
+                             "trigger": trigger, "cost_usd": cost}
+    if not outcome.get("ok"):
+        state["reviewer_failures"] = int(state.get("reviewer_failures") or 0) + 1
+        state["last_review"] = "unavailable"
+        state["last_review_text"] = str(outcome.get("error") or "")
+        entry["applied"] = "continue"
+        _append_history(state, entry)
+        return
+    verdict_value = str(outcome.get("verdict") or "continue")
+    state["last_review"] = verdict_value
+    state["last_review_text"] = outcome.get("reason") or ""
+    if verdict_value != "achieved":
+        _apply_advice(state, round_no, verdict_value,
+                      _review_advice_text(outcome, reason_fallback=True))
+    entry["applied"] = "continue"
+    _append_history(state, entry)
+
+
 def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable[[], None] | None = None,
                 settings: dict[str, Any] | None = None, cost_usd: float | None = None) -> dict[str, Any]:
     cwd = Path(str(state.get("cwd") or "")) if state.get("cwd") else Path(
@@ -4825,6 +4873,10 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
     if auto:
         if state.get("mode") == "setup" or state.get("contract_pending"):
             loaded, error = _auto_contract(state, cwd)
+            if loaded is not None:
+                state["pending_spec"] = loaded
+            else:
+                state.pop("pending_spec", None)
             if loaded is None:
                 round_no = int(state.get("stops") or 0) + 1
                 ev = {"valid": False, "metric": None, "error": f"Contract pending: {error}",
@@ -4838,6 +4890,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
                 state["contract_pending"] = True
                 state["last_error"] = error
                 _record_ledger(session_dir, record)
+                _setup_review(session_dir, state, on_review, settings, cost_usd)
                 write(session_dir, state)
                 return {"action": "continue", "message": continuation(state),
                         "detail": f"Goal contract pending: {error}"}
@@ -4859,15 +4912,19 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
                 state["contract_pending"] = True
                 state["last_error"] = existing_problem
                 _record_ledger(session_dir, record)
+                _setup_review(session_dir, state, on_review, settings, cost_usd)
                 write(session_dir, state)
                 return {"action": "continue", "message": continuation(state),
                         "detail": f"Goal contract pending: {existing_problem}"}
             _freeze_auto_contract(session_dir, state, cwd, loaded, baseline_ev=baseline_ev)
+            state.pop("pending_spec", None)
+            state["stops"] = int(state.get("stops") or 0) + 1
             state["lifecycle_notice"] = {
                 "round": int(state.get("stops") or 0),
                 "text": ("Contract frozen; only the reviewer can change it. Use "
                          "`freehand goal ask \"...\"` for direction or contract changes."),
             }
+            _setup_review(session_dir, state, on_review, settings, cost_usd)
             write(session_dir, state)
             return {"action": "continue", "message": continuation(state),
                     "detail": "Goal contract adopted; baseline recorded."}

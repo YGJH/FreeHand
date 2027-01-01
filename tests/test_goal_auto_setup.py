@@ -126,6 +126,7 @@ def test_auto_records_pending_then_adopts_contract_and_continues(tmp_path):
     assert adopted["action"] == "continue" and "baseline" in adopted["detail"].lower()
     state = goal.status(session_dir)
     assert state["mode"] == "auto" and state["contract_pending"] is False
+    assert state["stops"] == 2
     assert state["baseline"]["metric"] == 1.0
     assert state["best"]["metric"] == 1.0
     assert any(row["decision"] == "baseline" for row in _ledger(session_dir))
@@ -276,6 +277,38 @@ def test_auto_first_round_triggers_early_review_when_interval_is_long(isolated_h
         assert decision["action"] == "continue"
         assert len(reviewer.requests) == 1
         assert goal.status(session_dir)["review_audit"][-1]["trigger"] == "first"
+    finally:
+        reviewer.close()
+
+
+def test_setup_pending_round_triggers_first_review_and_shows_advice(isolated_home, tmp_path):
+    from fake_providers import FakeChat
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    _write_contract(project, objective="raise the score", target=5.0,
+                    budget={"max_rounds": 5})
+    spec = json.loads((project / "goal" / "spec.json").read_text(encoding="utf-8"))
+    spec["autonomy"]["ignore_budgets"] = True
+    spec["review"] = {"every": 10, "allow_achieved": False, "stall_rounds": None}
+    (project / "goal" / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+    reviewer = FakeChat([{"content": json.dumps({"verdict": "steer", "reason": "contract pending",
+                                                 "advice": "Set ignore_budgets false and add budgets."})}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir = tmp_path / "session"
+        state = goal.start_auto(session_dir, "raise the score", cwd=project)
+        assert state["mode"] == "setup" and state["contract_pending"] is True
+        decision = goal.advance(session_dir)
+        assert decision["action"] == "continue"
+        assert len(reviewer.requests) == 1
+        audit = goal.status(session_dir)["review_audit"]
+        assert audit[-1]["trigger"] == "first"
+        assert "Set ignore_budgets false and add budgets." in decision["message"]
+        goal.advance(session_dir)
+        assert len(reviewer.requests) == 1
     finally:
         reviewer.close()
 
