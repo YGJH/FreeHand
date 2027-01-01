@@ -4785,6 +4785,7 @@ def _adopt_auto_spec(session_dir: Path, state: dict[str, Any], cwd: Path,
     state["spec"] = spec
     state["spec_hash"] = _spec_hash(spec)
     state["contract_pending"] = False
+    state["last_error"] = None
     state["spec_changed"] = changed
     if changed:
         state["last_spec_change_round"] = int(state.get("stops") or 0) + 1
