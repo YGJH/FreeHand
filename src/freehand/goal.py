@@ -3542,6 +3542,17 @@ def _apply_outcome_contract(session_dir: Path, state: dict[str, Any], cwd: Path,
     return changed, "reviewer updated the contract"
 
 
+def _ask_advice_round(state: dict[str, Any]) -> int:
+    """Round number an `ask` answer guides: the in-progress round, not the last finished one.
+
+    An ask happens while round `stops + 1` is running; the next continuation is built after that
+    round's evaluation, when `stops` has become `stops + 1`. Stamping the finished-round number
+    would make the advice stale (age 1) and the v2 continuation would silently drop it.
+    """
+    stops = int(state.get("stops") or 0)
+    return stops + 1 if state.get("version") == 2 else stops
+
+
 def _record_ask(session_dir: Path, state: dict[str, Any], outcome: dict[str, Any],
                 question: str, trigger: str) -> None:
     cost = float(outcome.get("cost_usd") or 0.0)
@@ -3572,7 +3583,7 @@ def _record_ask(session_dir: Path, state: dict[str, Any], outcome: dict[str, Any
     state["last_review_text"] = outcome.get("reason") or ""
     if verdict_value != "achieved":
         advice_text = _review_advice_text(outcome, reason_fallback=True)
-        _apply_advice(state, int(state.get("stops") or 0), verdict_value, advice_text)
+        _apply_advice(state, _ask_advice_round(state), verdict_value, advice_text)
         entry["applied"] = "continue"
     else:
         entry["applied"] = "achieved"

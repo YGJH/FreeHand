@@ -1644,6 +1644,26 @@ def test_reviewer_receives_recent_context_and_main_agent_can_ask(isolated_home, 
         reviewer.close()
 
 
+def test_ask_advice_reaches_the_next_round_continuation(isolated_home, tmp_path):
+    reviewer = FakeChat([{"content": json.dumps({
+        "verdict": "steer", "reason": "new mechanism",
+        "advice": "Try population synthesis."})}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, project, _, _ = _start(tmp_path, changes={
+            "review": {"every": None, "allow_achieved": False, "stall_rounds": None}})
+        # Asked while round 1 runs (stops == 0): the answer guides the round after it finishes.
+        assert goal.status(session_dir)["stops"] == 0
+        assert goal.ask_reviewer(session_dir, "Which mechanism should I try?")["ok"] is True
+        assert goal.status(session_dir)["advice"]["round"] == 1
+        _set_artifact(project, "2.0")
+        decision = goal.advance(session_dir)
+        assert "Reviewer advice: Try population synthesis." in decision["message"]
+    finally:
+        reviewer.close()
+
+
 def test_contract_pending_continuation_shows_validation_error(isolated_home, tmp_path):
     project = tmp_path / "project"
     project.mkdir()
