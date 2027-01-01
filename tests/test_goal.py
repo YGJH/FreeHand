@@ -2935,3 +2935,20 @@ def test_review_trigger_considers_time_and_accumulated_cost(isolated_home):
     assert not goal._review_extra_trigger(recent, 0.5)
     assert goal._review_extra_trigger({**state, "last_review_spend_usd": 0.5}, 2.6)
     assert not goal._review_extra_trigger({**state, "last_review_spend_usd": 1.0}, 2.6)
+
+
+def test_reviewer_contract_patch_cannot_overwrite_spec_or_manifest(isolated_home, tmp_path):
+    project = tmp_path / "project"
+    (project / "goal").mkdir(parents=True)
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    spec = _merge(_base_spec(_metric_evaluator(project)), {"budget": {"max_rounds": 5}})
+    spec_path = _write_spec(project, spec, name="goal/spec.json")
+    session_dir = tmp_path / "session"
+    state = goal.start_spec(session_dir, spec_path, cwd=project)
+    changed, error = goal._apply_contract_patch(session_dir, state, project, {
+        "files": [{"path": "goal/spec.json", "content": "{}"}]})
+    assert changed is False and "may not overwrite" in (error or "")
+    changed, error = goal._apply_contract_patch(session_dir, state, project, {
+        "files": [{"path": "goal/frozen.json", "content": "{}"}]})
+    assert changed is False and "may not overwrite" in (error or "")
+    assert json.loads((project / "goal" / "spec.json").read_text(encoding="utf-8"))["version"] == 2

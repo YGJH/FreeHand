@@ -293,3 +293,50 @@ def test_cli_goal_run_auto_starts_immediately_without_setup(tmp_path):
         assert rc == 3
     finally:
         main.close()
+
+
+def test_setup_contract_edit_cannot_bypass_budget_rule(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    _write_contract(project, objective="raise the score", target=5.0)
+    spec_path = project / "goal" / "spec.json"
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    spec["autonomy"]["ignore_budgets"] = True
+    spec["budget"] = {}
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    session_dir = tmp_path / "session"
+    state = goal.start_auto(session_dir, "raise the score", cwd=project)
+    assert state["mode"] == "setup" and "ignores budgets" in state["last_error"]
+
+    spec["objective"] = "raise the score twice"
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    decision = goal.advance(session_dir)
+    assert decision["action"] == "continue"
+    state = goal.status(session_dir)
+    assert state["mode"] == "setup" and state["contract_pending"] is True
+    assert "ignores budgets" in state["last_error"]
+
+    spec["autonomy"]["ignore_budgets"] = False
+    spec["budget"] = {"max_rounds": 2}
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    goal.advance(session_dir)
+    state = goal.status(session_dir)
+    assert state["mode"] == "auto" and state["contract_pending"] is False
+
+
+def test_initial_message_shows_pending_contract_error(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    _write_contract(project, objective="raise the score", target=5.0)
+    spec_path = project / "goal" / "spec.json"
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    spec["budget"] = {}
+    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    session_dir = tmp_path / "session"
+    state = goal.start_auto(session_dir, "raise the score", cwd=project)
+    assert state["mode"] == "setup" and "no finite budget" in state["last_error"]
+    message = goal.initial_message("raise the score", state)
+    assert message.startswith("Goal: raise the score\nContract pending: ")
+    assert "no finite budget" in message

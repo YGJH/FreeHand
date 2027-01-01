@@ -1754,12 +1754,15 @@ def auto_initial_message(state: dict[str, Any]) -> str:
     """First message for /goal --auto: Goal: ...; add project layout only when it is missing."""
     text = _goal_text_key(str(state.get("text") or ""))
     cwd = Path(str(state.get("cwd") or "."))
+    pending = ""
+    if state.get("contract_pending") and state.get("last_error"):
+        pending = f"Contract pending: {state['last_error']}"
     if _goal_project_files(cwd):
-        return f"Goal: {text}"
+        return f"Goal: {text}" + (f"\n{pending}" if pending else "")
     structure = ("goal/brief.md, goal/spec.json (version 2 with evaluator, metric, target and rules), "
                  "an evaluator, and HANDOFF.md are the usual project files; create or update them as useful. "
                  "You can ask the reviewer with `freehand goal ask \"...\"`.")
-    return render_prompt("auto_initial", goal=text, structure=structure, existing="")
+    return render_prompt("auto_initial", goal=text, structure=structure, existing=pending)
 
 
 # ---- external runner supervision -------------------------------------------------------------------------------
@@ -4406,21 +4409,28 @@ def _manifest_baseline(cwd: Path, goal_hash: str | None = None) -> float | None:
     return None
 
 
+def _contract_budget_problem(spec: dict[str, Any]) -> str | None:
+    """Every adopted contract must be bounded: no ignore_budgets and at least one finite budget."""
+    if _ignore_budgets({"spec": spec}):
+        return "Contract ignores budgets; set ignore_budgets false and finite budgets in goal/spec.json."
+    budget = spec.get("budget") or {}
+    if not any(budget.get(key) is not None for key in ("max_rounds", "max_cost_usd", "max_wall_clock_s")):
+        return "Contract has no finite budget; add max_rounds, max_cost_usd or max_wall_clock_s."
+    return None
+
+
 def _setup_contract_problem(state: dict[str, Any], spec: dict[str, Any],
                             ev: dict[str, Any] | None = None) -> str | None:
     """Why an existing setup contract should not be silently frozen.
 
     The main model may edit an existing contract during setup; once frozen, only the reviewer can change it.
     """
+    problem = _contract_budget_problem(spec)
+    if problem:
+        return problem
     existing = state.get("setup_existing_spec_hash")
-    if not existing or existing != _spec_hash(spec):
+    if existing and existing != _spec_hash(spec):
         return None
-    probe = {"spec": spec}
-    if _ignore_budgets(probe):
-        return ("Existing contract ignores budgets; set ignore_budgets false and finite budgets in goal/spec.json.")
-    budget = spec.get("budget") or {}
-    if not any(budget.get(key) is not None for key in ("max_rounds", "max_cost_usd", "max_wall_clock_s")):
-        return "Existing contract has no finite budget; add max_rounds, max_cost_usd or max_wall_clock_s."
     if isinstance(ev, dict) and ev.get("valid") and _finite_metric(ev.get("metric")):
         frozen_metric = _manifest_baseline(Path(str(state.get("cwd") or ".")),
                                            str(state.get("goal_hash") or "") or None)
@@ -4697,6 +4707,8 @@ def _apply_contract_patch(session_dir: Path, state: dict[str, Any], cwd: Path,
                 or key in (success.get("frozen_files") or [])
             if not allowed:
                 raise GoalError(f"Reviewer contract file must be under goal/ or a frozen file: {key}")
+            if key in {rel, AUTO_FROZEN_PATH}:
+                raise GoalError(f"Reviewer contract file may not overwrite {key}; use contract fields instead.")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(str(item["content"]), encoding="utf-8")
         if "brief" in patch:
