@@ -55,7 +55,7 @@ def _write_contract(project: Path, *, objective: str = "raise the score",
         "objective": objective,
         "brief": "goal/brief.md",
         "success": success,
-        "budget": budget or {},
+        "budget": budget or {"max_rounds": 5},
         "review": {"every": None, "allow_achieved": False, "stall_rounds": None},
         "rules": ["Do not talk to other competitors."],
         "autonomy": {"until_achieved": False, "needs_human_pauses": True, "ignore_budgets": False},
@@ -200,13 +200,84 @@ def test_start_auto_reuses_existing_contract_and_budget(tmp_path):
                     budget={"max_rounds": 2}, scale=2.0)
     session_dir = tmp_path / "session"
     state = goal.start_auto(session_dir, "reach five", cwd=project)
-    assert state["version"] == 2 and state["best"]["metric"] == 4.0
+    assert state["version"] == 2 and state["mode"] == "auto" and state["best"]["metric"] == 4.0
     assert state["spec"]["budget"]["max_rounds"] == 2
     for _ in range(4):
         if goal.advance(session_dir)["action"] == "stopped":
             break
     state = goal.status(session_dir)
     assert state["stopped_reason"] == "max_rounds" and state["active"] is False
+
+
+def test_start_auto_rejects_unbounded_existing_contract_and_shows_error(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    _write_contract(project, objective="raise the score", target=5.0, budget={})
+    spec = json.loads((project / "goal" / "spec.json").read_text(encoding="utf-8"))
+    spec["autonomy"] = {"until_achieved": True, "needs_human_pauses": False, "ignore_budgets": True}
+    spec["budget"] = {}
+    (project / "goal" / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+    session_dir = tmp_path / "session"
+    state = goal.start_auto(session_dir, "raise the score", cwd=project)
+    assert state["mode"] == "setup"
+    assert "ignores budgets" in state["last_error"]
+    goal.advance(session_dir)
+    state = goal.status(session_dir)
+    assert state["mode"] == "setup" and state["contract_pending"] is True
+    text = goal.continuation(state)
+    assert "Contract pending:" in text and "ignore_budgets" in text
+
+
+def test_apply_runtime_budget_limits_goal_turn_and_restores(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    _write_contract(project, objective="raise the score", target=5.0,
+                    budget={"max_rounds": 5, "max_cost_usd": 3.0, "max_wall_clock_s": 100})
+    session_dir = tmp_path / "session"
+    goal.start_auto(session_dir, "raise the score", cwd=project)
+
+    class FakeAgent:
+        cfg = {"goal_round_seconds": 1800, "max_cost_usd": None}
+        meta = {"cost_usd": 1.0}
+
+    agent = FakeAgent()
+    goal.apply_runtime_budget(agent, session_dir)
+    assert agent.cfg["max_cost_usd"] == 3.0
+    assert agent.cfg["goal_round_seconds"] <= 100
+    state = goal.status(session_dir)
+    state["active"] = False
+    goal.write(session_dir, state)
+    goal.apply_runtime_budget(agent, session_dir)
+    assert agent.cfg["max_cost_usd"] is None
+    assert agent.cfg["goal_round_seconds"] == 1800
+
+
+def test_auto_first_round_triggers_early_review_when_interval_is_long(isolated_home, tmp_path):
+    from fake_providers import FakeChat
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    _write_contract(project, objective="raise the score", target=5.0,
+                    budget={"max_rounds": 5})
+    spec = json.loads((project / "goal" / "spec.json").read_text(encoding="utf-8"))
+    spec["review"] = {"every": 10, "allow_achieved": False, "stall_rounds": None}
+    (project / "goal" / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+    reviewer = FakeChat([{"content": json.dumps({"verdict": "steer", "reason": "start",
+                                                 "advice": "Inspect the bottleneck."})}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir = tmp_path / "session"
+        goal.start_auto(session_dir, "raise the score", cwd=project)
+        decision = goal.advance(session_dir)
+        assert decision["action"] == "continue"
+        assert len(reviewer.requests) == 1
+        assert goal.status(session_dir)["review_audit"][-1]["trigger"] == "first"
+    finally:
+        reviewer.close()
 
 
 def test_cli_goal_run_auto_starts_immediately_without_setup(tmp_path):

@@ -2234,6 +2234,7 @@ class Interactive:
                 self.agent.save_meta()
 
         try:
+            goal.apply_runtime_budget(self.agent, self.dir)
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped,
                                                 goal_round=getattr(self, "_goal_round", False))
         except (Cancelled, KeyboardInterrupt):
@@ -3908,6 +3909,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         settings = session.load_settings()
         rc = 0
         while True:
+            goal.apply_runtime_budget(agent, session_dir)
             status, summary = agent.submit(pending, on_cancel=stopped, interactive=False,
                                            goal_round=goal.round_boundary_active(session_dir))
             if status not in ("replied", "done"):

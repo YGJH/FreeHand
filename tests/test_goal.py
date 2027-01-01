@@ -2092,7 +2092,8 @@ def test_terminal_goal_spec_end_to_end_baseline_rounds_target_and_invalid_spec(i
         "c.write_text(str(n + 1))\n"
         "print(json.dumps({'score': float(Path(os.environ['GOAL_ARTIFACT']).read_text())}))\n"
     ))
-    spec = _merge(_base_spec(evaluator), {"objective": "reach five", "success": {"target": 5.0}})
+    spec = _merge(_base_spec(evaluator), {"objective": "reach five", "success": {"target": 5.0},
+                                          "budget": {"max_rounds": 5}})
     _write_auto_spec(project, spec)
 
     def reply(value: str, text: str):
@@ -2195,7 +2196,7 @@ def test_web_goal_spec_end_to_end_target_pause_resume_off(isolated_home, tmp_pat
         "print(json.dumps({'score': float(Path(os.environ['GOAL_ARTIFACT']).read_text())}))\n"
     ))
     _write_auto_spec(project, _merge(_base_spec(evaluator), {
-        "objective": "reach five", "success": {"target": 5.0},
+        "objective": "reach five", "success": {"target": 5.0}, "budget": {"max_rounds": 5},
     }))
     _write_spec(project, _merge(_base_spec(evaluator), {
         "objective": "keep iterating", "success": {"target": 99.0},

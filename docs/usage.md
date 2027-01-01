@@ -280,9 +280,14 @@ snapshot if it detects a change. The reviewer maintains the contract and can pat
 `brief` or `files` in its JSON reply. Spec continuations send only the target, the round's keep-going line, and
 reviewer advice on reviewer rounds.
 
-A later `/goal --auto TEXT` reuses an existing valid `goal/spec.json` immediately; otherwise setup rounds record
+A later `/goal --auto TEXT` reuses an existing valid `goal/spec.json` immediately only when it is bounded and its
+recorded baseline still matches the evaluator; an unbounded or stale existing contract stays in setup and shows the
+validation error in its continuation until the main model updates it. Otherwise setup rounds record
 `contract_pending` without blocking the main model until a valid contract exists. `goal/frozen.json` records the
 current goal hash, spec hash, frozen file hashes and baseline so later runs can inspect or reuse the contract.
+The spec's remaining wall-clock and cost budgets are applied to the running agent before each goal turn, so a
+budget can stop a long round instead of waiting for the round to finish. Auto goals trigger an early first review
+before the configured periodic cadence.
 Reviewer input includes one bounded recent-session context stream (assistant messages, reasoning, tool
 calls/results and changes) plus the latest ledger, workspace evidence and, if needed, conversation fallback.
 Optional `review.evidence` entries (`path`, optional `section` and `tail_chars`) add bounded,

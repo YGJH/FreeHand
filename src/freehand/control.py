@@ -1207,6 +1207,7 @@ class Controller:
                 self.agent.save_meta()
 
         try:
+            goal.apply_runtime_budget(self.agent, self.dir)
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped,
                                                 goal_round=goal_round)
         except (Cancelled, KeyboardInterrupt):

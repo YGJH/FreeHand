@@ -258,6 +258,7 @@ def test_terminal_spec_goal_forces_rounds_while_tool_calls_continue(isolated_hom
     spec["objective"] = "raise the score to two"
     spec["success"]["target"] = 2.0
     spec["review"] = {"every": None, "allow_achieved": False, "stall_rounds": None}
+    spec["budget"] = {"max_rounds": 10}
     (project / "goal").mkdir(parents=True, exist_ok=True)
     _write_spec(project, spec, "goal/spec.json")
 

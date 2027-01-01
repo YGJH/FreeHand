@@ -1711,13 +1711,25 @@ def start_auto(session_dir: Path, text: str, *, cwd: Path, cost_usd: float = 0.0
     if reused:
         return start_spec(session_dir, AUTO_SPEC_PATH, cwd=cwd, cost_usd=cost_usd,
                           replace=True, auto=True, baseline_ev=ev)
+    existing_hash = ""
+    existing_spec: dict[str, Any] | None = None
     try:
-        load_spec(AUTO_SPEC_PATH, cwd)
+        existing_spec = load_spec(AUTO_SPEC_PATH, cwd)
+        existing_hash = _spec_hash(existing_spec)
     except GoalError:
-        pass
-    else:
-        return start_spec(session_dir, AUTO_SPEC_PATH, cwd=cwd, cost_usd=cost_usd, replace=True,
-                          auto=True)
+        existing_spec = None
+    problem: str | None = None
+    if existing_spec is not None:
+        probe_state: dict[str, Any] = {"cwd": str(cwd), "setup_existing_spec_hash": existing_hash}
+        problem = _setup_contract_problem(probe_state, existing_spec)
+        existing_ev: dict[str, Any] | None = None
+        if problem is None:
+            existing_ev = _evaluate({"spec": existing_spec}, cwd,
+                                    _run_root(session_dir) / "auto-check")
+            problem = _setup_contract_problem(probe_state, existing_spec, existing_ev)
+        if problem is None:
+            return start_spec(session_dir, AUTO_SPEC_PATH, cwd=cwd, cost_usd=cost_usd,
+                              replace=True, auto=True, baseline_ev=existing_ev)
     _reset_run_dir(session_dir)
     now = time.time()
     state: dict[str, Any] = {
@@ -1730,7 +1742,10 @@ def start_auto(session_dir: Path, text: str, *, cwd: Path, cost_usd: float = 0.0
         "reviewer_failures": 0, "advice": None, "final": None, "last_review_round": 0,
         "review_history": [], "review_audit": [], "reviewer_time_s": 0.0,
         "contract_pending": True, "contract_frozen": False,
+        "setup_existing_spec_hash": existing_hash,
     }
+    if existing_spec is not None and problem:
+        state["last_error"] = problem
     write(session_dir, state)
     return state
 
@@ -1963,6 +1978,9 @@ def _review_trigger_reason(state: dict[str, Any], settings: dict[str, Any] | Non
     if last_round == stops or int(state.get("last_ask_round") or 0) == stops:
         return None
     every = _review_every(settings, state)
+    if (state.get("mode") in ("auto", "setup") and every and stops >= 1
+            and not int(state.get("reviews") or 0)):
+        return "first"
     if every and stops >= 1 and stops % int(every) == 0:
         return "periodic"
     stall_rounds = review_spec.get("stall_rounds")
@@ -4373,6 +4391,85 @@ def _advance_legacy(session_dir: Path, on_review: Callable[[], None] | None,
     notice_detail = detail if detail and state.get("last_review") != "continue" else ""
     return {"action": "continue", "message": continuation(state), "detail": notice_detail}
 
+def _manifest_baseline(cwd: Path, goal_hash: str | None = None) -> float | None:
+    try:
+        manifest = json.loads((cwd / AUTO_FROZEN_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    if goal_hash is not None and manifest.get("goal_hash") != goal_hash:
+        return None
+    baseline = manifest.get("baseline")
+    if isinstance(baseline, dict) and baseline.get("valid") and _finite_metric(baseline.get("metric")):
+        return float(baseline["metric"])
+    return None
+
+
+def _setup_contract_problem(state: dict[str, Any], spec: dict[str, Any],
+                            ev: dict[str, Any] | None = None) -> str | None:
+    """Why an existing setup contract should not be silently frozen.
+
+    The main model may edit an existing contract during setup; once frozen, only the reviewer can change it.
+    """
+    existing = state.get("setup_existing_spec_hash")
+    if not existing or existing != _spec_hash(spec):
+        return None
+    probe = {"spec": spec}
+    if _ignore_budgets(probe):
+        return ("Existing contract ignores budgets; set ignore_budgets false and finite budgets in goal/spec.json.")
+    budget = spec.get("budget") or {}
+    if not any(budget.get(key) is not None for key in ("max_rounds", "max_cost_usd", "max_wall_clock_s")):
+        return "Existing contract has no finite budget; add max_rounds, max_cost_usd or max_wall_clock_s."
+    if isinstance(ev, dict) and ev.get("valid") and _finite_metric(ev.get("metric")):
+        frozen_metric = _manifest_baseline(Path(str(state.get("cwd") or ".")),
+                                           str(state.get("goal_hash") or "") or None)
+        if frozen_metric is not None and abs(frozen_metric - float(ev["metric"])) > 1e-9:
+            return (f"Existing contract baseline is stale: manifest has {frozen_metric:g}, "
+                    f"evaluator has {float(ev['metric']):g}; update goal/spec.json and goal/brief.md.")
+    return None
+
+
+def apply_runtime_budget(agent: Any, session_dir: Path) -> None:
+    """Push the goal spec's remaining wall/cost budget into the agent config before a goal turn."""
+    cfg = getattr(agent, "cfg", None)
+    if not isinstance(cfg, dict):
+        return
+    original = getattr(agent, "_goal_runtime_cfg", None)
+    if original is None:
+        original = {key: cfg.get(key) for key in ("goal_round_seconds", "max_cost_usd")}
+        agent._goal_runtime_cfg = original
+    for key, value in original.items():
+        cfg[key] = value
+    state = read(session_dir)
+    if not state or not state.get("active") or state.get("version") != 2:
+        return
+    if _ignore_budgets(state):
+        return
+    budget = ((state.get("spec") or {}).get("budget") or {})
+    now = time.time()
+    remaining_s: float | None = None
+    if budget.get("max_wall_clock_s") is not None:
+        value = float(budget["max_wall_clock_s"]) - max(
+            0.0, now - float(state.get("created") or now))
+        remaining_s = value if remaining_s is None else min(remaining_s, value)
+    if budget.get("deadline") is not None:
+        value = float(budget["deadline"]) - now
+        remaining_s = value if remaining_s is None else min(remaining_s, value)
+    if remaining_s is not None:
+        limit = cfg.get("goal_round_seconds")
+        if not isinstance(limit, (int, float)) or isinstance(limit, bool) or limit <= 0:
+            limit = 1800.0
+        cfg["goal_round_seconds"] = max(0.001, min(float(limit), remaining_s)) if remaining_s > 0 else 0.001
+    if budget.get("max_cost_usd") is not None:
+        cost = getattr(agent, "meta", {}).get("cost_usd")
+        if isinstance(cost, (int, float)):
+            spent = _spent(state, float(cost))
+            if spent is not None:
+                remaining_cost = max(0.0, float(budget["max_cost_usd"]) - spent)
+                cfg["max_cost_usd"] = round(float(cost) + remaining_cost, 6)
+
+
 def _auto_spec_path(state: dict[str, Any], cwd: Path) -> str:
     return str(state.get("spec_path") or AUTO_SPEC_PATH)
 
@@ -4522,7 +4619,7 @@ def _restore_contract(session_dir: Path, state: dict[str, Any], cwd: Path) -> li
 
 
 def _freeze_auto_contract(session_dir: Path, state: dict[str, Any], cwd: Path,
-                         spec: dict[str, Any]) -> None:
+                         spec: dict[str, Any], *, baseline_ev: dict[str, Any] | None = None) -> None:
     _adopt_auto_spec(session_dir, state, cwd, spec)
     state["mode"] = "auto"
     state["contract_pending"] = False
@@ -4535,7 +4632,7 @@ def _freeze_auto_contract(session_dir: Path, state: dict[str, Any], cwd: Path,
             pass
     _auto_write_manifest(state, cwd, spec)
     _snapshot_contract(session_dir, state, cwd, spec)
-    _auto_baseline(session_dir, state, cwd)
+    _auto_baseline(session_dir, state, cwd, ev=baseline_ev)
     write(session_dir, state)
 
 
@@ -4687,11 +4784,13 @@ def _adopt_auto_spec(session_dir: Path, state: dict[str, Any], cwd: Path,
     return metric_changed
 
 
-def _auto_baseline(session_dir: Path, state: dict[str, Any], cwd: Path) -> dict[str, Any]:
+def _auto_baseline(session_dir: Path, state: dict[str, Any], cwd: Path,
+                   *, ev: dict[str, Any] | None = None) -> dict[str, Any]:
     spec = state.get("spec") or {}
     success = spec.get("success") or {}
     attempt_dir = _attempt_dir(session_dir, "000")
-    ev = _evaluate(state, cwd, attempt_dir)
+    if ev is None:
+        ev = _evaluate(state, cwd, attempt_dir)
     decision = "baseline" if ev.get("valid") else "invalid"
     record = _build_record(session_dir, state, cwd, 0, decision, None, ev)
     record["best_improved"] = bool(ev.get("valid"))
@@ -4730,7 +4829,28 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
                 write(session_dir, state)
                 return {"action": "continue", "message": continuation(state),
                         "detail": f"Goal contract pending: {error}"}
-            _freeze_auto_contract(session_dir, state, cwd, loaded)
+            existing_problem = _setup_contract_problem(state, loaded)
+            baseline_ev: dict[str, Any] | None = None
+            if existing_problem is None:
+                baseline_ev = _evaluate({"spec": loaded}, cwd, _attempt_dir(session_dir, "000"))
+                existing_problem = _setup_contract_problem(state, loaded, baseline_ev)
+            if existing_problem:
+                round_no = int(state.get("stops") or 0) + 1
+                ev = {"valid": False, "metric": None, "error": existing_problem,
+                      "fingerprint": None, "artifact": None, "validator": None,
+                      "evaluation": None, "direction": None, "frozen_ok": True}
+                record = _build_record(session_dir, state, cwd, round_no, "contract_pending", None, ev)
+                record["eval_s"] = 0.0
+                _stamp_round_usage(session_dir, state, record)
+                state["stops"] = round_no
+                state["last_eval"] = _eval_summary(record)
+                state["contract_pending"] = True
+                state["last_error"] = existing_problem
+                _record_ledger(session_dir, record)
+                write(session_dir, state)
+                return {"action": "continue", "message": continuation(state),
+                        "detail": f"Goal contract pending: {existing_problem}"}
+            _freeze_auto_contract(session_dir, state, cwd, loaded, baseline_ev=baseline_ev)
             state["lifecycle_notice"] = {
                 "round": int(state.get("stops") or 0),
                 "text": ("Contract frozen; only the reviewer can change it. Use "
