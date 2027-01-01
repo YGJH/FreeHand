@@ -124,7 +124,7 @@ def test_goal_run_json_end_to_end_hits_target_and_continues_on_same_session(isol
         assert len(main.requests) == 2
         items = json.loads((d / "transcript.json").read_text())["items"]
         users = [i["content"][0]["text"] for i in items if i.get("role") == "user"]
-        assert "Goal:" in users[0] and any("Verified best:" in user for user in users)
+        assert "Goal:" in users[0] and any("Target:" in user for user in users)
         journal_users = [e.get("text", "") for e in map(json.loads, (d / "log" / "journal.jsonl")
                                                         .read_text(encoding="utf-8").splitlines())
                          if e.get("kind") == "user"]
@@ -242,7 +242,7 @@ def test_goal_resume_sends_continuation_and_advances_ledger(isolated_home, tmp_p
         assert len(_ledger(d)) == 3
         assert len(main.requests) == 1
         sent = json.dumps(main.requests[0])
-        assert "Verified best:" in sent or "Goal round" in sent
+        assert "Target:" in sent and "keep going, don't give up." in sent
         # Resuming an achieved goal prints its status and makes no model request.
         rc = cli.main(["goal", "resume", d.name, "--json"])
         assert rc == 0

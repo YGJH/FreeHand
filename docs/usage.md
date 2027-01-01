@@ -138,8 +138,8 @@ again only after at least 16000 tokens of new context since the previous prune s
 valid. Goal sessions and runner workers
 use the shorter goal system prompt in `src/freehand/goal_prompts/system.md`;
 normal sessions keep `src/freehand/prompt.md`. Spec goal rounds keep one working transcript across rounds: the
-first prompt carries the full goal contract, and every later round receives a compact state receipt (verified
-best, last evaluation, budget and a suggested direction); reviewer-steered rounds add the reviewer advice.
+first prompt carries the full goal contract; later rounds carry only the target and `keep going, don't give up.`,
+and on a reviewer round add the reviewer advice.
 While a goal loop is active, a round ends normally after 300 tool calls or 1800 seconds of one turn
 (`goal_round_tool_calls` and `goal_round_seconds` in the session's `config.json`), so the evaluator and reviewer run
 periodically even while the model keeps issuing tool calls. These are soft thresholds checked after a complete tool
@@ -215,19 +215,18 @@ best and last metric, `/goal pause` and
 `/goal resume` pause and continue from the ledger, `/goal done` marks the goal achieved, `/goal final` runs the
 final gate once, and `/goal off` clears the goal. Interrupting a turn pauses the goal instead of clearing it.
 
-Spec-mode continuations always carry a compact state receipt: the initial spec message has the goal contract, and
-every round after it sends the objective, verified best, acceptance threshold (`min_delta` and direction), last
-result, budget remaining and a rotating suggested direction; reviewer-steered rounds add the reviewer advice. The
-working transcript is
-kept across rounds, so the agent retains its earlier work and experiment state while older tool outputs are pruned
-and compaction applies. On reviewer-steered rounds, accumulated no-progress rounds or a repeated deliverable also
-add a no-progress warning, a duplicate warning naming the matching attempt, and a directive not to repeat the
-previous reply or approach. If `review.stall_rounds` is omitted it defaults to 2 no-progress rounds, so the
-configured reviewer is asked to steer by the second stuck round; an explicit null disables that trigger.
-`rules` defaults to `["Do not talk to other competitors."]`. When the spec sets `rules`, it must be a list of
-non-empty strings; the default rule is appended if no rule already matches it (ignoring case and a trailing
-period). The rules are normalized into the spec snapshot and hash, listed in the initial spec message and
-reviewer-steered continuations, included in reviewer state summaries, and shown in the goal report header.
+Spec-mode continuations are deliberately small: the initial spec message has the goal contract, and every round
+after it sends only `Target: <metric> <direction> <target>` (or `not set`) followed by `keep going, don't give up.`.
+On a reviewer round the continuation also includes the reviewer advice; other rounds do not repeat earlier advice.
+The working transcript is kept across rounds, so the agent retains its earlier work and experiment state while
+older tool outputs are pruned and compaction applies. The evaluator, ledger, reviewer state summaries and `/goal`
+still record verified best, last result, no-progress rounds, duplicate attempts, budget and directions. If
+`review.stall_rounds` is omitted it defaults to 2 no-progress rounds, so the configured reviewer is asked to steer
+by the second stuck round; an explicit null disables that trigger. `rules` defaults to
+`["Do not talk to other competitors."]`. When the spec sets `rules`, it must be a list of non-empty strings; the
+default rule is appended if no rule already matches it (ignoring case and a trailing period). The rules are
+normalized into the spec snapshot and hash, listed in the initial spec message, included in reviewer state
+summaries, and shown in the goal report header.
 
 `autonomy` defaults to `{"until_achieved": false, "needs_human_pauses": true, "ignore_budgets": false}`. With
 `until_achieved` true, non-fatal progress pausing keeps going instead: the no-progress policy (`on_no_progress`
@@ -276,9 +275,8 @@ evaluator, validator or data file; core does not hardcode evaluator paths. Setup
 `review` cadence (`every`, `stall_rounds`), plus `versioning` `{"git": true, "branch_prefix": "goal/", "push": false}`
 and no `runner` block, so the main session runs the goal loop unless the model explicitly includes a runner (which
 then follows the normal runner supervision rules). Setup rounds are capped and pause the goal if the contract is
-still invalid. Frozen files are hashed at start; changing one pauses the goal. Spec continuations send the static
-rules only on the first round or after the rules change; the mutable target, baseline, best value, last round and
-reviewer advice remain on every round.
+still invalid. Frozen files are hashed at start; changing one pauses the goal. Spec continuations send only the
+target, the round's keep-going line, and reviewer advice on reviewer rounds.
 
 A later `/goal --auto TEXT` with the same normalized goal text reuses the frozen contract unchanged without a
 setup turn when `goal/frozen.json` parses, its `goal_hash` matches, `goal/spec.json` still validates, its

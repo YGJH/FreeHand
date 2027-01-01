@@ -1611,8 +1611,8 @@ def test_ignore_budgets_hides_spec_limits_from_runner_initial_continuation_and_r
         assert stale not in initial
     ignored_state["advice"] = {"round": 1, "text": "Keep going."}
     cont = goal.continuation(ignored_state)
-    assert "- Budget: ignored by autonomy; run until achieved." in cont
-    for stale in ("Budget remaining", "0 of 1 rounds left", "cost limit", "$2.00"):
+    assert cont == "Target: not set\nReviewer advice: Keep going.\nkeep going, don't give up."
+    for stale in ("Budget", "remaining", "0 of 1 rounds left", "cost limit", "$2.00"):
         assert stale not in cont
     evidence = goal._runner_review_input(d, ignored_state, {})
     assert "Budget left: ignored by autonomy (user controls externally)" in evidence
@@ -1627,8 +1627,7 @@ def test_ignore_budgets_hides_spec_limits_from_runner_initial_continuation_and_r
     assert "Budget: 1 rounds, $2.00, 30s, by " in initial
     honored_state["advice"] = {"round": 1, "text": "Keep going."}
     cont = goal.continuation(honored_state)
-    assert "0 of 1 rounds left; cost limit $2.00; " in cont
-    assert "s left of 30s; until " in cont
+    assert cont == "Target: not set\nReviewer advice: Keep going.\nkeep going, don't give up."
     evidence = goal._runner_review_input(d2, honored_state, {})
     assert "Budget left: 1 rounds, $2.00, 30s, by " in evidence
     assert "0 rounds left" in evidence and "$2.00 cost left" in evidence

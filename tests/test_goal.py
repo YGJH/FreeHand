@@ -837,7 +837,7 @@ def test_boundary_cut_with_an_unchanged_artifact_is_a_checkpoint_not_no_progress
     state = goal.status(session_dir)
     assert state["no_progress_rounds"] == 1
     assert state["last_eval"]["checkpoint"] == "seconds"
-    assert "No-progress warning" not in goal.continuation(state)
+    assert goal.continuation(state) == "Target: not set\nkeep going, don't give up."
     assert goal.verify(session_dir)["ok"] is True
 
     # A round that ends on its own without a boundary or an artifact change still counts.
@@ -1261,7 +1261,7 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
         assert part in message
 
     first = goal.continuation(state)
-    assert "Goal round 1" in first and "Last round: baseline, metric 1.0" in first
+    assert first == "Target: score max 3.0\nkeep going, don't give up."
     state["stops"] = 1
     state["best"]["metric"] = 2.5
     state["last_eval"] = {"decision": "keep", "metric": 2.5, "delta": 1.5, "error": None}
@@ -1269,33 +1269,27 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
     state["advice"] = {"round": 1, "text": "Vectorize the inner loop.",
                        "expires_after_round": 3}
     cont = goal.continuation(state)
-    assert "Goal round 2" in cont and "Verified best: score=2.5 (max) (delta +1.5)" in cont
-    assert "Last round: keep, metric 2.5, delta +1.5" in cont
-    assert f"- Rules: {goal.DEFAULT_RULE}" in cont
-    assert "Acceptance: keep only a strict improvement of at least 1e-09 (max)" in cont
-    assert "- Target: score max 3.0" in cont
-    assert "- Baseline: score=1.0 at attempt 000" in cont
-    assert "Reviewer advice: Vectorize the inner loop." in cont
-    assert "4 of 5 rounds left" in cont
+    assert cont == ("Target: score max 3.0\nReviewer advice: Vectorize the inner loop.\n"
+                    "keep going, don't give up.")
     state["stops"] = 2
     later = goal.continuation(state)
-    assert "Goal round 3" in later and "Reviewer advice" not in later
-    assert "Last round: keep, metric 2.5, delta +1.5" in later
+    assert later == "Target: score max 3.0\nkeep going, don't give up."
 
 
-def test_continuation_sends_rules_only_when_they_change(isolated_home, tmp_path):
+def test_continuation_sends_only_target_advice_and_keep_going(isolated_home, tmp_path):
     session_dir, _, _, _ = _start(tmp_path, name="rules-once", changes={
+        "success": {"target": 4.0},
         "review": {"every": None, "allow_achieved": False, "stall_rounds": None}})
     first = goal.advance(session_dir)
-    assert f"- Rules: {goal.DEFAULT_RULE}" in first["message"]
+    assert first["message"] == "Target: score max 4.0\nkeep going, don't give up."
     second = goal.advance(session_dir)
-    assert "- Rules:" not in second["message"]
-    assert "- Target:" in second["message"] and "- Baseline:" in second["message"]
+    assert second["message"] == first["message"]
     state = goal.status(session_dir)
     state["spec"]["rules"] = ["Keep experiments in the workspace."]
     goal.write(session_dir, state)
     changed = goal.advance(session_dir)
-    assert "- Rules: Keep experiments in the workspace." in changed["message"]
+    assert changed["message"] == first["message"]
+    assert "Rules" not in changed["message"]
 
 
 def test_setup_rounds_are_bounded(isolated_home, tmp_path):
@@ -1310,30 +1304,7 @@ def test_setup_rounds_are_bounded(isolated_home, tmp_path):
     assert state["active"] is False and state["paused_reason"] == "setup_rounds"
 
 
-def test_continuation_receipt_states_facts_without_poll_labels(isolated_home):
-    state = {
-        "version": 2, "text": "goal", "stops": 2,
-        "spec": {"success": {"metric_key": "score", "direction": "max", "target": 3},
-                 "budget": {}},
-        "baseline": {"attempt": "000", "valid": True, "metric": 1.0},
-        "best": {"metric": 2.0, "round": 1},
-        "last_eval": {
-            "decision": "discard", "metric": 2.0, "elapsed_s": 123.0,
-            "model_calls": 14, "tool_calls": 14, "long_calls": 2, "long_s": 300.0,
-            "mixed_calls": 1, "timeout_calls": 1, "background_jobs": 2,
-            "background_results": 1, "eval_s": 0.5,
-            "boundary": {"reason": "seconds", "overrun": 63.0},
-            "poll_calls": 5, "poll_wait_s": 1200.0, "experiment_calls": 0,
-        },
-    }
-    text = goal.continuation(state)
-    assert ("- Last round facts: 123s wall; 14 model calls 14 tool calls; 2 long calls/300s; "
-            "1 wait/work calls; 1 timeouts; background 2 started/1 finished; "
-            "boundary seconds overrun 63s; evaluator 0.5s") in text
-    assert "polling" not in text and "long experiments" not in text
-
-
-def test_continuation_keeps_target_and_measured_baseline_when_objective_is_long(isolated_home):
+def test_continuation_keeps_only_target_when_objective_is_long(isolated_home):
     state = {
         "version": 2, "text": "Long objective " + "x" * 500 + " prose baseline 123499", "stops": 1,
         "spec": {"success": {"metric_key": "score", "direction": "min", "target": 118117,
@@ -1342,9 +1313,8 @@ def test_continuation_keeps_target_and_measured_baseline_when_objective_is_long(
         "best": {"metric": 123429, "round": 1}, "last_eval": {"decision": "keep", "metric": 123429},
     }
     text = goal.continuation(state)
-    assert "- Target: score min 118117" in text
-    assert "- Baseline: score=123488 at attempt 000" in text
-    assert "Verified best: score=123429" in text
+    assert text == "Target: score min 118117\nkeep going, don't give up."
+    assert "123488" not in text and "123429" not in text and "Long objective" not in text
 
 
 def test_reviewer_achieved_stops_goal_mode_by_default(isolated_home, tmp_path):
@@ -1410,10 +1380,9 @@ def test_reviewer_v2_structured_verdicts_triggers_and_cost(isolated_home, tmp_pa
         assert "Supervisor state summary" in sent and "UNTRUSTED_DATA" in sent
         assert "artifact.txt" in sent or "Files:" in sent
 
-        # Round 3: no periodic review; the guidance is repeated as a short advisory reminder.
+        # Round 3: no periodic review; the round carries only the target and keep-going line.
         third = goal.advance(session_dir)
-        assert "Reviewer advice" not in third["message"]
-        assert "Reviewer guidance from round 2 (advisory): use a vector" in third["message"]
+        assert third["message"] == "Target: not set\nkeep going, don't give up."
         assert len(reviewer.requests) == 1
 
         # Round 4: stalled under notify continues with a warning and stores advice.
@@ -1490,7 +1459,7 @@ def test_review_input_labels_the_eight_ledger_entries_it_sends(isolated_home, tm
     assert '"attempt":"002"' not in text
 
 
-def test_advice_delivery_is_bounded_and_expires_after_three_rounds(isolated_home):
+def test_advice_appears_only_on_the_review_round_and_is_bounded(isolated_home):
     advice = " ".join(["Act on the bottleneck."] * 200)
     state = {
         "version": 2, "text": "goal", "stops": 10, "created": 0.0,
@@ -1503,16 +1472,13 @@ def test_advice_delivery_is_bounded_and_expires_after_three_rounds(isolated_home
                    "reminder": "Act on the bottleneck.", "expires_after_round": 12},
     }
     full = goal.continuation(state)
-    assert "Reviewer advice: Act on the bottleneck." in full and full.count("Act on") <= 200
-    assert "[...]" in full.split("Reviewer advice:", 1)[1].split("\n", 1)[0]
+    assert full.startswith("Target: score max 3\nReviewer advice: ")
+    assert full.endswith("\nkeep going, don't give up.")
+    assert "[...]" in full.split("Reviewer advice:", 1)[1]
     state["stops"] = 11
-    reminder = goal.continuation(state)
-    assert "Reviewer guidance from round 10 (advisory): Act on the bottleneck." in reminder
-    state["stops"] = 12
-    assert "Reviewer guidance from round 10 (advisory):" in goal.continuation(state)
+    assert goal.continuation(state) == "Target: score max 3\nkeep going, don't give up."
     state["stops"] = 13
-    expired = goal.continuation(state)
-    assert "Reviewer advice" not in expired and "Reviewer guidance" not in expired
+    assert goal.continuation(state) == "Target: score max 3\nkeep going, don't give up."
 
 
 def test_unavailable_review_keeps_unexpired_advice(isolated_home, tmp_path):
@@ -1535,7 +1501,7 @@ def test_unavailable_review_keeps_unexpired_advice(isolated_home, tmp_path):
         reviewer.close()
 
 
-def test_continuation_shows_consecutive_stalled_reviews_without_forcing_stop(isolated_home):
+def test_review_history_records_consecutive_stalled_reviews_without_forcing_stop(isolated_home):
     state = {
         "version": 2, "text": "goal", "stops": 6,
         "spec": {"success": {"metric_key": "score", "direction": "max", "target": 3},
@@ -1548,46 +1514,11 @@ def test_continuation_shows_consecutive_stalled_reviews_without_forcing_stop(iso
             {"round": 6, "verdict": "stalled", "applied": "continue", "advice": "B"},
         ],
     }
-    text = goal.continuation(state)
-    assert "- Reviewer verdict: stalled (2 consecutive review(s), latest round 6)." in text
-    state["review_history"] = [
-        {"round": 6, "verdict": "steer", "applied": "continue", "advice": "B"},
-    ]
-    assert "Reviewer verdict: stalled" not in goal.continuation(state)
-
-
-def test_successful_review_without_advice_clears_old_guidance(isolated_home, tmp_path):
-    reviewer = FakeChat([
-        {"content": '{"verdict":"steer","reason":"slow","advice":"Use the cache."}'},
-        {"content": '{"verdict":"continue","reason":"fine","advice":""}'},
-    ])
-    try:
-        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
-                                               "model": "reviewer-model", "auth": "none"})
-        session_dir, _, _, _ = _start(tmp_path, changes={
-            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None}})
-        assert goal.advance(session_dir)["action"] == "continue"
-        assert goal.status(session_dir)["advice"]["text"] == "Use the cache."
-        assert goal.advance(session_dir)["action"] == "continue"
-        state = goal.status(session_dir)
-        assert state["last_review"] == "continue" and "advice" not in state
-        assert "Reviewer guidance" not in goal.continuation(state)
-    finally:
-        reviewer.close()
-
-
-def test_steer_without_advice_uses_the_reason_as_guidance(isolated_home, tmp_path):
-    reviewer = FakeChat([{"content": '{"verdict":"steer","reason":"profile the math loop","advice":""}'}])
-    try:
-        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
-                                               "model": "reviewer-model", "auth": "none"})
-        session_dir, _, _, _ = _start(tmp_path, changes={
-            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None}})
-        decision = goal.advance(session_dir)
-        assert "Reviewer advice: profile the math loop" in decision["message"]
-        assert goal.status(session_dir)["advice"]["text"] == "profile the math loop"
-    finally:
-        reviewer.close()
+    summary = goal._state_summary(state)
+    assert "r4:stalled->continue" in summary and "r6:stalled->continue" in summary
+    assert goal.continuation(state) == "Target: score max 3\nkeep going, don't give up."
+    state["review_history"] = [{"round": 6, "verdict": "steer", "applied": "continue", "advice": "B"}]
+    assert "r6:steer->continue" in goal._state_summary(state)
 
 
 def test_reviewer_history_reports_latest_two_reviews_and_verified_delta(isolated_home, tmp_path):
@@ -1649,8 +1580,7 @@ def test_reviewer_every_three_steers_with_rich_state_even_on_continue(isolated_h
                      "Opinion: Current features may be too weak.",
                      "Ideas: Read competition discussions; Add embedding features",
                      "Research state: best 1.0 after 3 tries",
-                     "File state: artifact.txt unchanged at 1.0",
-                     "Target not yet achieved; continue with the reviewer's guidance where the rules allow."):
+                     "File state: artifact.txt unchanged at 1.0"):
             assert part in message
         next_decision = goal.advance(session_dir)
         assert "Reviewer advice" not in next_decision["message"]
@@ -1943,7 +1873,7 @@ def test_terminal_goal_spec_end_to_end_baseline_rounds_target_and_invalid_spec(i
         assert len(main.requests) == 2
         users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
                  if i.get("role") == "user"]
-        assert "Goal:" in users[0] and any("Verified best:" in user for user in users)
+        assert "Goal:" in users[0] and any("Target:" in user for user in users)
         journal_lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
         events = list(map(json.loads, journal_lines))
         journal_users = [e.get("text", "") for e in events if e.get("kind") == "user"]
@@ -1997,7 +1927,7 @@ def test_terminal_goal_pause_resume_off_lifecycle(isolated_home, tmp_path):
                    what="terminal resumed goal runs another round")
         users = [i["content"][0]["text"] for i in json.loads((d / "transcript.json").read_text())["items"]
                  if i.get("role") == "user"]
-        assert "Verified best:" in users[-1]
+        assert "Target:" in users[-1] and "keep going, don't give up." in users[-1]
 
         assert app.handle("/goal off") is None
         assert goal.status(d) is None
@@ -2055,7 +1985,7 @@ def test_web_goal_spec_end_to_end_target_pause_resume_off(isolated_home, tmp_pat
         assert not any(e.get("kind") == "goal_context_reset" for e in web_events)
         assert int(counter.read_text()) == 3 and len(main.requests) == 2
         history = json.dumps(client.request(at)[1]["history"])
-        assert "Verified best:" in history
+        assert "Target:" in history and "keep going, don't give up." in history
         # Invalid specs fail cleanly before any model call.
         before = len(main.requests)
         status, error = client.request(at + "/goal", {"text": "--spec missing.json"})
@@ -2282,8 +2212,7 @@ def test_session_autonomy_until_achieved_reviewer_needs_human_and_stalled(isolat
         assert state["paused_reason"] is None
         third = goal.advance(session_dir)
         assert third["action"] == "continue"
-        assert "Reviewer advice" not in third["message"]
-        assert "Reviewer guidance from round 2 (advisory): ask for key" in third["message"]
+        assert third["message"] == "Target: not set\nkeep going, don't give up."
         assert len(reviewer.requests) == 1
     finally:
         reviewer.close()
@@ -2348,7 +2277,8 @@ def test_rules_are_normalized_snapshotted_and_shown_in_every_spec_message(isolat
     assert "Rules:\n- Keep experiments in the workspace.\n- Be concise.\n- " + goal.DEFAULT_RULE in initial
     state["advice"] = {"round": 0, "text": "Keep the contract."}
     cont = goal.continuation(state)
-    assert ("- Rules: Keep experiments in the workspace.; Be concise.; " + goal.DEFAULT_RULE) in cont
+    assert cont == "Target: not set\nReviewer advice: Keep the contract.\nkeep going, don't give up."
+    assert "Rules" not in cont
     assert "Rules: Keep experiments in the workspace. | Be concise. | " + goal.DEFAULT_RULE in \
         goal._state_summary(state)
     assert "Rules: Keep experiments in the workspace. | Be concise. | " + goal.DEFAULT_RULE in \
@@ -2427,8 +2357,8 @@ def test_ignore_budgets_hides_spec_limits_from_initial_continuation_and_review(i
         assert stale not in initial
     ignored_state["advice"] = {"round": 1, "text": "Keep going."}
     cont = goal.continuation(ignored_state)
-    assert "- Budget: ignored by autonomy; run until achieved." in cont
-    for stale in ("Budget remaining", "0 of 1 rounds left", "cost limit", "left of", "$2.00"):
+    assert cont == "Target: not set\nReviewer advice: Keep going.\nkeep going, don't give up."
+    for stale in ("Budget", "remaining", "0 of 1 rounds left", "cost limit", "left of", "$2.00"):
         assert stale not in cont
     for summary in (goal._state_summary(ignored_state),
                     goal._runner_state_summary(ignored_state, {})):
@@ -2446,8 +2376,7 @@ def test_ignore_budgets_hides_spec_limits_from_initial_continuation_and_review(i
     assert "Budget: 1 rounds, $2.00, 30s, by " in initial
     honored_state["advice"] = {"round": 1, "text": "Keep going."}
     cont = goal.continuation(honored_state)
-    assert "0 of 1 rounds left; cost limit $2.00; " in cont
-    assert "s left of 30s; until " in cont
+    assert cont == "Target: not set\nReviewer advice: Keep going.\nkeep going, don't give up."
     for summary in (goal._state_summary(honored_state),
                     goal._runner_state_summary(honored_state, {})):
         assert "Budget left: 1 rounds, $2.00, 30s, by " in summary
@@ -2535,7 +2464,7 @@ def test_spec_reviews_and_steers_every_round_by_default(isolated_home, tmp_path)
 
         first = goal.advance(session_dir)
         assert first["action"] == "continue"
-        assert "Goal round 2" in first["message"] and "Verified best:" in first["message"]
+        assert first["message"] == "Target: not set\nkeep going, don't give up."
         assert "Reviewer advice:" not in first["message"] and len(reviewer.requests) == 0
         second = goal.advance(session_dir)
         assert second["action"] == "continue"
@@ -2606,10 +2535,10 @@ def test_consecutive_boundary_checkpoints_count_as_a_no_progress_round(isolated_
 
     first = boundary_cut(1)
     assert first["last_eval"]["checkpoint"] == "seconds" and first["no_progress_rounds"] == 1
-    assert first["checkpoint_rounds"] == 1 and "No-progress warning" not in goal.continuation(first)
+    assert first["checkpoint_rounds"] == 1
     second = boundary_cut(2)
     assert second["last_eval"]["checkpoint"] == "seconds" and second["no_progress_rounds"] == 2
-    assert second["checkpoint_rounds"] == 2 and "No-progress warning" in goal.continuation(second)
+    assert second["checkpoint_rounds"] == 2 and "No-progress rounds: 2" in goal._state_summary(second)
     # An artifact change that is kept resets the streak.
     _set_artifact(project, "6.0")
     goal.advance(session_dir)

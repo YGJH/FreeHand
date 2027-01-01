@@ -3152,42 +3152,7 @@ def initial_message(text: str, state: dict[str, Any] | None = None) -> str:
                          baseline_block=baseline_block, budget_block=budget_block)
 
 
-def _round_receipt(last: dict[str, Any]) -> str:
-    """One factual line about the last round: calls, long work, boundary, background and evaluator."""
-    if not isinstance(last, dict) or not last:
-        return ""
-    parts: list[str] = []
-    if isinstance(last.get("elapsed_s"), (int, float)):
-        parts.append(f"{float(last['elapsed_s']):.0f}s wall")
-    calls: list[str] = []
-    if last.get("model_calls") is not None:
-        calls.append(f"{int(last['model_calls'])} model calls")
-    if last.get("tool_calls") is not None:
-        calls.append(f"{int(last['tool_calls'])} tool calls")
-    if calls:
-        parts.append(" ".join(calls))
-    if last.get("long_calls"):
-        parts.append(f"{int(last['long_calls'])} long calls/{float(last.get('long_s') or 0):.0f}s")
-    if last.get("mixed_calls"):
-        parts.append(f"{int(last['mixed_calls'])} wait/work calls")
-    if last.get("timeout_calls"):
-        parts.append(f"{int(last['timeout_calls'])} timeouts")
-    jobs = int(last.get("background_jobs") or 0)
-    finished = int(last.get("background_results") or 0)
-    if jobs or finished:
-        parts.append(f"background {jobs} started/{finished} finished")
-    boundary = last.get("boundary") if isinstance(last.get("boundary"), dict) else {}
-    if boundary:
-        text = f"boundary {boundary.get('reason') or '-'}"
-        if boundary.get("overrun") is not None:
-            text += f" overrun {float(boundary['overrun']):g}s"
-        parts.append(text)
-    if isinstance(last.get("eval_s"), (int, float)):
-        parts.append(f"evaluator {float(last['eval_s']):.1f}s")
-    return ("Last round facts: " + "; ".join(parts)) if parts else ""
-
-
-def _advice_line(state: dict[str, Any] | None) -> str:
+def _advice_line(state: dict[str, Any] | None, *, reminders: bool = True) -> str:
     if not isinstance(state, dict):
         return ""
     stops = int(state.get("stops") or 0)
@@ -3200,7 +3165,7 @@ def _advice_line(state: dict[str, Any] | None) -> str:
     expired = isinstance(expires, int) and stops > expires
     if age == 0:
         return "Reviewer advice: " + _bounded_advice(str(advice["text"]), REVIEW_ADVICE_LIMIT)
-    if age > 0 and not expired:
+    if reminders and age > 0 and not expired:
         reminder = advice.get("reminder") or _bounded_advice(
             str(advice["text"]), REVIEW_ADVICE_REMINDER_LIMIT)
         return f"Reviewer guidance from round {advice_round} (advisory): {reminder}"
@@ -3212,118 +3177,19 @@ def _legacy_continuation(state: dict[str, Any] | None) -> str:
     return f"{KEEP_GOING}\n{line}" if line else KEEP_GOING
 
 
-def _rules_text(spec: dict[str, Any]) -> str:
-    return "; ".join(_spec_rules(spec))
-
-
-def _rules_hash(spec: dict[str, Any]) -> str:
-    return hashlib.sha1(_rules_text(spec).encode("utf-8")).hexdigest()[:16]
-
-
 def continuation(state: dict[str, Any] | None) -> str:
     if not state or state.get("version") != 2:
         return _legacy_continuation(state)
-    stops = int(state.get("stops") or 0)
-    advice_line = _advice_line(state)
-    advice_text = advice_line
     spec = state.get("spec") or {}
-    rules_text = _rules_text(spec)
-    rules_line = rules_text if state.get("rules_hash_sent") != _rules_hash(spec) else ""
     success = spec.get("success") or {}
-    direction = str(success.get("direction") or "max")
-    objective = " ".join(str(state.get("text") or spec.get("objective") or "").split())
-    if len(objective) > 400:
-        objective = objective[:397] + "..."
-    best = state.get("best") or {}
-    last = state.get("last_eval") or {}
     metric_key = success.get("metric_key") or "metric"
-    if best.get("metric") is not None:
-        extra = ""
-        if last.get("decision") == "keep" and isinstance(last.get("delta"), (int, float)):
-            extra = f" (delta {float(last['delta']):+g})"
-        best_text = (f"{metric_key}={best['metric']} ({direction}){extra} "
-                     f"at round {best.get('round')}")
-    else:
-        best_text = f"none yet ({direction})"
-    last_text = ""
-    if last:
-        last_text = f"{last.get('decision')}"
-        if last.get("metric") is not None:
-            last_text += f", metric {last['metric']}"
-        if isinstance(last.get("delta"), (int, float)):
-            last_text += f", delta {float(last['delta']):+g}"
-        if last.get("error"):
-            last_text += f", error: {last['error']}"
-    no_progress = int(state.get("no_progress_rounds") or 0)
-    still_checkpoint = bool(last.get("checkpoint")) and int(state.get("checkpoint_streak") or 0) < 2
-    stuck = (not still_checkpoint
-             and (no_progress > 0 or last.get("decision") in ("discard", "invalid")
-                  or bool(last.get("duplicate_of"))))
-    budget = spec.get("budget") or {}
-    remaining: list[str] = []
-    if not _ignore_budgets(state):
-        if budget.get("max_rounds") is not None:
-            left = max(0, int(budget["max_rounds"]) - stops)
-            remaining.append(f"{left} of {int(budget['max_rounds'])} rounds left")
-        if budget.get("max_cost_usd") is not None:
-            remaining.append(f"cost limit ${float(budget['max_cost_usd']):.2f}")
-        if budget.get("max_wall_clock_s") is not None:
-            elapsed = max(0.0, time.time() - float(state.get("created") or time.time()))
-            left_s = max(0.0, float(budget["max_wall_clock_s"]) - elapsed)
-            remaining.append(f"{_duration(left_s)} left of {_duration(float(budget['max_wall_clock_s']))}")
-        if budget.get("deadline") is not None:
-            remaining.append("until " + time.strftime("%Y-%m-%dT%H:%M:%SZ",
-                                                       time.gmtime(float(budget["deadline"]))))
-    budget_text = ("ignored by autonomy; run until achieved." if _ignore_budgets(state)
-                   else "; ".join(remaining))
-    directions = spec.get("directions") or DEFAULT_DIRECTIONS
-    artifact = success.get("artifact")
-    action = (f"Produce or update {artifact}" if artifact else "Update the workspace deliverable")
-    action_line = (f"{action} according to the project rules; the evaluator runs after this round; "
-                   "self-reported scores are ignored.")
-    direction_text = "" if advice_text else directions[stops % len(directions)]
-    receipt_text = _round_receipt(last)
-    history = state.get("review_history") or []
-    stall_count = 0
-    stall_round = None
-    for row in reversed(history):
-        if row.get("verdict") != "stalled":
-            break
-        stall_count += 1
-        if stall_round is None:
-            stall_round = row.get("round")
-    stall_line = (f"- Reviewer verdict: stalled ({stall_count} consecutive review(s), latest round "
-                  f"{stall_round})." if stall_count else "")
-    duplicate_of = last.get("duplicate_of") or ""
-    duplicate_line = (f"- Duplicate deliverable: the last artifact is structurally identical to "
-                      f"attempt {duplicate_of}." if duplicate_of else "")
-    no_progress_line = (f"- No-progress warning: {no_progress} consecutive round(s) did not improve "
-                        f"the verified metric." if stuck else f"- No-progress rounds: {no_progress}")
-    stuck_line = ""
-    if stuck and not advice_line:
-        stuck_line = ("- Do not repeat your previous reply or the same approach. Try a substantively different "
-                      "method or new\n  evidence; make a concrete change or run a new investigation step.")
-    min_delta = float(success.get("min_delta", 1e-9))
-    accept_text = f"strict improvement of at least {min_delta:g} ({direction})"
+    direction = str(success.get("direction") or "max")
     target = success.get("target")
     target_text = f"{metric_key} {direction} {target}" if target is not None else "not set"
-    baseline = state.get("baseline") if isinstance(state.get("baseline"), dict) else {}
-    if baseline.get("valid") and baseline.get("metric") is not None:
-        baseline_text = (f"{metric_key}={baseline.get('metric')} at attempt "
-                         f"{baseline.get('attempt') or '000'}")
-    elif baseline:
-        baseline_text = f"invalid ({baseline.get('error') or 'evaluator failed'})"
-    else:
-        baseline_text = "not recorded"
+    advice_line = _advice_line(state, reminders=False)
     rendered = render_prompt(
-        "continuation", round=stops + 1, objective=objective, stops=stops,
-        rules=rules_line, best_text=best_text, last_text=last_text,
-        accept_text=accept_text, target_text=target_text, baseline_text=baseline_text,
-        no_progress=no_progress, no_progress_line=no_progress_line,
-        duplicate_line=duplicate_line, stuck_line=stuck_line, receipt_text=receipt_text,
-        stall_line=stall_line,
-        budget_text=budget_text, direction=direction_text,
-        advice_line=advice_line, action_line=action_line,
+        "continuation", target_text=target_text, advice_line=advice_line,
+        keep_going=KEEP_GOING,
     )
     return "\n".join(line for line in rendered.splitlines() if line.strip())
 
@@ -4212,7 +4078,6 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
                 return {"action": "none"}
             warning = str(outcome.get("error") or "Goal reviewer is unavailable.")
             message = continuation(state)
-            state["rules_hash_sent"] = _rules_hash(spec)
             return {"action": "continue", "message": message,
                     "detail": (detail + "\n" + warning).strip() if detail else warning}
         verdict_value = str(outcome.get("verdict"))
@@ -4298,7 +4163,6 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             entry["applied"] = "continue"
         _append_history(state, entry)
     message = continuation(state)
-    state["rules_hash_sent"] = _rules_hash(spec)
     if not save(state):
         return {"action": "none"}
     result: dict[str, Any] = {"action": "continue", "message": message}
