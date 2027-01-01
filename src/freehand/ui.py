@@ -2898,7 +2898,8 @@ class Interactive:
                     return None
                 try:
                     state = goal.start_auto(self.dir, command["text"], cwd=self.cwd,
-                                            cost_usd=self.agent.meta.get("cost_usd") or 0.0)
+                                            cost_usd=self.agent.meta.get("cost_usd") or 0.0,
+                                            replace=bool(command.get("replace")))
                 except goal.GoalError as exc:
                     self.say(str(exc), "err")
                     return None
@@ -2931,7 +2932,8 @@ class Interactive:
                         return None
                 try:
                     state = goal.start_spec(self.dir, command["path"], cwd=self.cwd,
-                                            cost_usd=self.agent.meta.get("cost_usd") or 0.0)
+                                            cost_usd=self.agent.meta.get("cost_usd") or 0.0,
+                                            replace=bool(command.get("replace")))
                 except goal.GoalError as exc:
                     self.say(str(exc), "err")
                     return None
@@ -2956,7 +2958,12 @@ class Interactive:
                     self.say(problem, "err")
                     return None
                 text = command["text"]
-                goal.start(self.dir, text, cost_usd=self.agent.meta.get("cost_usd") or 0.0)
+                try:
+                    goal.start(self.dir, text, cost_usd=self.agent.meta.get("cost_usd") or 0.0,
+                               replace=bool(command.get("replace")))
+                except goal.GoalError as exc:
+                    self.say(str(exc), "err")
+                    return None
                 session.set_goal_prompt(self.dir, True)
                 self.agent.load_prompt()
                 message = goal.initial_message(text)

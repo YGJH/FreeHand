@@ -58,6 +58,7 @@ COMMAND_WORDS = {"off": "off", "stop": "off", "clear": "off", "none": "off",
 AUTO_SPEC_PATH = "goal/spec.json"
 AUTO_BRIEF_PATH = "goal/brief.md"
 AUTO_FROZEN_PATH = "goal/frozen.json"
+SETUP_MAX_ROUNDS = 12
 
 REVIEW_PROMPT = read_prompt("reviewer_legacy")
 REVIEW_V2_PROMPT = read_prompt("reviewer_v2")
@@ -94,15 +95,25 @@ def parse_command(text: str) -> dict[str, Any]:
     stripped = (text or "").strip()
     if not stripped:
         return {"action": "show"}
+    replace = False
+    if stripped.startswith("--replace"):
+        rest = stripped[len("--replace"):]
+        if not rest or rest[0].isspace():
+            replace = True
+            stripped = rest.strip()
+            if not stripped:
+                raise GoalError("Usage: /goal --replace TEXT")
     if stripped.lower() in COMMAND_WORDS:
-        return {"action": COMMAND_WORDS[stripped.lower()]}
+        result = {"action": COMMAND_WORDS[stripped.lower()]}
+        return {**result, "replace": True} if replace else result
     if stripped.startswith("--auto"):
         rest = stripped[len("--auto"):]
         if not rest or rest[0].isspace():
             text = rest.strip()
             if not text:
                 raise GoalError("Usage: /goal --auto TEXT")
-            return {"action": "auto", "text": text}
+            result = {"action": "auto", "text": text}
+            return {**result, "replace": True} if replace else result
         raise GoalError("Usage: /goal --auto TEXT")
     if stripped.startswith("--spec"):
         rest = stripped[len("--spec"):]
@@ -116,9 +127,11 @@ def parse_command(text: str) -> dict[str, Any]:
                 raise GoalError(f"Malformed /goal --spec path: {exc}") from None
             if len(parts) != 1:
                 raise GoalError("Usage: /goal --spec PATH")
-            return {"action": "spec", "path": parts[0]}
+            result = {"action": "spec", "path": parts[0]}
+            return {**result, "replace": True} if replace else result
         raise GoalError("Usage: /goal --spec PATH")
-    return {"action": "text", "text": stripped}
+    result = {"action": "text", "text": stripped}
+    return {**result, "replace": True} if replace else result
 
 
 def state_path(session_dir: Path) -> Path:
@@ -142,9 +155,48 @@ def status(session_dir: Path) -> dict[str, Any] | None:
     return state or None
 
 
-def start(session_dir: Path, text: str, *, cost_usd: float = 0.0) -> dict[str, Any]:
+def _guard_replace(session_dir: Path, *, replace: bool = False,
+                   allow_setup: bool = False) -> None:
+    """Refuse to silently overwrite a goal that is still active or paused."""
+    if replace:
+        return
+    state = read(session_dir)
+    if not state:
+        return
+    if allow_setup and state.get("mode") == "setup":
+        return
+    paused = bool(state.get("paused_reason") and not state.get("achieved")
+                  and not state.get("stopped_reason"))
+    if state.get("active") or paused:
+        raise GoalError("A goal is already set; use /goal off or /goal --replace to start a new one.")
+
+
+def _legacy_budget(raw: Any) -> dict[str, Any]:
+    source = raw if isinstance(raw, dict) else {}
+    budget: dict[str, Any] = {}
+    for key in ("max_rounds", "max_wall_clock_s", "max_cost_usd", "max_no_progress_rounds"):
+        value = source.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            continue
+        budget[key] = int(value) if key == "max_rounds" or key == "max_no_progress_rounds" else value
+    on_no_progress = source.get("on_no_progress")
+    if on_no_progress in ("notify", "pause", "stop"):
+        budget["on_no_progress"] = on_no_progress
+    return budget
+
+
+def start(session_dir: Path, text: str, *, cost_usd: float = 0.0,
+          replace: bool = False, budget: dict[str, Any] | None = None) -> dict[str, Any]:
+    _guard_replace(session_dir, replace=replace)
+    now = time.time()
+    if budget is None:
+        budget = session.load_settings().get("goal_budget")
     state = {"text": text.strip(), "active": True, "achieved": False, "stops": 0, "reviews": 0,
-             "created": time.time(), "cost_start": float(cost_usd or 0.0)}
+             "created": now, "cost_start": float(cost_usd or 0.0),
+             "paused_reason": None, "stopped_reason": None, "last_review": None,
+             "last_review_round": 0, "review_history": [], "review_audit": [],
+             "reviewer_cost_usd": 0.0, "reviewer_time_s": 0.0, "advice": None,
+             "budget": _legacy_budget(budget)}
     write(session_dir, state)
     return state
 
@@ -1499,10 +1551,11 @@ def _reset_run_dir(session_dir: Path) -> None:
 # ---- start / baseline ------------------------------------------------------------------------------------------
 
 def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
-               cost_usd: float = 0.0) -> dict[str, Any]:
+               cost_usd: float = 0.0, replace: bool = False) -> dict[str, Any]:
     cwd = Path(cwd).resolve()
     if not cwd.is_dir():
         raise GoalError(f"Working directory not found: {cwd}")
+    _guard_replace(session_dir, replace=replace, allow_setup=True)
     spec = load_spec(spec_path, cwd)
     brief = ""
     if spec.get("brief"):
@@ -1595,18 +1648,21 @@ def _reuse_auto_contract(session_dir: Path, cwd: Path, goal_hash: str) -> bool:
     return bool(ev.get("valid")) and _finite_metric(ev.get("metric"))
 
 
-def start_auto(session_dir: Path, text: str, *, cwd: Path, cost_usd: float = 0.0) -> dict[str, Any]:
+def start_auto(session_dir: Path, text: str, *, cwd: Path, cost_usd: float = 0.0,
+               replace: bool = False) -> dict[str, Any]:
     """Reuse a valid frozen contract for this goal text, or start a model-authored setup state."""
     cwd = Path(cwd).resolve()
     if not cwd.is_dir():
         raise GoalError(f"Working directory not found: {cwd}")
+    _guard_replace(session_dir, replace=replace)
     goal_text = _goal_text_key(text)
     if not goal_text:
         raise GoalError("Goal description must be non-empty.")
     goal_hash = _goal_hash(goal_text)
     session_dir = Path(session_dir)
     if _reuse_auto_contract(session_dir, cwd, goal_hash):
-        return start_spec(session_dir, AUTO_SPEC_PATH, cwd=cwd, cost_usd=cost_usd)
+        return start_spec(session_dir, AUTO_SPEC_PATH, cwd=cwd, cost_usd=cost_usd,
+                          replace=True)
     _reset_run_dir(session_dir)
     state: dict[str, Any] = {
         "version": 2, "mode": "setup", "text": goal_text, "cwd": str(cwd), "active": True,
@@ -3131,25 +3187,48 @@ def _round_receipt(last: dict[str, Any]) -> str:
     return ("Last round facts: " + "; ".join(parts)) if parts else ""
 
 
-def continuation(state: dict[str, Any] | None) -> str:
-    if not state or state.get("version") != 2:
-        return KEEP_GOING
+def _advice_line(state: dict[str, Any] | None) -> str:
+    if not isinstance(state, dict):
+        return ""
     stops = int(state.get("stops") or 0)
     advice = state.get("advice")
-    advice_line = ""
-    if isinstance(advice, dict) and advice.get("text"):
-        advice_round = int(advice.get("round") or 0)
-        age = stops - advice_round
-        expires = advice.get("expires_after_round")
-        expired = isinstance(expires, int) and stops > expires
-        if age == 0:
-            advice_line = "Reviewer advice: " + _bounded_advice(str(advice["text"]), REVIEW_ADVICE_LIMIT)
-        elif age > 0 and not expired:
-            reminder = advice.get("reminder") or _bounded_advice(
-                str(advice["text"]), REVIEW_ADVICE_REMINDER_LIMIT)
-            advice_line = f"Reviewer guidance from round {advice_round} (advisory): {reminder}"
+    if not isinstance(advice, dict) or not advice.get("text"):
+        return ""
+    advice_round = int(advice.get("round") or 0)
+    age = stops - advice_round
+    expires = advice.get("expires_after_round")
+    expired = isinstance(expires, int) and stops > expires
+    if age == 0:
+        return "Reviewer advice: " + _bounded_advice(str(advice["text"]), REVIEW_ADVICE_LIMIT)
+    if age > 0 and not expired:
+        reminder = advice.get("reminder") or _bounded_advice(
+            str(advice["text"]), REVIEW_ADVICE_REMINDER_LIMIT)
+        return f"Reviewer guidance from round {advice_round} (advisory): {reminder}"
+    return ""
+
+
+def _legacy_continuation(state: dict[str, Any] | None) -> str:
+    line = _advice_line(state)
+    return f"{KEEP_GOING}\n{line}" if line else KEEP_GOING
+
+
+def _rules_text(spec: dict[str, Any]) -> str:
+    return "; ".join(_spec_rules(spec))
+
+
+def _rules_hash(spec: dict[str, Any]) -> str:
+    return hashlib.sha1(_rules_text(spec).encode("utf-8")).hexdigest()[:16]
+
+
+def continuation(state: dict[str, Any] | None) -> str:
+    if not state or state.get("version") != 2:
+        return _legacy_continuation(state)
+    stops = int(state.get("stops") or 0)
+    advice_line = _advice_line(state)
     advice_text = advice_line
     spec = state.get("spec") or {}
+    rules_text = _rules_text(spec)
+    rules_line = rules_text if state.get("rules_hash_sent") != _rules_hash(spec) else ""
     success = spec.get("success") or {}
     direction = str(success.get("direction") or "max")
     objective = " ".join(str(state.get("text") or spec.get("objective") or "").split())
@@ -3238,7 +3317,7 @@ def continuation(state: dict[str, Any] | None) -> str:
         baseline_text = "not recorded"
     rendered = render_prompt(
         "continuation", round=stops + 1, objective=objective, stops=stops,
-        rules="; ".join(_spec_rules(spec)), best_text=best_text, last_text=last_text,
+        rules=rules_line, best_text=best_text, last_text=last_text,
         accept_text=accept_text, target_text=target_text, baseline_text=baseline_text,
         no_progress=no_progress, no_progress_line=no_progress_line,
         duplicate_line=duplicate_line, stuck_line=stuck_line, receipt_text=receipt_text,
@@ -3342,6 +3421,8 @@ def present(state: dict[str, Any] | None, *, cost_usd: float | None = None,
     audit = state.get("review_audit")
     if isinstance(audit, list) and audit:
         out["last_review_trigger"] = audit[-1].get("trigger")
+    out["advice"] = state.get("advice")
+    out["budget"] = state.get("budget") or {}
     created = state.get("created")
     current = time.time() if now is None else now
     out["elapsed_s"] = max(0.0, current - float(created)) if created else 0.0
@@ -3487,6 +3568,9 @@ def describe(state: dict[str, Any] | None) -> str:
             reason = state.get("stopped_reason") or state.get("paused_reason")
             if reason:
                 parts.append(f"reason {reason}")
+    if state.get("review_every") is not None:
+        source = state.get("review_every_source")
+        parts.append(f"review every {state['review_every']}" + (f" ({source})" if source else ""))
     if state.get("next_review") is not None:
         parts.append(f"next review in {state['next_review']}")
     parts.append(f"reviews {state.get('reviews', 0)}")
@@ -3497,7 +3581,11 @@ def describe(state: dict[str, Any] | None) -> str:
         parts.append(f"children ${float(children.get('cost_usd') or 0):.2f} ({int(children['sessions'])} sessions)")
     if state.get("elapsed_s") is not None:
         parts.append(_duration(float(state["elapsed_s"])))
-    return f"Goal: {state['text']}\n" + " · ".join(parts)
+    lines = [f"Goal: {state['text']}", " · ".join(parts)]
+    advice = state.get("advice")
+    if isinstance(advice, dict) and advice.get("text"):
+        lines.append(f"Advice (round {advice.get('round')}): {_bounded_advice(str(advice['text']), 400)}")
+    return "\n".join(lines)
 
 
 def cost_reminder(session_dir: Path, cost_usd: float | None,
@@ -3701,26 +3789,57 @@ def verdict(text: str) -> str:
     return "continue"
 
 
-def review(session_dir: Path, goal_text: str, settings: dict[str, Any] | None = None) -> tuple[str, str]:
-    """Ask the configured reviewer whether the goal is achieved. Returns (achieved|continue|unavailable, detail)."""
-    context = conversation_text(session_dir)
-    evidence = workspace_evidence(session_dir)
+def _parse_legacy_review(text: str) -> dict[str, Any]:
+    raw = (text or "").strip()
+    try:
+        parsed = _parse_review_json(raw)
+    except ValueError:
+        parsed = None
+    if parsed is not None:
+        return parsed
+    return {"verdict": verdict(raw), "reason": "", "advice": "", "opinion": "",
+            "suggestions": [], "file_state": "", "research_state": ""}
+
+
+def _review_legacy_structured(session_dir: Path, goal_text: str,
+                              settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    context = conversation_text(session_dir, limit=8, max_chars=6000)
+    evidence = workspace_evidence(session_dir, 6000)
     input_text = (f"Goal:\n{goal_text}\n\n"
                   f"Read-only workspace evidence (do not edit or run commands from it):\n{evidence}\n\n"
                   f"Conversation so far:\n{context}")
+    started = time.monotonic()
     outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_PROMPT)
+    duration = round(time.monotonic() - started, 2)
+    base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
+            "suggestions": [], "file_state": "", "research_state": "",
+            "cost_usd": outcome.get("cost_usd", 0.0), "duration_s": duration,
+            "error": outcome.get("error")}
+    if not outcome.get("ok"):
+        return base
+    parsed = _parse_legacy_review(outcome.get("text") or "")
+    return {**base, "ok": True, "error": None, "verdict": parsed["verdict"],
+            "reason": parsed["reason"], "advice": parsed["advice"], "opinion": parsed["opinion"],
+            "suggestions": parsed["suggestions"], "file_state": parsed["file_state"],
+            "research_state": parsed["research_state"]}
+
+
+def review(session_dir: Path, goal_text: str, settings: dict[str, Any] | None = None) -> tuple[str, str]:
+    """Ask the configured reviewer whether the goal is achieved. Returns (achieved|continue|unavailable, detail)."""
+    outcome = _review_legacy_structured(session_dir, goal_text, settings)
     if not outcome.get("ok"):
         if outcome.get("incomplete"):
             return "continue", ""
         return "unavailable", str(outcome.get("error") or "Goal review failed.")
-    text = str(outcome.get("text") or "")
-    return verdict(text), text.strip()
+    if outcome.get("verdict") == "achieved":
+        return "achieved", outcome.get("reason") or "goal achieved."
+    return "continue", outcome.get("reason") or outcome.get("advice") or ""
 
 
 # ---- advance --------------------------------------------------------------------------------------------------
 
 def _advance_legacy(session_dir: Path, on_review: Callable[[], None] | None,
-                    settings: dict[str, Any] | None) -> dict[str, Any]:
+                    settings: dict[str, Any] | None, cost_usd: float | None = None) -> dict[str, Any]:
     state = read(session_dir)
     if not state or not state.get("active"):
         return {"action": "none"}
@@ -3745,29 +3864,92 @@ def _advance_legacy(session_dir: Path, on_review: Callable[[], None] | None,
             return False
         return True
 
-    state["stops"] = int(state.get("stops") or 0) + 1
+    stops = int(state.get("stops") or 0) + 1
+    state["stops"] = stops
     if not save(state):
         return {"action": "none"}
+    budget = state.get("budget") if isinstance(state.get("budget"), dict) else {}
+    if not _ignore_budgets(state):
+        max_rounds = budget.get("max_rounds")
+        if isinstance(max_rounds, int) and stops >= max_rounds:
+            state["active"] = False
+            state["stopped_reason"] = "max_rounds"
+            if not save(state):
+                return {"action": "none"}
+            return {"action": "stopped", "message": f"Goal stopped: reached max rounds ({max_rounds})."}
+        max_wall = budget.get("max_wall_clock_s")
+        if isinstance(max_wall, (int, float)):
+            created = float(state.get("created") or time.time())
+            if time.time() - created >= float(max_wall):
+                state["active"] = False
+                state["stopped_reason"] = "max_wall_clock_s"
+                if not save(state):
+                    return {"action": "none"}
+                return {"action": "stopped",
+                        "message": f"Goal stopped: wall-clock budget of {float(max_wall):g}s reached."}
+        max_cost = budget.get("max_cost_usd")
+        if isinstance(max_cost, (int, float)):
+            spent = _spent(state, cost_usd)
+            if spent is not None and spent >= float(max_cost):
+                state["active"] = False
+                state["stopped_reason"] = "max_cost_usd"
+                if not save(state):
+                    return {"action": "none"}
+                return {"action": "stopped",
+                        "message": f"Goal stopped: cost budget of ${float(max_cost):.2f} reached."}
     detail = ""
     every = _review_every(settings, state)
-    if every and state["stops"] % int(every) == 0:
+    if every and stops % int(every) == 0:
         if on_review is not None:
             on_review()
-        answer, detail = review(session_dir, str(state.get("text") or ""), settings)
+        outcome = _review_legacy_structured(session_dir, str(state.get("text") or ""), settings)
+        cost = float(outcome.get("cost_usd") or 0.0)
         state["reviews"] = int(state.get("reviews") or 0) + 1
-        state["last_review"] = answer
-        state["last_review_text"] = detail
-        if answer == "achieved":
+        state["last_review_round"] = stops
+        state["last_review_at"] = time.time()
+        state["reviewer_cost_usd"] = round(float(state.get("reviewer_cost_usd") or 0.0) + cost, 6)
+        state["reviewer_time_s"] = round(float(state.get("reviewer_time_s") or 0.0)
+                                         + float(outcome.get("duration_s") or 0.0), 2)
+        entry: dict[str, Any] = {"round": stops, "at": time.time(),
+                                 "duration_s": outcome.get("duration_s"),
+                                 "verdict": outcome.get("verdict"),
+                                 "reason": outcome.get("reason") or "",
+                                 "advice": outcome.get("advice") or "",
+                                 "error": outcome.get("error"),
+                                 "trigger": "periodic", "cost_usd": cost}
+        if not outcome.get("ok"):
+            state["reviewer_failures"] = int(state.get("reviewer_failures") or 0) + 1
+            state["last_review"] = "unavailable"
+            state["last_review_text"] = str(outcome.get("error") or "")
+            entry["applied"] = "continue"
+            _append_history(state, entry)
+            if not save(state):
+                return {"action": "none"}
+            return {"action": "continue", "message": continuation(state),
+                    "detail": str(outcome.get("error") or "Goal reviewer is unavailable.")}
+        verdict_value = str(outcome.get("verdict") or "continue")
+        state["last_review"] = verdict_value
+        state["last_review_text"] = outcome.get("reason") or ""
+        detail = state["last_review_text"]
+        if verdict_value == "achieved":
+            entry["applied"] = "achieved"
             state["active"] = False
             state["achieved"] = True
+            _append_history(state, entry)
             if not save(state):
                 return {"action": "none"}
             return {"action": "achieved", "message": ACHIEVED, "detail": detail}
+        advice_text = _review_advice_text(outcome, reason_fallback=True)
+        _apply_advice(state, stops, verdict_value, advice_text)
+        entry["advice"] = advice_text or outcome.get("advice") or ""
+        entry["applied"] = "continue"
+        state["last_review"] = "continue" if verdict_value in ("steer", "stalled", "needs_human") \
+            else verdict_value
+        _append_history(state, entry)
     if not save(state):
         return {"action": "none"}
     notice_detail = detail if detail and state.get("last_review") != "continue" else ""
-    return {"action": "continue", "message": KEEP_GOING, "detail": notice_detail}
-
+    return {"action": "continue", "message": continuation(state), "detail": notice_detail}
 
 def _advance_setup(session_dir: Path, state: dict[str, Any], *,
                    cost_usd: float | None = None) -> dict[str, Any]:
@@ -3804,7 +3986,7 @@ def _advance_setup(session_dir: Path, state: dict[str, Any], *,
         session._atomic_write_json(frozen_path, manifest)
         manifest_written = True
         new_state = start_spec(session_dir, _contract_relative(spec_path, cwd), cwd=cwd,
-                               cost_usd=float(cost_usd or 0.0))
+                               cost_usd=float(cost_usd or 0.0), replace=True)
     except (GoalError, OSError) as exc:
         if manifest_written:
             try:
@@ -3818,6 +4000,12 @@ def _advance_setup(session_dir: Path, state: dict[str, Any], *,
         history.append({"round": round_no, "error": error, "at": time.time()})
         state["setup_history"] = history[-5:]
         state["last_error"] = error
+        if round_no >= SETUP_MAX_ROUNDS:
+            state["active"] = False
+            state["paused_reason"] = "setup_rounds"
+            write(session_dir, state)
+            return {"action": "paused",
+                    "message": f"Goal setup paused after {round_no} failed rounds: {error}"}
         write(session_dir, state)
         return {"action": "continue", "message": f"{error}\n\n{setup_prompt(state)}", "detail": error}
     if new_state.get("mode") == "runner":
@@ -4017,6 +4205,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
                 return {"action": "none"}
             warning = str(outcome.get("error") or "Goal reviewer is unavailable.")
             message = continuation(state)
+            state["rules_hash_sent"] = _rules_hash(spec)
             return {"action": "continue", "message": message,
                     "detail": (detail + "\n" + warning).strip() if detail else warning}
         verdict_value = str(outcome.get("verdict"))
@@ -4102,6 +4291,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             entry["applied"] = "continue"
         _append_history(state, entry)
     message = continuation(state)
+    state["rules_hash_sent"] = _rules_hash(spec)
     if not save(state):
         return {"action": "none"}
     result: dict[str, Any] = {"action": "continue", "message": message}
@@ -4126,7 +4316,7 @@ def advance(session_dir: Path, on_review: Callable[[], None] | None = None,
     if state.get("mode") == "runner":
         return {"action": "none"}
     if state.get("version") != 2:
-        return _advance_legacy(session_dir, on_review, settings)
+        return _advance_legacy(session_dir, on_review, settings, cost_usd=cost_usd)
     if state.get("mode") == "setup":
         return _advance_setup(session_dir, state, cost_usd=cost_usd)
     return _advance_v2(session_dir, state, on_review=on_review, settings=settings, cost_usd=cost_usd)

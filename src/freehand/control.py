@@ -929,7 +929,8 @@ class Controller:
                 raise ControlError(problem)
             try:
                 state_raw = goal.start_auto(self.dir, command["text"], cwd=self.cwd,
-                                            cost_usd=self.agent.meta.get("cost_usd") or 0.0)
+                                            cost_usd=self.agent.meta.get("cost_usd") or 0.0,
+                                            replace=bool(command.get("replace")))
             except goal.GoalError as exc:
                 raise ControlError(str(exc)) from None
             session.set_goal_prompt(self.dir, True)
@@ -973,7 +974,8 @@ class Controller:
         if action == "spec":
             try:
                 state_raw = goal.start_spec(self.dir, command["path"], cwd=self.cwd,
-                                            cost_usd=self.agent.meta.get("cost_usd") or 0.0)
+                                            cost_usd=self.agent.meta.get("cost_usd") or 0.0,
+                                            replace=bool(command.get("replace")))
             except goal.GoalError as exc:
                 raise ControlError(str(exc)) from None
             session.set_goal_prompt(self.dir, True)
@@ -998,7 +1000,11 @@ class Controller:
         if problem:
             raise ControlError(problem)
         stripped = command["text"]
-        goal.start(self.dir, stripped, cost_usd=self.agent.meta.get("cost_usd") or 0.0)
+        try:
+            goal.start(self.dir, stripped, cost_usd=self.agent.meta.get("cost_usd") or 0.0,
+                       replace=bool(command.get("replace")))
+        except goal.GoalError as exc:
+            raise ControlError(str(exc)) from None
         session.set_goal_prompt(self.dir, True)
         self.agent.load_prompt()
         try:

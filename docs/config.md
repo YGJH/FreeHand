@@ -50,6 +50,7 @@ replaced by defaults and never written over.
 | `goal_reviewer` | object | none | goal reviewer and steering model: saved connection id + model; steers spec goals every second round by default; unset disables legacy `/goal` |
 | `goal_review_every` | positive integer or `null` | none | review every N rounds; unset uses the goal's own schedule (`review.every`, default 2 for specs; 3 for legacy `/goal`) |
 | `goal_cost_reminder_usd` | number or `null` | none | one-time notice when a goal's cost reaches this USD amount |
+| `goal_budget` | object or `null` | none | legacy `/goal` finite limits: `max_rounds`, `max_wall_clock_s`, `max_cost_usd` |
 | `goal_round_tool_calls` | non-negative integer or `null` | `300` | active goal loop: end the round normally after this many tool calls so the evaluator runs; `0` disables it; `null` uses the default |
 | `goal_round_seconds` | non-negative number or `null` | `1800` | active goal loop: end the round normally after this many seconds for the same reason; `0` disables it; `null` uses the default |
 | `mcp_servers` | `{"<name>": {...}}` | none | MCP servers, written by `freehand mcp add`: see [MCP servers](usage.md#mcp-servers) |

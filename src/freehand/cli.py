@@ -1418,9 +1418,10 @@ def cmd_web(args: argparse.Namespace) -> int:
         except OSError as exc2:
             print(f"Could not listen on 127.0.0.1 ({exc2}).", file=sys.stderr)
             return 1
+    hub.build = daemon.build_id()
     url = server.address(httpd, hub)
     if args.json:                                    # one line for the program that started us
-        print(json.dumps({"url": url, "version": __version__}), flush=True)
+        print(json.dumps({"url": url, "version": __version__, "build": hub.build}), flush=True)
     else:
         print(f"Freehand {__version__} is at {url}\n"
               "It answers this machine only, and only someone with this address. Ctrl-C stops it.", flush=True)

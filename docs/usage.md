@@ -114,16 +114,22 @@ sharing.
 | `/logout` | remove the ChatGPT sign-in or a saved key; asks which when there are several |
 | `/help`, `/quit` (or `/exit`) | commands by group and the keys; leave |
 
-**Goal mode.** `/goal TEXT` starts a goal and, after each normal reply, sends the model `keep going, don't give up.`
-Every third stop the configured goal reviewer checks whether the goal is achieved; only `goal achieved.` ends it.
-`/goal` shows the goal, its stop count and reviews; `/goal off` clears it. Choose **Goal reviewer** in
-Settings → General (a saved connection, with an optional model override); `/goal` is disabled until one is set.
-In `config.json`, `goal_reviewer` is `{"connection": "<saved connection id>", "model": "<optional>"}` or a direct
-connection object (`provider`, `model`, `api_base`, `api_key_env`, `auth`). The command works in the terminal and
-the browser interface. The browser shows the goal's round, next review countdown, cost and elapsed time; the
-terminal shows them with `/goal`. A `goal_cost_reminder_usd` setting gives a one-time notice when the goal's cost
-passes that amount, without stopping the goal. The reviewer also receives read-only workspace evidence: file list,
-git status/diff summary, and recent command exit codes and output.
+**Goal mode.** `/goal TEXT` starts a lightweight goal. After each normal reply the model receives
+`keep going, don't give up.`; when the reviewer has advice, the next round adds at most one short
+`Reviewer advice:` line (and a reminder for the next two rounds) instead of the full spec state. Every third
+stop the configured goal reviewer returns structured JSON: a verdict (`continue`, `achieved` or `needs_human`)
+plus optional short advice, explanations and suggestions. Only `achieved` ends the goal. A legacy reviewer
+that still answers `goal achieved.` or `keep going, don't give up.` is accepted. `/goal` shows the round,
+effective review cadence, next review, reviews, cost, elapsed time, current advice and any configured budget;
+`/goal off` clears it. Choose **Goal reviewer** in Settings → General (a saved connection, with an optional model
+override); `/goal` is disabled until one is set. In `config.json`, `goal_reviewer` is
+`{"connection": "<saved connection id>", "model": "<optional>"}` or a direct connection object (`provider`,
+`model`, `api_base`, `api_key_env`, `auth`). The command works in the terminal and the browser interface.
+A `goal_cost_reminder_usd` setting gives a one-time notice when the goal's cost passes that amount, without
+stopping the goal. `goal_budget` in `config.json` accepts finite legacy limits such as
+`{"max_rounds": 20, "max_wall_clock_s": 7200, "max_cost_usd": 5.0}`. A new goal cannot silently replace an
+active or paused goal; use `/goal off` or `/goal --replace ...` to replace it. The reviewer receives read-only
+workspace evidence: file list, git status/diff summary, and recent commands, bounded to keep its cost small.
 Goal sessions also enable rolling context compaction by default (`threshold_tokens: 150000`) unless the session's
 config sets `compaction` explicitly. Before summarizing, goal mode prunes older tool outputs, tool-call arguments
 and assistant reasoning text to short placeholders while keeping the most recent ones (`tool_output_max_chars`
@@ -265,11 +271,14 @@ The model instructions include the mandatory rule `Do not talk to other competit
 deterministic out-of-band evaluator that prints a JSON object containing the metric key, validates the artifact or
 output, does not trust candidate-reported scores, and returns a valid finite baseline metric on the current
 project/artifact (creating a baseline artifact if needed). The spec's `success.frozen_files` must list at least one
-evaluator, validator or data file; core does not hardcode evaluator paths. Setup uses `rules` containing the
-no-competitor rule, `autonomy` `{"until_achieved": true, "needs_human_pauses": false, "ignore_budgets": true}` by
-default, `versioning` `{"git": true, "branch_prefix": "goal/", "push": false}` and no `runner` block, so the main
-session runs the goal loop unless the model explicitly includes a runner (which then follows the normal runner
-supervision rules). Frozen files are hashed at start; changing one pauses the goal.
+evaluator, validator or data file; core does not hardcode evaluator paths. Setup asks for bounded autonomy
+(`until_achieved: false`, `needs_human_pauses: true`, `ignore_budgets: false`), finite `budget` limits and a
+`review` cadence (`every`, `stall_rounds`), plus `versioning` `{"git": true, "branch_prefix": "goal/", "push": false}`
+and no `runner` block, so the main session runs the goal loop unless the model explicitly includes a runner (which
+then follows the normal runner supervision rules). Setup rounds are capped and pause the goal if the contract is
+still invalid. Frozen files are hashed at start; changing one pauses the goal. Spec continuations send the static
+rules only on the first round or after the rules change; the mutable target, baseline, best value, last round and
+reviewer advice remain on every round.
 
 A later `/goal --auto TEXT` with the same normalized goal text reuses the frozen contract unchanged without a
 setup turn when `goal/frozen.json` parses, its `goal_hash` matches, `goal/spec.json` still validates, its

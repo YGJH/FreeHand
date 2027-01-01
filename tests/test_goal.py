@@ -257,6 +257,55 @@ def test_goal_reviewer_is_chosen_in_settings_and_goal_is_disabled_when_unset(iso
         client.close()
 
 
+def test_legacy_reviewer_returns_structured_advice_and_records_history(isolated_home, tmp_path):
+    reviewer = FakeChat([
+        {"content": json.dumps({"verdict": "continue", "reason": "still working",
+                                "advice": "Try a different decomposition."})},
+    ], usage={"prompt_tokens": 100, "completion_tokens": 10, "cost": 0.02})
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session.save_setting("goal_review_every", 2)
+        session_dir = tmp_path / "legacy-structured"
+        (session_dir / ".state").mkdir(parents=True)
+        goal.start(session_dir, "solve the task")
+        first = goal.advance(session_dir)
+        assert first["action"] == "continue" and "Reviewer advice" not in first["message"]
+        second = goal.advance(session_dir)
+        assert second["action"] == "continue"
+        assert "Reviewer advice: Try a different decomposition." in second["message"]
+        state = goal.status(session_dir)
+        assert state["advice"]["text"] == "Try a different decomposition."
+        assert state["review_history"][-1]["verdict"] == "continue"
+        assert state["review_history"][-1]["trigger"] == "periodic"
+        assert state["review_audit"][-1]["round"] == 2
+        assert state["reviewer_cost_usd"] == 0.02
+        third = goal.advance(session_dir)
+        assert third["action"] == "continue"
+        assert "Reviewer advice" not in third["message"]
+        assert "Reviewer guidance from round 2 (advisory): Try a different decomposition." in third["message"]
+    finally:
+        reviewer.close()
+
+
+def test_legacy_goal_honours_budget_and_shows_advice_in_present(isolated_home, tmp_path):
+    session_dir = tmp_path / "legacy-budget"
+    (session_dir / ".state").mkdir(parents=True)
+    goal.start(session_dir, "solve", budget={"max_rounds": 1, "max_wall_clock_s": 3600})
+    state = goal.status(session_dir)
+    assert state["budget"] == {"max_rounds": 1, "max_wall_clock_s": 3600}
+    decision = goal.advance(session_dir)
+    assert decision["action"] == "stopped" and "max rounds" in decision["message"]
+    state = goal.status(session_dir)
+    assert state["active"] is False and state["stopped_reason"] == "max_rounds"
+    shown = goal.present({**state, "advice": {"round": 2, "text": "Focus on the bottleneck."}},
+                         cost_usd=0.0, now=10.0)
+    assert shown["advice"]["text"] == "Focus on the bottleneck."
+    text = goal.describe(shown)
+    assert "Advice (round 2): Focus on the bottleneck." in text
+    assert "review every" in text
+
+
 def test_goal_review_every_setting_controls_legacy_cadence_and_next_review(isolated_home, tmp_path):
     reviewer = FakeChat([{"content": "keep going, don't give up."},
                          {"content": "keep going, don't give up."}])
@@ -387,6 +436,44 @@ def _ledger(session_dir: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
+def test_goal_start_refuses_to_overwrite_an_active_or_paused_goal(isolated_home, tmp_path):
+    session_dir = tmp_path / "guard-session"
+    (session_dir / ".state").mkdir(parents=True)
+    goal.start(session_dir, "first goal")
+    with pytest.raises(goal.GoalError):
+        goal.start(session_dir, "second goal")
+    assert goal.status(session_dir)["text"] == "first goal"
+    assert goal.parse_command("--replace second goal") == {"action": "text", "text": "second goal",
+                                                           "replace": True}
+    goal.start(session_dir, "second goal", replace=True)
+    assert goal.status(session_dir)["text"] == "second goal"
+    goal.pause(session_dir)
+    with pytest.raises(goal.GoalError):
+        goal.start(session_dir, "third goal")
+    goal.start(session_dir, "third goal", replace=True)
+    assert goal.status(session_dir)["text"] == "third goal"
+    assert goal.pause(session_dir)["active"] is False
+
+
+def test_goal_start_guard_also_blocks_spec_goals(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    spec_path = _write_spec(project, _merge(_base_spec(_metric_evaluator(project)), {}))
+    session_dir = tmp_path / "guard-spec"
+    (session_dir / ".state").mkdir(parents=True)
+    goal.start(session_dir, "legacy goal")
+    with pytest.raises(goal.GoalError):
+        goal.start_spec(session_dir, spec_path, cwd=project)
+    goal.start_spec(session_dir, spec_path, cwd=project, replace=True)
+    assert goal.status(session_dir)["version"] == 2
+
+
+def test_render_prompt_rejects_a_missing_placeholder(isolated_home):
+    with pytest.raises(ValueError):
+        goal.render_prompt("legacy_initial")
+
+
 def test_parse_command_cases_and_errors():
     assert goal.parse_command("") == {"action": "show"}
     assert goal.parse_command("   ") == {"action": "show"}
@@ -399,6 +486,10 @@ def test_parse_command_cases_and_errors():
     assert goal.parse_command("final") == {"action": "final"}
     assert goal.parse_command("--spec spec.json") == {"action": "spec", "path": "spec.json"}
     assert goal.parse_command("--spec 'my goal.json'") == {"action": "spec", "path": "my goal.json"}
+    assert goal.parse_command("--replace --spec 'my goal.json'") == {
+        "action": "spec", "path": "my goal.json", "replace": True}
+    assert goal.parse_command("--replace --auto solve") == {"action": "auto", "text": "solve",
+                                                            "replace": True}
     assert goal.parse_command("solve the task") == {"action": "text", "text": "solve the task"}
     assert goal.parse_command("off now") == {"action": "text", "text": "off now"}
     assert goal.parse_command("pause the simulation") == {"action": "text", "text": "pause the simulation"}
@@ -1190,6 +1281,33 @@ def test_structured_initial_and_continuation_messages_keep_legacy_unchanged(isol
     later = goal.continuation(state)
     assert "Goal round 3" in later and "Reviewer advice" not in later
     assert "Last round: keep, metric 2.5, delta +1.5" in later
+
+
+def test_continuation_sends_rules_only_when_they_change(isolated_home, tmp_path):
+    session_dir, _, _, _ = _start(tmp_path, name="rules-once", changes={
+        "review": {"every": None, "allow_achieved": False, "stall_rounds": None}})
+    first = goal.advance(session_dir)
+    assert f"- Rules: {goal.DEFAULT_RULE}" in first["message"]
+    second = goal.advance(session_dir)
+    assert "- Rules:" not in second["message"]
+    assert "- Target:" in second["message"] and "- Baseline:" in second["message"]
+    state = goal.status(session_dir)
+    state["spec"]["rules"] = ["Keep experiments in the workspace."]
+    goal.write(session_dir, state)
+    changed = goal.advance(session_dir)
+    assert "- Rules: Keep experiments in the workspace." in changed["message"]
+
+
+def test_setup_rounds_are_bounded(isolated_home, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    session_dir = tmp_path / "setup-cap"
+    goal.start_auto(session_dir, "raise the score", cwd=project)
+    decisions = [goal.advance(session_dir) for _ in range(goal.SETUP_MAX_ROUNDS)]
+    assert [d["action"] for d in decisions[:-1]] == ["continue"] * (goal.SETUP_MAX_ROUNDS - 1)
+    assert decisions[-1]["action"] == "paused"
+    state = goal.status(session_dir)
+    assert state["active"] is False and state["paused_reason"] == "setup_rounds"
 
 
 def test_continuation_receipt_states_facts_without_poll_labels(isolated_home):
