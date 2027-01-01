@@ -1,11 +1,10 @@
 """Persistent /goal mode: after each reply the agent is told to keep going until a goal is achieved.
 
 Two shapes share this module. Legacy `/goal TEXT` counts stops and asks a configured reviewer every third stop
-whether it can say "goal achieved.". A spec-driven goal (`/goal --spec PATH`) freezes a contract and a brief,
-runs an out-of-band evaluator on every round, keeps a durable attempt ledger, and uses deterministic keep/discard
-selection, budgets and lifecycle controls. Its structured reviewer steers the next round by default every second
-round; `review.every` can space reviews out or `null` disables the periodic review. The Settings value
-`goal_review_every` overrides that cadence for every goal mode when set."""
+whether it can say "goal achieved.". `/goal --auto TEXT` starts immediately: the main model creates or updates the
+evaluator/spec as it works, while a durable ledger, optional out-of-band evaluator, structured reviewer steering,
+budgets and lifecycle controls apply when a valid contract exists. The Settings value `goal_review_every`
+overrides the periodic review cadence for every goal mode when set."""
 from __future__ import annotations
 
 import ast
@@ -58,7 +57,6 @@ COMMAND_WORDS = {"off": "off", "stop": "off", "clear": "off", "none": "off",
 AUTO_SPEC_PATH = "goal/spec.json"
 AUTO_BRIEF_PATH = "goal/brief.md"
 AUTO_FROZEN_PATH = "goal/frozen.json"
-SETUP_MAX_ROUNDS = 12
 
 REVIEW_PROMPT = read_prompt("reviewer_legacy")
 REVIEW_V2_PROMPT = read_prompt("reviewer_v2")
@@ -91,7 +89,7 @@ class GoalError(ValueError):
 
 
 def parse_command(text: str) -> dict[str, Any]:
-    """One parser for terminal and web: lifecycle words, `--spec PATH`, or legacy goal text."""
+    """One parser for terminal and web: lifecycle words, `--auto TEXT`, `review`, or legacy goal text."""
     stripped = (text or "").strip()
     if not stripped:
         return {"action": "show"}
@@ -115,21 +113,10 @@ def parse_command(text: str) -> dict[str, Any]:
             result = {"action": "auto", "text": text}
             return {**result, "replace": True} if replace else result
         raise GoalError("Usage: /goal --auto TEXT")
+    if stripped == "review" and not replace:
+        return {"action": "review"}
     if stripped.startswith("--spec"):
-        rest = stripped[len("--spec"):]
-        if not rest or rest[0].isspace():
-            args = rest.strip()
-            if not args:
-                raise GoalError("Usage: /goal --spec PATH")
-            try:
-                parts = shlex.split(args)
-            except ValueError as exc:
-                raise GoalError(f"Malformed /goal --spec path: {exc}") from None
-            if len(parts) != 1:
-                raise GoalError("Usage: /goal --spec PATH")
-            result = {"action": "spec", "path": parts[0]}
-            return {**result, "replace": True} if replace else result
-        raise GoalError("Usage: /goal --spec PATH")
+        raise GoalError("/goal --spec is no longer supported; use /goal --auto TEXT.")
     result = {"action": "text", "text": stripped}
     return {**result, "replace": True} if replace else result
 
@@ -155,15 +142,12 @@ def status(session_dir: Path) -> dict[str, Any] | None:
     return state or None
 
 
-def _guard_replace(session_dir: Path, *, replace: bool = False,
-                   allow_setup: bool = False) -> None:
+def _guard_replace(session_dir: Path, *, replace: bool = False) -> None:
     """Refuse to silently overwrite a goal that is still active or paused."""
     if replace:
         return
     state = read(session_dir)
     if not state:
-        return
-    if allow_setup and state.get("mode") == "setup":
         return
     paused = bool(state.get("paused_reason") and not state.get("achieved")
                   and not state.get("stopped_reason"))
@@ -494,6 +478,29 @@ def load_spec(path: str | Path, cwd: Path) -> dict[str, Any]:
                 or not math.isfinite(float(value_raw)) or float(value_raw) <= 0):
             raise GoalError(f"{label} must be a positive number or null.")
         review[key] = float(value_raw)
+    evidence_raw = review_raw.get("evidence")
+    if evidence_raw is not None:
+        if not isinstance(evidence_raw, list):
+            raise GoalError("review.evidence must be a list of objects.")
+        evidence: list[dict[str, Any]] = []
+        for index, item in enumerate(evidence_raw):
+            label = f"review.evidence[{index}]"
+            if not isinstance(item, dict):
+                raise GoalError(f"{label} must be an object.")
+            rel = _relative_path(item.get("path"), cwd, f"{label}.path")
+            if rel is None:
+                raise GoalError(f"{label}.path is required.")
+            entry: dict[str, Any] = {"path": rel}
+            section = item.get("section")
+            if section is not None:
+                if not isinstance(section, str) or not section.strip():
+                    raise GoalError(f"{label}.section must be a non-empty string.")
+                entry["section"] = section.strip()
+            tail = item.get("tail_chars")
+            if tail is not None:
+                entry["tail_chars"] = _integer(tail, f"{label}.tail_chars", low=1, high=8000)
+            evidence.append(entry)
+        review["evidence"] = evidence
 
     directions_raw = raw.get("directions")
     if directions_raw is None:
@@ -1555,7 +1562,7 @@ def start_spec(session_dir: Path, spec_path: str | Path, *, cwd: Path,
     cwd = Path(cwd).resolve()
     if not cwd.is_dir():
         raise GoalError(f"Working directory not found: {cwd}")
-    _guard_replace(session_dir, replace=replace, allow_setup=True)
+    _guard_replace(session_dir, replace=replace)
     spec = load_spec(spec_path, cwd)
     brief = ""
     if spec.get("brief"):
@@ -1648,9 +1655,24 @@ def _reuse_auto_contract(session_dir: Path, cwd: Path, goal_hash: str) -> bool:
     return bool(ev.get("valid")) and _finite_metric(ev.get("metric"))
 
 
+def _existing_contract_block(state: dict[str, Any], cwd: Path) -> str:
+    existing = [rel for rel in (AUTO_SPEC_PATH, AUTO_BRIEF_PATH) if (cwd / rel).is_file()]
+    if not existing:
+        return ""
+    stale = ""
+    try:
+        manifest = json.loads((cwd / AUTO_FROZEN_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = {}
+    if isinstance(manifest, dict) and manifest.get("goal_hash") not in (None, state.get("goal_hash")):
+        stale = " from a different goal"
+    return ("Existing contract: " + ", ".join(existing) + " already exist" + stale
+            + "; inspect and update them as needed.\n")
+
+
 def start_auto(session_dir: Path, text: str, *, cwd: Path, cost_usd: float = 0.0,
                replace: bool = False) -> dict[str, Any]:
-    """Reuse a valid frozen contract for this goal text, or start a model-authored setup state."""
+    """Start a self-managed goal immediately; the model creates or updates the contract as it works."""
     cwd = Path(cwd).resolve()
     if not cwd.is_dir():
         raise GoalError(f"Working directory not found: {cwd}")
@@ -1663,38 +1685,34 @@ def start_auto(session_dir: Path, text: str, *, cwd: Path, cost_usd: float = 0.0
     if _reuse_auto_contract(session_dir, cwd, goal_hash):
         return start_spec(session_dir, AUTO_SPEC_PATH, cwd=cwd, cost_usd=cost_usd,
                           replace=True)
+    try:
+        load_spec(AUTO_SPEC_PATH, cwd)
+    except GoalError:
+        pass
+    else:
+        return start_spec(session_dir, AUTO_SPEC_PATH, cwd=cwd, cost_usd=cost_usd, replace=True)
     _reset_run_dir(session_dir)
+    now = time.time()
     state: dict[str, Any] = {
-        "version": 2, "mode": "setup", "text": goal_text, "cwd": str(cwd), "active": True,
-        "achieved": False, "created": time.time(), "cost_start": float(cost_usd or 0.0),
-        "stops": 0, "reviews": 0, "setup_rounds": 0, "spec_path": AUTO_SPEC_PATH,
-        "frozen_path": AUTO_FROZEN_PATH, "goal_hash": goal_hash, "setup_history": [],
-        "last_error": None, "paused_reason": None, "stopped_reason": None, "achieved_by": None,
-        "best": None, "last_eval": None, "no_progress_rounds": 0, "reviewer_cost_usd": 0.0,
+        "version": 2, "mode": "auto", "text": goal_text, "cwd": str(cwd), "active": True,
+        "achieved": False, "created": now, "cost_start": float(cost_usd or 0.0),
+        "stops": 0, "reviews": 0, "spec_path": AUTO_SPEC_PATH, "frozen_path": AUTO_FROZEN_PATH,
+        "goal_hash": goal_hash, "last_error": None, "paused_reason": None, "stopped_reason": None,
+        "achieved_by": None, "best": None, "baseline": None, "last_eval": None,
+        "no_progress_rounds": 0, "reviewer_cost_usd": 0.0,
         "reviewer_failures": 0, "advice": None, "final": None, "last_review_round": 0,
-        "review_history": [], "review_audit": [],
+        "review_history": [], "review_audit": [], "reviewer_time_s": 0.0, "contract_pending": True,
     }
     write(session_dir, state)
     return state
 
 
-def setup_prompt(state: dict[str, Any]) -> str:
-    """The model-facing instructions for writing the evaluator, brief and spec for /goal --auto."""
+def auto_initial_message(state: dict[str, Any]) -> str:
+    """The first message for /goal --auto: start working, build or update the contract along the way."""
     text = _goal_text_key(str(state.get("text") or ""))
     cwd = Path(str(state.get("cwd") or "."))
-    existing = [rel for rel in (AUTO_SPEC_PATH, AUTO_BRIEF_PATH) if (cwd / rel).is_file()]
-    existing_block = ""
-    if existing:
-        stale = ""
-        try:
-            manifest = json.loads((cwd / AUTO_FROZEN_PATH).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            manifest = {}
-        if isinstance(manifest, dict) and manifest.get("goal_hash") not in (None, state.get("goal_hash")):
-            stale = " from a different goal (rewrite it for this task)"
-        existing_block = ("Existing contract: " + ", ".join(existing)
-                          + " already exist" + stale + "; inspect them before writing.\n")
-    return render_prompt("setup", goal=text, rule=DEFAULT_RULE, existing=existing_block)
+    return render_prompt("auto_initial", goal=text, rule=DEFAULT_RULE,
+                         existing=_existing_contract_block(state, cwd))
 
 
 # ---- external runner supervision -------------------------------------------------------------------------------
@@ -1949,6 +1967,7 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
                              "verdict": outcome.get("verdict"),
                              "reason": outcome.get("reason") or "",
                              "advice": outcome.get("advice") or "",
+                             "research": outcome.get("research") or {},
                              "error": outcome.get("error"),
                              "trigger": trigger, "cost_usd": cost}
     if not outcome.get("ok"):
@@ -2848,9 +2867,76 @@ def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[
     ]
     if diff:
         parts += ["", "<<<UNTRUSTED_DATA git diff>>>", diff]
+    evidence = _evidence_packet(cwd, state)
+    if evidence:
+        parts += ["", "<<<UNTRUSTED_DATA project evidence>>>", evidence]
     parts += ["", "<<<UNTRUSTED_DATA runner transcript>>>", "(runner mode has no session conversation)",
               "<<<END_UNTRUSTED_DATA>>>"]
     return "\n".join(parts)
+
+
+def _evidence_excerpt(cwd: Path, rel: str, section: str | None, tail_chars: int | None,
+                      max_chars: int = 2000) -> tuple[str, str | None]:
+    """Read one bounded project evidence excerpt; returns (text, error)."""
+    try:
+        path = (cwd / rel).resolve()
+        if not _inside(path, cwd):
+            return "", "outside working directory"
+        if path.is_symlink() or not path.is_file():
+            return "", "not a regular file"
+        raw = path.read_bytes()[:60000]
+    except OSError as exc:
+        return "", f"unreadable: {exc}"
+    text = raw.decode("utf-8", errors="replace")
+    if section:
+        lines = text.splitlines()
+        start = next((i for i, line in enumerate(lines)
+                      if line.lstrip().startswith("#") and section.lower() in line.lower()), None)
+        if start is None:
+            return "", f"section {section!r} not found"
+        level = len(lines[start]) - len(lines[start].lstrip("#"))
+        end = len(lines)
+        for i in range(start + 1, len(lines)):
+            stripped = lines[i].lstrip()
+            if stripped.startswith("#") and len(stripped) - len(stripped.lstrip("#")) <= level:
+                end = i
+                break
+        text = "\n".join(lines[start:end])
+    if tail_chars:
+        text = text[-int(tail_chars):]
+    truncated = len(text) > max_chars
+    return text[:max_chars], "truncated" if truncated else None
+
+
+def _evidence_packet(cwd: Path, state: dict[str, Any], max_total: int = 3000) -> str:
+    """Bounded, provenance-tagged project excerpts requested by spec review.evidence."""
+    spec = state.get("spec") or {}
+    entries = (spec.get("review") or {}).get("evidence")
+    if not isinstance(entries, list) or not entries:
+        return ""
+    rows: list[str] = []
+    used = 0
+    for index, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict) or not entry.get("path") or used >= max_total:
+            continue
+        rel = str(entry.get("path"))
+        text, problem = _evidence_excerpt(cwd, rel, entry.get("section"), entry.get("tail_chars"),
+                                          max_chars=min(1500, max_total - used))
+        try:
+            import hashlib as _hashlib
+            path = (cwd / rel).resolve()
+            digest = _hashlib.sha256(path.read_bytes()).hexdigest()[:16] if path.is_file() else "none"
+            mtime = int(path.stat().st_mtime) if path.is_file() else 0
+        except OSError:
+            digest, mtime = "none", 0
+        if problem and not text:
+            rows.append(f"[E{index}] {rel} sha256={digest} mtime={mtime} unavailable ({problem})")
+            continue
+        label = (f"[E{index}] {rel} sha256={digest} mtime={mtime} "
+                 f"{'truncated' if problem == 'truncated' else 'complete'}")
+        rows.append(label + "\n" + text)
+        used += len(text)
+    return "\n\n".join(rows)
 
 
 def _review_input(session_dir: Path, state: dict[str, Any],
@@ -2876,6 +2962,9 @@ def _review_input(session_dir: Path, state: dict[str, Any],
     ]
     if diff:
         parts += ["", "<<<UNTRUSTED_DATA git diff>>>", diff]
+    evidence = _evidence_packet(cwd, state)
+    if evidence:
+        parts += ["", "<<<UNTRUSTED_DATA project evidence>>>", evidence]
     parts += ["", "<<<UNTRUSTED_DATA conversation tail>>>", conversation, "<<<END_UNTRUSTED_DATA>>>"]
     return "\n".join(parts)
 
@@ -2913,9 +3002,38 @@ def _parse_review_json(text: str) -> dict[str, str]:
     suggestions = data.get("suggestions", [])
     if not isinstance(suggestions, list) or any(not isinstance(item, str) for item in suggestions):
         raise ValueError("reviewer suggestions must be a list of strings")
+    research_raw = data.get("research", {})
+    if research_raw is None:
+        research_raw = {}
+    if not isinstance(research_raw, dict):
+        raise ValueError("reviewer research must be an object")
+    research: dict[str, Any] = {}
+    for key in ("bottleneck", "direction", "next_experiment", "confidence"):
+        value = research_raw.get(key, "")
+        if not isinstance(value, str):
+            raise ValueError(f"reviewer research.{key} must be a string")
+        if value.strip():
+            research[key] = value.strip()
+    stop_doing = research_raw.get("stop_doing", [])
+    if not isinstance(stop_doing, list) or any(not isinstance(item, str) for item in stop_doing):
+        raise ValueError("reviewer research.stop_doing must be a list of strings")
+    if stop_doing:
+        research["stop_doing"] = [item.strip() for item in stop_doing if item.strip()]
+    evidence_ids = research_raw.get("evidence_ids", [])
+    if not isinstance(evidence_ids, list) or any(not isinstance(item, str) for item in evidence_ids):
+        raise ValueError("reviewer research.evidence_ids must be a list of strings")
+    if evidence_ids:
+        research["evidence_ids"] = [item.strip() for item in evidence_ids if item.strip()]
+    for key in ("recommend_replan", "search_limited"):
+        value = research_raw.get(key, False)
+        if not isinstance(value, bool):
+            raise ValueError(f"reviewer research.{key} must be true or false")
+        if value:
+            research[key] = True
     return {"verdict": str(verdict_value), "reason": reason.strip(), "advice": advice.strip(),
             "opinion": opinion.strip(), "suggestions": [item.strip() for item in suggestions if item.strip()],
-            "file_state": file_state.strip(), "research_state": research_state.strip()}
+            "file_state": file_state.strip(), "research_state": research_state.strip(),
+            "research": research}
 
 
 def _invoke_reviewer(session_dir: Path, input_text: str, *, settings: dict[str, Any] | None = None,
@@ -3018,6 +3136,21 @@ def _review_advice_text(outcome: dict[str, Any], *, reason_fallback: bool = Fals
         value = str(outcome.get(key) or "").strip()
         if value:
             parts.append(f"{label}: {value}")
+    research = outcome.get("research") if isinstance(outcome.get("research"), dict) else {}
+    if research:
+        for key, label in (("bottleneck", "Bottleneck"), ("direction", "Direction"),
+                           ("next_experiment", "Next experiment"), ("confidence", "Confidence")):
+            value = str(research.get(key) or "").strip()
+            if value:
+                parts.append(f"{label}: {value}")
+        if research.get("stop_doing"):
+            parts.append("Stop doing: " + "; ".join(str(x) for x in research["stop_doing"]))
+        if research.get("evidence_ids"):
+            parts.append("Evidence: " + ", ".join(str(x) for x in research["evidence_ids"]))
+        if research.get("recommend_replan"):
+            parts.append("Reviewer recommends replanning")
+        if research.get("search_limited"):
+            parts.append("Reviewer thinks the current search is limited")
     text = " | ".join(parts)
     if not text and reason_fallback:
         text = str(outcome.get("reason") or "").strip()
@@ -3029,7 +3162,7 @@ def _review_v2(session_dir: Path, state: dict[str, Any],
     input_text = _review_input(session_dir, state, settings)
     outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT)
     base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
-            "suggestions": [], "file_state": "", "research_state": "",
+            "suggestions": [], "file_state": "", "research_state": "", "research": {},
             "cost_usd": outcome.get("cost_usd", 0.0), "error": outcome.get("error")}
     if not outcome.get("ok"):
         return base
@@ -3041,8 +3174,8 @@ def _review_v2(session_dir: Path, state: dict[str, Any],
     return {"ok": True, "verdict": parsed["verdict"], "reason": parsed["reason"],
             "advice": parsed["advice"], "opinion": parsed["opinion"],
             "suggestions": parsed["suggestions"], "file_state": parsed["file_state"],
-            "research_state": parsed["research_state"], "cost_usd": outcome.get("cost_usd", 0.0),
-            "error": None}
+            "research_state": parsed["research_state"], "research": parsed.get("research") or {},
+            "cost_usd": outcome.get("cost_usd", 0.0), "error": None}
 
 
 def _review_runner(session_dir: Path, state: dict[str, Any], status: dict[str, Any],
@@ -3050,7 +3183,7 @@ def _review_runner(session_dir: Path, state: dict[str, Any], status: dict[str, A
     input_text = _runner_review_input(session_dir, state, status, settings)
     outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT)
     base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
-            "suggestions": [], "file_state": "", "research_state": "",
+            "suggestions": [], "file_state": "", "research_state": "", "research": {},
             "cost_usd": outcome.get("cost_usd", 0.0), "error": outcome.get("error")}
     if not outcome.get("ok"):
         return base
@@ -3062,8 +3195,57 @@ def _review_runner(session_dir: Path, state: dict[str, Any], status: dict[str, A
     return {"ok": True, "verdict": parsed["verdict"], "reason": parsed["reason"],
             "advice": parsed["advice"], "opinion": parsed["opinion"],
             "suggestions": parsed["suggestions"], "file_state": parsed["file_state"],
-            "research_state": parsed["research_state"], "cost_usd": outcome.get("cost_usd", 0.0),
-            "error": None}
+            "research_state": parsed["research_state"], "research": parsed.get("research") or {},
+            "cost_usd": outcome.get("cost_usd", 0.0), "error": None}
+
+
+def manual_review(session_dir: Path, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Ask the reviewer for a steering pass without advancing a round or running the evaluator."""
+    state = read(session_dir)
+    if not state or not state.get("text"):
+        return {"action": "error", "message": "No goal is set."}
+    if state.get("version") == 2 and isinstance(state.get("spec"), dict):
+        outcome = _review_v2(session_dir, state, settings)
+        outcome.setdefault("duration_s", 0.0)
+    else:
+        outcome = _review_legacy_structured(session_dir, str(state.get("text") or ""), settings)
+    cost = float(outcome.get("cost_usd") or 0.0)
+    state["reviews"] = int(state.get("reviews") or 0) + 1
+    state["last_review_at"] = time.time()
+    state["reviewer_cost_usd"] = round(float(state.get("reviewer_cost_usd") or 0.0) + cost, 6)
+    state["reviewer_time_s"] = round(float(state.get("reviewer_time_s") or 0.0)
+                                     + float(outcome.get("duration_s") or 0.0), 2)
+    entry: dict[str, Any] = {"round": int(state.get("stops") or 0), "at": time.time(),
+                             "duration_s": outcome.get("duration_s"),
+                             "verdict": outcome.get("verdict"),
+                             "reason": outcome.get("reason") or "",
+                             "advice": outcome.get("advice") or "",
+                             "research": outcome.get("research") or {},
+                             "error": outcome.get("error"), "trigger": "manual", "cost_usd": cost}
+    if not outcome.get("ok"):
+        state["reviewer_failures"] = int(state.get("reviewer_failures") or 0) + 1
+        state["last_review"] = "unavailable"
+        state["last_review_text"] = str(outcome.get("error") or "")
+        entry["applied"] = "none"
+        _append_history(state, entry)
+        write(session_dir, state)
+        return {"action": "reviewed", "message": continuation(state),
+                "detail": str(outcome.get("error") or "Goal reviewer is unavailable.")}
+    verdict_value = str(outcome.get("verdict") or "continue")
+    state["last_review"] = verdict_value
+    state["last_review_text"] = outcome.get("reason") or ""
+    if verdict_value != "achieved":
+        advice_text = _review_advice_text(outcome, reason_fallback=True)
+        _apply_advice(state, int(state.get("stops") or 0), verdict_value, advice_text)
+        entry["applied"] = "continue"
+    else:
+        entry["applied"] = "achieved"
+    _append_history(state, entry)
+    write(session_dir, state)
+    detail = outcome.get("reason") or ""
+    if outcome.get("research"):
+        detail = (detail + " " + _review_advice_text(outcome, reason_fallback=True)).strip()
+    return {"action": "reviewed", "message": continuation(state), "detail": detail}
 
 
 def run_final(session_dir: Path) -> dict[str, Any]:
@@ -3077,7 +3259,7 @@ def run_final(session_dir: Path) -> dict[str, Any]:
     if _final_marker(session_dir).exists():
         return {"action": "error", "message": "The final evaluation already ran."}
     cwd = Path(state.get("cwd") or ".")
-    changed = _frozen_changed(state, cwd) if state.get("frozen") else []
+    changed = _frozen_changed(state, cwd) if state.get("frozen") and state.get("mode") != "auto" else []
     if changed:
         state["active"] = False
         state["paused_reason"] = "frozen_files_changed"
@@ -3111,6 +3293,8 @@ def run_final(session_dir: Path) -> dict[str, Any]:
 def initial_message(text: str, state: dict[str, Any] | None = None) -> str:
     if not state or state.get("version") != 2:
         return render_prompt("legacy_initial", goal=text.strip())
+    if state.get("mode") == "auto":
+        return auto_initial_message(state)
     spec = state.get("spec") or {}
     success = spec.get("success") or {}
     rules = "\n".join(f"- {rule}" for rule in _spec_rules(spec))
@@ -3307,8 +3491,6 @@ def present(state: dict[str, Any] | None, *, cost_usd: float | None = None,
         out["no_progress_rounds"] = int(state.get("no_progress_rounds") or 0)
         out["checkpoint_rounds"] = int(state.get("checkpoint_rounds") or 0)
         out["children"] = (state.get("session_tree") or {}).get("children")
-    if state.get("version") == 2 and state.get("mode") == "setup":
-        out["setup_round"] = int(state.get("setup_rounds") or 0)
     if state.get("version") == 2 and state.get("mode") == "runner":
         runner = state.get("runner") or {}
         out["mode"] = "runner"
@@ -3406,17 +3588,15 @@ def describe(state: dict[str, Any] | None) -> str:
             extra.append(_duration(float(state["elapsed_s"])))
         suffix = " · " + " · ".join(extra) if extra else ""
         return f"Goal achieved: {state['text']}{suffix}"
-    setup = state.get("version") == 2 and state.get("mode") == "setup"
     if state.get("active"):
-        status = "setup" if setup else "active"
+        status = "active"
     elif state.get("version") == 2 and state.get("stopped_reason"):
         status = "stopped"
     else:
         status = "paused"
-    if setup:
-        parts = [status, f"setup round {int(state.get('setup_rounds') or 0)}"]
-    else:
-        parts = [status, f"round {state.get('rounds', state.get('stops', 0))}"]
+    parts = [status, f"round {state.get('rounds', state.get('stops', 0))}"]
+    if state.get("version") == 2 and state.get("mode") == "auto" and state.get("contract_pending"):
+        parts.append("contract pending")
     if state.get("version") == 2 and state.get("mode") == "runner":
         runner = state.get("runner") or {}
         parts.append(f"runner {runner.get('status') or 'unknown'}")
@@ -3664,7 +3844,7 @@ def _parse_legacy_review(text: str) -> dict[str, Any]:
     if parsed is not None:
         return parsed
     return {"verdict": verdict(raw), "reason": "", "advice": "", "opinion": "",
-            "suggestions": [], "file_state": "", "research_state": ""}
+            "suggestions": [], "file_state": "", "research_state": "", "research": {}}
 
 
 def _review_legacy_structured(session_dir: Path, goal_text: str,
@@ -3685,7 +3865,7 @@ def _review_legacy_structured(session_dir: Path, goal_text: str,
     outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_PROMPT)
     duration = round(time.monotonic() - started, 2)
     base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
-            "suggestions": [], "file_state": "", "research_state": "",
+            "suggestions": [], "file_state": "", "research_state": "", "research": {},
             "cost_usd": outcome.get("cost_usd", 0.0), "duration_s": duration,
             "incomplete": outcome.get("incomplete", False), "error": outcome.get("error")}
     if not outcome.get("ok"):
@@ -3694,7 +3874,7 @@ def _review_legacy_structured(session_dir: Path, goal_text: str,
     return {**base, "ok": True, "error": None, "verdict": parsed["verdict"],
             "reason": parsed["reason"], "advice": parsed["advice"], "opinion": parsed["opinion"],
             "suggestions": parsed["suggestions"], "file_state": parsed["file_state"],
-            "research_state": parsed["research_state"]}
+            "research_state": parsed["research_state"], "research": parsed.get("research") or {}}
 
 
 def review(session_dir: Path, goal_text: str, settings: dict[str, Any] | None = None) -> tuple[str, str]:
@@ -3788,6 +3968,7 @@ def _advance_legacy(session_dir: Path, on_review: Callable[[], None] | None,
                                  "verdict": outcome.get("verdict"),
                                  "reason": outcome.get("reason") or "",
                                  "advice": outcome.get("advice") or "",
+                                 "research": outcome.get("research") or {},
                                  "error": outcome.get("error"),
                                  "trigger": "periodic", "cost_usd": cost}
         if not outcome.get("ok"):
@@ -3824,76 +4005,121 @@ def _advance_legacy(session_dir: Path, on_review: Callable[[], None] | None,
     notice_detail = detail if detail and state.get("last_review") != "continue" else ""
     return {"action": "continue", "message": continuation(state), "detail": notice_detail}
 
-def _advance_setup(session_dir: Path, state: dict[str, Any], *,
-                   cost_usd: float | None = None) -> dict[str, Any]:
-    cwd = Path(str(state.get("cwd") or "")) if state.get("cwd") else Path(
-        str(session.info(session_dir).get("cwd") or Path.cwd()))
-    cwd = cwd.resolve()
-    spec_rel = str(state.get("spec_path") or AUTO_SPEC_PATH)
-    frozen_rel = str(state.get("frozen_path") or AUTO_FROZEN_PATH)
-    spec_path = cwd / spec_rel
-    frozen_path = cwd / frozen_rel
-    ev: dict[str, Any] = {}
-    manifest_written = False
+def _auto_spec_path(state: dict[str, Any], cwd: Path) -> str:
+    return str(state.get("spec_path") or AUTO_SPEC_PATH)
+
+
+def _auto_contract(state: dict[str, Any], cwd: Path) -> tuple[dict[str, Any] | None, str | None]:
+    rel = _auto_spec_path(state, cwd)
     try:
-        spec = load_spec(spec_path, cwd)
-        frozen_files = spec["success"].get("frozen_files") or []
-        if not frozen_files:
-            raise GoalError("success.frozen_files must list at least one evaluator, validator or data file.")
-        ev = _evaluate({"spec": spec}, cwd, _run_root(session_dir) / "setup-check")
-        if not ev.get("valid"):
-            raise GoalError(str(ev.get("error") or "Baseline evaluation failed."))
-        metric = ev.get("metric")
-        if not _finite_metric(metric):
-            raise GoalError("Evaluator did not report a finite metric.")
-        frozen_hashes: dict[str, str] = {}
-        for rel in frozen_files:
+        return load_spec(rel, cwd), None
+    except GoalError as exc:
+        return None, str(exc)
+
+
+def _auto_write_manifest(state: dict[str, Any], cwd: Path, spec: dict[str, Any]) -> None:
+    frozen_hashes: dict[str, str] = {}
+    for rel in spec["success"].get("frozen_files") or []:
+        try:
             frozen_hashes[rel] = _sha256_file(cwd / rel)
-        goal_text = _goal_text_key(str(state.get("text") or ""))
-        manifest = {
-            "version": 1, "goal_text": goal_text, "goal_hash": _goal_hash(goal_text),
-            "spec_path": _contract_relative(spec_path, cwd), "spec_hash": _spec_hash(spec),
-            "frozen": frozen_hashes, "baseline": {"valid": True, "metric": float(metric)},
-            "frozen_at": time.time(),
-        }
-        session._atomic_write_json(frozen_path, manifest)
-        manifest_written = True
-        new_state = start_spec(session_dir, _contract_relative(spec_path, cwd), cwd=cwd,
-                               cost_usd=float(cost_usd or 0.0), replace=True)
-    except (GoalError, OSError) as exc:
-        if manifest_written:
-            try:
-                frozen_path.unlink()
-            except OSError:
-                pass
-        error = str(exc)
-        round_no = int(state.get("setup_rounds") or 0) + 1
-        state["setup_rounds"] = round_no
-        history = list(state.get("setup_history") or [])
-        history.append({"round": round_no, "error": error, "at": time.time()})
-        state["setup_history"] = history[-5:]
-        state["last_error"] = error
-        if round_no >= SETUP_MAX_ROUNDS:
-            state["active"] = False
-            state["paused_reason"] = "setup_rounds"
-            write(session_dir, state)
-            return {"action": "paused",
-                    "message": f"Goal setup paused after {round_no} failed rounds: {error}"}
-        write(session_dir, state)
-        return {"action": "continue", "message": f"{error}\n\n{setup_prompt(state)}", "detail": error}
-    if new_state.get("mode") == "runner":
-        return {"action": "runner_started", "message": "Goal runner started.",
-                "detail": f"Goal: {new_state.get('text')}"}
-    return {"action": "continue", "message": initial_message(str(new_state.get("text") or ""), new_state),
-            "detail": f"Goal setup complete: baseline metric {ev.get('metric')}."}
+        except OSError:
+            pass
+    state["frozen"] = frozen_hashes
+    baseline = state.get("baseline") if isinstance(state.get("baseline"), dict) else {}
+    manifest = {
+        "version": 1, "goal_text": _goal_text_key(str(state.get("text") or "")),
+        "goal_hash": _goal_hash(_goal_text_key(str(state.get("text") or ""))),
+        "spec_path": _auto_spec_path(state, cwd), "spec_hash": _spec_hash(spec),
+        "frozen": frozen_hashes,
+        "baseline": {"valid": bool(baseline.get("valid")), "metric": baseline.get("metric")}
+        if baseline else None,
+        "frozen_at": time.time(),
+    }
+    try:
+        session._atomic_write_json(cwd / AUTO_FROZEN_PATH, manifest)
+    except OSError:
+        pass
+
+
+def _adopt_auto_spec(session_dir: Path, state: dict[str, Any], cwd: Path,
+                     spec: dict[str, Any]) -> bool:
+    previous = state.get("spec") if isinstance(state.get("spec"), dict) else {}
+    old_success = previous.get("success") if isinstance(previous.get("success"), dict) else {}
+    new_success = spec.get("success") or {}
+    changed = bool(previous) and state.get("spec_hash") != _spec_hash(spec)
+    metric_changed = bool(previous) and (
+        old_success.get("metric_key") != new_success.get("metric_key")
+        or old_success.get("direction") != new_success.get("direction"))
+    state["spec"] = spec
+    state["spec_hash"] = _spec_hash(spec)
+    state["contract_pending"] = False
+    state["spec_changed"] = changed
+    if changed:
+        state["last_spec_change_round"] = int(state.get("stops") or 0) + 1
+    if spec.get("brief"):
+        try:
+            state["brief"] = (cwd / str(spec["brief"])).read_text(encoding="utf-8", errors="replace")[:BRIEF_MAX]
+        except OSError:
+            state["brief"] = ""
+    if metric_changed:
+        state["best"] = None
+        state["baseline"] = None
+    _auto_write_manifest(state, cwd, spec)
+    return metric_changed
+
+
+def _auto_baseline(session_dir: Path, state: dict[str, Any], cwd: Path) -> dict[str, Any]:
+    spec = state.get("spec") or {}
+    success = spec.get("success") or {}
+    attempt_dir = _attempt_dir(session_dir, "000")
+    ev = _evaluate(state, cwd, attempt_dir)
+    decision = "baseline" if ev.get("valid") else "invalid"
+    record = _build_record(session_dir, state, cwd, 0, decision, None, ev)
+    record["best_improved"] = bool(ev.get("valid"))
+    record["eval_s"] = _evaluation_seconds(ev)
+    state["baseline"] = {"attempt": "000", "valid": bool(ev.get("valid")), "metric": ev.get("metric"),
+                         "error": ev.get("error"), "at": record["at"]}
+    state["last_eval"] = _eval_summary(record)
+    if ev.get("valid") and ev.get("metric") is not None:
+        state["best"] = _best_entry(success, record, "000", 0, state.get("usage_total"))
+    _record_ledger(session_dir, record)
+    _auto_write_manifest(state, cwd, spec)
+    return {"ev": ev, "record": record}
 
 
 def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable[[], None] | None = None,
                 settings: dict[str, Any] | None = None, cost_usd: float | None = None) -> dict[str, Any]:
-    spec = state.get("spec") or {}
-    success = spec.get("success") or {}
     cwd = Path(str(state.get("cwd") or "")) if state.get("cwd") else Path(
         str(session.info(session_dir).get("cwd") or Path.cwd()))
+    auto = state.get("mode") == "auto"
+    if auto:
+        loaded, error = _auto_contract(state, cwd)
+        if loaded is None:
+            round_no = int(state.get("stops") or 0) + 1
+            attempt_no = f"{round_no:03d}"
+            ev = {"valid": False, "metric": None, "error": f"Contract pending: {error}", "fingerprint": None,
+                  "artifact": None, "validator": None, "evaluation": None, "direction": None,
+                  "frozen_ok": True}
+            record = _build_record(session_dir, state, cwd, round_no, "contract_pending", None, ev)
+            record["eval_s"] = 0.0
+            _stamp_round_usage(session_dir, state, record)
+            state["stops"] = round_no
+            state["last_eval"] = _eval_summary(record)
+            state["contract_pending"] = True
+            state["last_error"] = error
+            _record_ledger(session_dir, record)
+            write(session_dir, state)
+            return {"action": "continue", "message": continuation(state),
+                    "detail": f"Goal contract pending: {error}"}
+        metric_changed = _adopt_auto_spec(session_dir, state, cwd, loaded)
+        if (not state.get("baseline") or metric_changed) and not state.get("contract_pending_baseline_done"):
+            _auto_baseline(session_dir, state, cwd)
+            state["contract_pending_baseline_done"] = True
+            write(session_dir, state)
+            return {"action": "continue", "message": continuation(state),
+                    "detail": "Goal contract adopted; baseline recorded."}
+    spec = state.get("spec") or {}
+    success = spec.get("success") or {}
     round_no = int(state.get("stops") or 0) + 1
     attempt_no = f"{round_no:03d}"
     parent = (state.get("best") or {}).get("round")
@@ -3918,7 +4144,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             return False
         return True
 
-    changed = _frozen_changed(state, cwd) if state.get("frozen") else []
+    changed = _frozen_changed(state, cwd) if state.get("frozen") and not auto else []
     if changed:
         ev = {"valid": False, "metric": None,
               "error": "Frozen files changed: " + ", ".join(changed), "fingerprint": None,
@@ -3982,6 +4208,9 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
     _stamp_round_usage(session_dir, state, record)
     if improved and valid and ev.get("metric") is not None:
         state["best"] = _best_entry(success, record, attempt_no, round_no, state.get("usage_total"))
+    if valid and ev.get("metric") is not None and not state.get("baseline"):
+        state["baseline"] = {"attempt": attempt_no, "valid": True, "metric": ev.get("metric"),
+                             "error": None, "at": record["at"]}
     if decision == "keep":
         state["no_progress_rounds"] = 0
         state["checkpoint_streak"] = 0
@@ -4066,6 +4295,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
                                  "verdict": outcome.get("verdict"),
                                  "reason": outcome.get("reason") or "",
                                  "advice": outcome.get("advice") or "",
+                                 "research": outcome.get("research") or {},
                                  "error": outcome.get("error"),
                                  "trigger": trigger, "cost_usd": cost}
         if not outcome.get("ok"):
@@ -4173,9 +4403,9 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
 
 def round_boundary_active(session_dir: Path) -> bool:
     """Whether an active goal loop owns the next turn and may end it at a round boundary.
-    Setup and runner modes are excluded: setup must finish explicitly and the runner does not drive agent turns."""
+    Runner mode is excluded: the runner does not drive agent turns."""
     state = read(session_dir)
-    return bool(state and state.get("active") and state.get("mode") not in ("setup", "runner"))
+    return bool(state and state.get("active") and state.get("mode") != "runner")
 
 
 def advance(session_dir: Path, on_review: Callable[[], None] | None = None,
@@ -4188,8 +4418,6 @@ def advance(session_dir: Path, on_review: Callable[[], None] | None = None,
         return {"action": "none"}
     if state.get("version") != 2:
         return _advance_legacy(session_dir, on_review, settings, cost_usd=cost_usd)
-    if state.get("mode") == "setup":
-        return _advance_setup(session_dir, state, cost_usd=cost_usd)
     return _advance_v2(session_dir, state, on_review=on_review, settings=settings, cost_usd=cost_usd)
 
 
@@ -4359,9 +4587,6 @@ def verify(session_dir: Path) -> dict[str, Any]:
         rounds = _audit_int(state.get("stops")) or 0
         return {"ok": True, "legacy": True, "mode": "legacy", "attempts": 0, "rounds": rounds,
                 "best": None, "issues": []}
-    if state.get("mode") == "setup":
-        return {"ok": False, "mode": "setup", "attempts": 0, "rounds": 0, "best": None,
-                "issues": ["Goal setup is not complete: no validated spec is frozen yet."]}
 
     issues: list[str] = []
 

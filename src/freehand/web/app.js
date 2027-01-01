@@ -3402,7 +3402,7 @@ function drawGoal() {
   const parts = [];
   if (goal.achieved) parts.push("Goal achieved");
   else if (goal.active) {
-    if (goal.mode === "setup") parts.push("Goal", `setup round ${goal.setup_round ?? goal.setup_rounds ?? 0}`);
+    if (goal.mode === "auto" && goal.contract_pending) parts.push("Goal", "contract pending");
     else {
       parts.push("Goal", `round ${goal.rounds ?? goal.stops ?? 0}`);
       if (goal.next_review != null) parts.push(`review in ${goal.next_review}`);
@@ -3502,7 +3502,7 @@ function goalPanelContent(data, error) {
   if (data) {
     const chart = goalScoreChart(data);
     if (chart) nodes.push(chart.svg, chart.axis);
-    else if (goal.mode === "setup") nodes.push(el("p", "goal-panel-empty", "Waiting for the evaluator setup."));
+    else if (goal.mode === "auto" && goal.contract_pending) nodes.push(el("p", "goal-panel-empty", "Waiting for the model to create or update the evaluator/spec."));
     else nodes.push(el("p", "goal-panel-empty", "No evaluated rounds yet."));
   } else if (error) nodes.push(el("p", "goal-panel-empty", "Could not load the score history."));
   const rounds = Array.isArray(goal.round_stats) ? goal.round_stats : [];
@@ -5541,7 +5541,7 @@ const runShell = async (text) => {
 
 // What typing "/" offers. Each does its thing here, in the page; nothing of it goes to the model.
 const COMMANDS = [
-  ["/goal", "set a persistent goal (/goal TEXT, /goal --spec PATH, /goal --auto TEXT, "
+  ["/goal", "set a persistent goal (/goal TEXT, /goal --auto TEXT, /goal review, "
     + "/goal pause|resume|done|final|off)", () => {}],
   ["/new", "start a new session in this folder", () => clearSession()],
   ["/model", "switch the model", () => pickModelAndEffort()],

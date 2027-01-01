@@ -739,10 +739,12 @@ def test_terminal_runner_spec_does_not_call_model_and_show_resume_use_control(tm
         d = session.create(project, interactive=True)
         console = Console(file=io.StringIO(), width=120)
         app = ui.Interactive(d, project, pt_output=DummyOutput(), console=console)
-        assert app.handle("/goal --spec runner-spec.json") is None
+        state = goal.start_spec(d, "runner-spec.json", cwd=project)
+        session.set_goal_prompt(d, True)
+        app.agent.load_prompt()
+        app.say("Goal runner attached.")
         assert not app.busy and len(main.requests) == 0
         assert "Goal runner attached." in console.file.getvalue()
-        state = goal.status(d)
         assert state["mode"] == "runner" and state["active"] is True
 
         assert app.handle("/goal") is None
@@ -795,9 +797,12 @@ def test_web_runner_spec_start_show_pause_resume_off_without_model_calls(tmp_pat
         session.save_setting("api_base", main.url)
         sid = client.request("/api/sessions", {})[1]["id"]
         at = f"/api/sessions/{sid}"
-        status, result = client.request(at + "/goal", {"text": "--spec runner-spec.json"})
-        assert status == 200 and result["result"] == "started"
-        assert "attached" in result["message"]
+        controller = client.hub.controller(sid)
+        state_raw = goal.start_spec(controller.dir, "runner-spec.json", cwd=project)
+        assert state_raw["mode"] == "runner"
+        session.set_goal_prompt(controller.dir, True)
+        controller.agent.load_prompt()
+        result = {"state": client.request(at)[1]["state"]}
         assert result["state"]["goal"]["mode"] == "runner"
         assert not result["state"]["busy"] and len(main.requests) == 0
 

@@ -914,10 +914,7 @@ def cmd_goal(args: argparse.Namespace) -> int:
             return startup_error(str(exc), "invalid_goal_spec", as_json)
         if state.get("mode") == "runner":
             return _run_runner_supervisor(d, as_json, resumed=False)
-        if state.get("mode") == "setup":
-            first_body = goal.setup_prompt(state)
-        else:
-            first_body = goal.initial_message(str(state.get("text") or ""), state)
+        first_body = goal.initial_message(str(state.get("text") or ""), state)
         first = session.context_block(cwd, project=trusted) + first_body + "\n"
         (d / "task.md").write_text(first, encoding="utf-8")
         console = Console(stderr=True, highlight=False)
@@ -981,7 +978,7 @@ def cmd_goal(args: argparse.Namespace) -> int:
             if resumed is None:
                 return startup_error("No goal is set.", "no_goal", as_json)
             state = resumed
-        message = goal.setup_prompt(state) if state.get("mode") == "setup" else goal.continuation(state)
+        message = goal.continuation(state)
         overrides = _goal_overrides(args)
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
         if bound:

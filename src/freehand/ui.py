@@ -55,7 +55,7 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")      # offered for a model w
 COMMAND_GROUPS = [
     ("Conversation", {
         "/goal": "set a goal to keep working toward until achieved "
-                 "(/goal TEXT, /goal --spec PATH, /goal --auto TEXT, /goal off)",
+                 "(/goal TEXT, /goal --auto TEXT, /goal review, /goal off)",
         "/diff": "file changes since your last message (/diff all: since the first; /diff PATH: one file)",
         "/undo": "put the files back as they were before your last message",
         "/copy": "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)",
@@ -2861,7 +2861,7 @@ class Interactive:
                 else:
                     session.set_goal_prompt(self.dir, True)
                     self.agent.load_prompt()
-                    message = goal.setup_prompt(state) if state.get("mode") == "setup" else goal.continuation(state)
+                    message = goal.continuation(state)
                     self.say("Goal resumed.")
                     self.renderer.user(message)
                     self.start_turn(message)
@@ -2891,6 +2891,11 @@ class Interactive:
                     if result.get("detail") and result.get("detail") != result.get("message"):
                         self.say(str(result["detail"]), "dim")
                     self.refresh()
+            elif action == "review":
+                result = goal.manual_review(self.dir)
+                self.say(str(result.get("detail") or result.get("message") or "Review complete."),
+                         "err" if "unavailable" in str(result.get("detail") or "").lower() else "dim")
+                self.refresh()
             elif action == "auto":
                 problem = session.credentials_problem(self.agent.cfg)
                 if problem:
@@ -2905,12 +2910,7 @@ class Interactive:
                     return None
                 session.set_goal_prompt(self.dir, True)
                 self.agent.load_prompt()
-                if state.get("mode") == "setup":
-                    message = goal.setup_prompt(state)
-                    self.say(f"Goal setup started: {state.get('text')}")
-                    self.renderer.user(message)
-                    self.start_turn(message)
-                elif state.get("mode") == "runner":
+                if state.get("mode") == "runner":
                     attached = bool((state.get("runner") or {}).get("attach_only"))
                     self.say("Goal runner attached." if attached else "Goal runner started.")
                     self.refresh()
@@ -2919,35 +2919,6 @@ class Interactive:
                     self.say(f"Goal set: {state.get('text')}")
                     self.renderer.user(message)
                     self.start_turn(message)
-            elif action == "spec":
-                is_runner = False
-                try:
-                    is_runner = bool(goal.load_spec(command["path"], self.cwd).get("runner"))
-                except goal.GoalError:
-                    pass
-                if not is_runner:
-                    problem = session.credentials_problem(self.agent.cfg)
-                    if problem:
-                        self.say(problem, "err")
-                        return None
-                try:
-                    state = goal.start_spec(self.dir, command["path"], cwd=self.cwd,
-                                            cost_usd=self.agent.meta.get("cost_usd") or 0.0,
-                                            replace=bool(command.get("replace")))
-                except goal.GoalError as exc:
-                    self.say(str(exc), "err")
-                    return None
-                session.set_goal_prompt(self.dir, True)
-                self.agent.load_prompt()
-                if state.get("mode") == "runner":
-                    attached = bool((state.get("runner") or {}).get("attach_only"))
-                    self.say("Goal runner attached." if attached else "Goal runner started.")
-                    self.refresh()
-                    return None
-                message = goal.initial_message(str(state.get("text") or ""), state)
-                self.say(f"Goal set: {state.get('text')}")
-                self.renderer.user(message)
-                self.start_turn(message)
             else:
                 _, problem = goal.reviewer_config()
                 if problem:

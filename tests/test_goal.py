@@ -78,6 +78,7 @@ def test_web_goal_command_continues_until_the_reviewer_achieves_it(isolated_home
         assert "working three" in json.dumps(client.request(at)[1]["history"])
         # The same command can show status and clear an unfinished goal.
         assert client.request(at + "/goal", {"text": ""})[1]["goal"]["achieved"] is True
+        wait_until(lambda: not client.request(at)[1]["state"]["busy"], what="first goal turn ends")
         status, result = client.request(at + "/goal", {"text": "another task"})
         assert status == 200 and result["result"] == "started"
         wait_until(lambda: not client.request(at)[1]["state"]["busy"], what="second goal turn ends")
@@ -404,8 +405,13 @@ def _merge(base: dict, changes: dict) -> dict:
 
 def _write_spec(project: Path, spec: dict, name: str = "goal-spec.json") -> Path:
     path = project / name
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(spec), encoding="utf-8")
     return path
+
+
+def _write_auto_spec(project: Path, spec: dict) -> Path:
+    return _write_spec(project, spec, "goal/spec.json")
 
 
 def _start(tmp_path: Path, *, artifact: str = "1.0", changes: dict | None = None,
@@ -484,13 +490,13 @@ def test_parse_command_cases_and_errors():
     assert goal.parse_command("done") == {"action": "done"}
     assert goal.parse_command("achieved") == {"action": "done"}
     assert goal.parse_command("final") == {"action": "final"}
-    assert goal.parse_command("--spec spec.json") == {"action": "spec", "path": "spec.json"}
-    assert goal.parse_command("--spec 'my goal.json'") == {"action": "spec", "path": "my goal.json"}
-    assert goal.parse_command("--replace --spec 'my goal.json'") == {
-        "action": "spec", "path": "my goal.json", "replace": True}
+    assert goal.parse_command("review") == {"action": "review"}
     assert goal.parse_command("--replace --auto solve") == {"action": "auto", "text": "solve",
                                                             "replace": True}
     assert goal.parse_command("solve the task") == {"action": "text", "text": "solve the task"}
+    for bad in ("--spec spec.json", "--replace --spec spec.json"):
+        with pytest.raises(goal.GoalError):
+            goal.parse_command(bad)
     assert goal.parse_command("off now") == {"action": "text", "text": "off now"}
     assert goal.parse_command("pause the simulation") == {"action": "text", "text": "pause the simulation"}
     for bad in ("--spec", "--spec   ", "--spec a b", "--spec 'unterminated"):
@@ -1292,16 +1298,19 @@ def test_continuation_sends_only_target_advice_and_keep_going(isolated_home, tmp
     assert "Rules" not in changed["message"]
 
 
-def test_setup_rounds_are_bounded(isolated_home, tmp_path):
+def test_auto_starts_without_setup_and_records_contract_pending(isolated_home, tmp_path):
     project = tmp_path / "project"
     project.mkdir()
-    session_dir = tmp_path / "setup-cap"
-    goal.start_auto(session_dir, "raise the score", cwd=project)
-    decisions = [goal.advance(session_dir) for _ in range(goal.SETUP_MAX_ROUNDS)]
-    assert [d["action"] for d in decisions[:-1]] == ["continue"] * (goal.SETUP_MAX_ROUNDS - 1)
-    assert decisions[-1]["action"] == "paused"
+    session_dir = tmp_path / "auto-pending"
+    state = goal.start_auto(session_dir, "raise the score", cwd=project)
+    assert state["mode"] == "auto" and state["contract_pending"] is True
+    assert "goal/spec.json" in goal.initial_message(state["text"], state)
+    decision = goal.advance(session_dir)
+    assert decision["action"] == "continue" and "contract pending" in decision["detail"].lower()
     state = goal.status(session_dir)
-    assert state["active"] is False and state["paused_reason"] == "setup_rounds"
+    assert state["stops"] == 1 and state["contract_pending"] is True
+    ledger = _ledger(session_dir)
+    assert ledger[-1]["decision"] == "contract_pending"
 
 
 def test_continuation_keeps_only_target_when_objective_is_long(isolated_home):
@@ -1519,6 +1528,82 @@ def test_review_history_records_consecutive_stalled_reviews_without_forcing_stop
     assert goal.continuation(state) == "Target: score max 3\nkeep going, don't give up."
     state["review_history"] = [{"round": 6, "verdict": "steer", "applied": "continue", "advice": "B"}]
     assert "r6:steer->continue" in goal._state_summary(state)
+
+
+def test_review_evidence_packet_is_bounded_and_reports_missing_sections(isolated_home, tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "AGENTS.md").write_text("# Guide\n\n## Research conclusions\nLocal search saturated.\n\n## Other\nNo.\n",
+                                       encoding="utf-8")
+    (project / "HANDOFF.md").write_text("round 1\nround 2\n" + "x" * 200, encoding="utf-8")
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    spec = _merge(_base_spec(_metric_evaluator(project)), {
+        "review": {"every": None, "allow_achieved": False, "stall_rounds": None,
+                   "evidence": [
+                       {"path": "AGENTS.md", "section": "Research conclusions"},
+                       {"path": "HANDOFF.md", "tail_chars": 40},
+                       {"path": "missing.md"},
+                   ]},
+    })
+    spec_path = _write_spec(project, spec)
+    session_dir = tmp_path / "session"
+    state = goal.start_spec(session_dir, spec_path, cwd=project)
+    packet = goal._evidence_packet(project, state)
+    assert "[E1] AGENTS.md" in packet and "Local search saturated." in packet
+    assert "## Other" not in packet
+    assert "[E2] HANDOFF.md" in packet and "x" * 40 in packet
+    assert packet.index("[E2] HANDOFF.md") < packet.index("x" * 40) < packet.index("[E3]")
+    assert "[E3] missing.md" in packet and "unavailable" in packet
+    assert len(packet) < 4000
+    with pytest.raises(goal.GoalError):
+        goal.load_spec(_write_spec(project, _merge(_base_spec(_metric_evaluator(project)), {
+            "review": {"evidence": [{"path": "../outside.md"}]}})), project)
+
+
+def test_reviewer_research_block_is_parsed_and_reaches_advice(isolated_home, tmp_path):
+    reviewer = FakeChat([{"content": json.dumps({
+        "verdict": "steer", "reason": "plateau", "advice": "Try exact synthesis.",
+        "research": {"bottleneck": "local search", "direction": "global circuit synthesis",
+                     "next_experiment": "exact 5-op rebuild", "stop_doing": ["more polling"],
+                     "confidence": "medium", "evidence_ids": ["E1"],
+                     "recommend_replan": True, "search_limited": True}})}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, _, _, _ = _start(tmp_path, changes={
+            "review": {"every": 1, "allow_achieved": False, "stall_rounds": None}})
+        decision = goal.advance(session_dir)
+        message = decision["message"]
+        for part in ("Bottleneck: local search", "Direction: global circuit synthesis",
+                     "Next experiment: exact 5-op rebuild", "Stop doing: more polling",
+                     "Confidence: medium", "Evidence: E1", "recommend", "search is limited"):
+            assert part in message, part
+        state = goal.status(session_dir)
+        assert state["review_history"][-1]["research"]["bottleneck"] == "local search"
+    finally:
+        reviewer.close()
+
+
+def test_manual_review_is_advisory_and_does_not_advance_the_round(isolated_home, tmp_path):
+    reviewer = FakeChat([{"content": json.dumps({
+        "verdict": "steer", "reason": "check direction", "advice": "Test the global method."})}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, _, _, _ = _start(tmp_path, changes={
+            "review": {"every": None, "allow_achieved": False, "stall_rounds": None}})
+        state = goal.status(session_dir)
+        assert state["stops"] == 0
+        result = goal.manual_review(session_dir)
+        assert result["action"] == "reviewed"
+        assert "Reviewer advice: Test the global method." in result["message"]
+        state = goal.status(session_dir)
+        assert state["stops"] == 0 and state["reviews"] == 1
+        assert state["review_audit"][-1]["trigger"] == "manual"
+        assert state["advice"]["text"] == "Test the global method."
+        assert len(reviewer.requests) == 1
+    finally:
+        reviewer.close()
 
 
 def test_reviewer_history_reports_latest_two_reviews_and_verified_delta(isolated_home, tmp_path):
@@ -1850,7 +1935,7 @@ def test_terminal_goal_spec_end_to_end_baseline_rounds_target_and_invalid_spec(i
         "print(json.dumps({'score': float(Path(os.environ['GOAL_ARTIFACT']).read_text())}))\n"
     ))
     spec = _merge(_base_spec(evaluator), {"objective": "reach five", "success": {"target": 5.0}})
-    _write_spec(project, spec)
+    _write_auto_spec(project, spec)
 
     def reply(value: str, text: str):
         def respond(body):
@@ -1864,9 +1949,9 @@ def test_terminal_goal_spec_end_to_end_baseline_rounds_target_and_invalid_spec(i
         d = session.create(project, interactive=True)
         console = Console(file=io.StringIO(), width=120)
         app = ui.Interactive(d, project, pt_output=DummyOutput(), console=console)
-        assert app.handle("/goal --spec goal-spec.json") is None
+        assert app.handle("/goal --auto reach five") is None
         wait_until(lambda: (goal.status(d) or {}).get("achieved") is True and not app.busy,
-                   what="terminal spec goal achieved")
+                   what="terminal auto goal achieved")
         state = goal.status(d)
         assert state["achieved_by"] == "check" and state["best"]["metric"] == 5.0
         assert state["stops"] == 2 and int(counter.read_text()) == 3
@@ -1883,7 +1968,7 @@ def test_terminal_goal_spec_end_to_end_baseline_rounds_target_and_invalid_spec(i
         before = len(main.requests)
         app.handle("/goal --spec missing.json")
         assert len(main.requests) == before
-        assert "Cannot read goal spec" in console.file.getvalue()
+        assert "no longer supported" in console.file.getvalue()
         assert goal.status(d)["achieved"] is True
     finally:
         main.close()
@@ -1904,16 +1989,16 @@ def test_terminal_goal_pause_resume_off_lifecycle(isolated_home, tmp_path):
         "objective": "iterate", "budget": {"max_rounds": 2},
         "review": {"every": None, "allow_achieved": False, "stall_rounds": None},
     })
-    _write_spec(project, spec)
+    _write_auto_spec(project, spec)
     main = FakeResponses([[say(f"step {i}")] for i in range(10)])
     try:
         session.save_setting("api_base", main.url)
         d = session.create(project, interactive=True)
         app = ui.Interactive(d, project, pt_output=DummyOutput(),
                              console=Console(file=io.StringIO(), width=120))
-        assert app.handle("/goal --spec goal-spec.json") is None
+        assert app.handle("/goal --auto iterate") is None
         wait_until(lambda: (goal.status(d) or {}).get("stopped_reason") == "max_rounds" and not app.busy,
-                   what="terminal spec goal stops at max rounds")
+                   what="terminal auto goal stops at max rounds")
         state = goal.status(d)
         assert state["stops"] == 2 and state["active"] is False
 
@@ -1949,9 +2034,9 @@ def test_web_goal_spec_end_to_end_target_pause_resume_off(isolated_home, tmp_pat
         "c.write_text(str(n + 1))\n"
         "print(json.dumps({'score': float(Path(os.environ['GOAL_ARTIFACT']).read_text())}))\n"
     ))
-    _write_spec(project, _merge(_base_spec(evaluator), {
+    _write_auto_spec(project, _merge(_base_spec(evaluator), {
         "objective": "reach five", "success": {"target": 5.0},
-    }), "target-spec.json")
+    }))
     _write_spec(project, _merge(_base_spec(evaluator), {
         "objective": "keep iterating", "success": {"target": 99.0},
         "budget": {"max_rounds": 100},
@@ -1972,7 +2057,7 @@ def test_web_goal_spec_end_to_end_target_pause_resume_off(isolated_home, tmp_pat
         session.save_setting("api_base", main.url)
         sid = client.request("/api/sessions", {})[1]["id"]
         at = f"/api/sessions/{sid}"
-        status, result = client.request(at + "/goal", {"text": "--spec target-spec.json"})
+        status, result = client.request(at + "/goal", {"text": "--auto reach five"})
         assert status == 200 and result["result"] == "started"
         wait_until(lambda: (client.request(at)[1]["state"]["goal"] or {}).get("achieved") is True,
                    what="web spec goal achieved")
@@ -1989,13 +2074,18 @@ def test_web_goal_spec_end_to_end_target_pause_resume_off(isolated_home, tmp_pat
         # Invalid specs fail cleanly before any model call.
         before = len(main.requests)
         status, error = client.request(at + "/goal", {"text": "--spec missing.json"})
-        assert status == 409 and "Cannot read goal spec" in error["error"]
+        assert status == 409 and "no longer supported" in error["error"]
         assert len(main.requests) == before
 
         # A second session exercises pause, resume via steer, and off.
         sid2 = client.request("/api/sessions", {})[1]["id"]
         at2 = f"/api/sessions/{sid2}"
-        status, result = client.request(at2 + "/goal", {"text": "--spec loop-spec.json"})
+        _write_auto_spec(project, _merge(_base_spec(evaluator), {
+            "objective": "keep iterating", "success": {"target": 99.0},
+            "budget": {"max_rounds": 100},
+            "review": {"every": None, "allow_achieved": False, "stall_rounds": None},
+        }))
+        status, result = client.request(at2 + "/goal", {"text": "--auto keep iterating"})
         assert status == 200 and result["result"] == "started"
         wait_until(lambda: (client.request(at2)[1]["state"]["goal"] or {}).get("rounds", 0) >= 1,
                    what="second spec goal runs a round")
@@ -2032,7 +2122,7 @@ def test_interrupt_or_send_failure_pauses_spec_goal_instead_of_clearing(isolated
         (project / "artifact.txt").write_text("1.0", encoding="utf-8")
         evaluator = _metric_evaluator(project)
         spec = _merge(_base_spec(evaluator), {"budget": {"max_rounds": 5}})
-        _write_spec(project, spec)
+        _write_auto_spec(project, spec)
         session.save_setting("api_base", "http://127.0.0.1:9/v1")
         d = session.create(project, interactive=True)
         app = ui.Interactive(d, project, pt_output=DummyOutput(),
@@ -2044,7 +2134,7 @@ def test_interrupt_or_send_failure_pauses_spec_goal_instead_of_clearing(isolated
             return False
 
         app.send = fail_send
-        assert app.handle("/goal --spec goal-spec.json") is None
+        assert app.handle("/goal --auto raise the score") is None
         wait_until(lambda: (goal.status(d) or {}).get("paused_reason") == reason and not app.busy,
                    what=f"goal paused with reason {reason}")
         state = goal.status(d)
@@ -2459,7 +2549,7 @@ def test_spec_reviews_and_steers_every_round_by_default(isolated_home, tmp_path)
         session_dir = tmp_path / "session"
         state = goal.start_spec(session_dir, spec_path, cwd=project)
         assert state["spec"]["review"]["every"] == 2
-        assert len(goal.REVIEW_V2_PROMPT) < 1200
+        assert len(goal.REVIEW_V2_PROMPT) < 1400
         assert "steer" in goal.REVIEW_V2_PROMPT.lower()
 
         first = goal.advance(session_dir)

@@ -94,7 +94,7 @@ sharing.
 | `/theme auto` | follow terminal appearance where supported; run again to recheck the background |
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
-| `/goal` | set a persistent goal (`TEXT`, `--spec PATH` or `--auto TEXT`; `/goal pause\|resume\|done\|final\|off`) |
+| `/goal` | set a persistent goal (`TEXT` or `--auto TEXT`; `/goal review`, `/goal pause\|resume\|done\|final\|off`) |
 | `/context` | open the model's editable transcript in `$EDITOR` |
 | `/compact` | summarize older context into a checkpoint to free tokens (between turns) |
 | `/skills` | the skills this folder's sessions are told about |
@@ -146,10 +146,9 @@ periodically even while the model keeps issuing tool calls. These are soft thres
 batch; a running background command defers the boundary, and paused goals, setup, runner mode and ordinary sessions
 are unaffected. Set either key to `0` to disable it.
 
-**Spec-driven goal loops.** `/goal --spec PATH` starts a round-based loop from a JSON spec (version 2); it does not
-need a configured goal reviewer because an out-of-band evaluator decides every round. The spec contains the
-objective, an optional brief file, the evaluator contract, budgets, review settings, directions and an optional
-final gate:
+**Contract-driven goal loops.** `/goal --auto TEXT` starts a round-based loop immediately; the main model creates or
+updates `goal/spec.json` (version 2) and its evaluator as it works. The spec contains the objective, an optional
+brief file, the evaluator contract, budgets, review settings, directions and an optional final gate:
 
 ```json
 {
@@ -252,12 +251,11 @@ the default `goal/`) and no `//`.
 Freehand core validates this block only; branch creation and commits are implemented by the built-in
 `freehand goal runner` orchestrator (see [goal-runner.md](goal-runner.md)).
 
-**Automatic goal setup.** `/goal --auto TEXT` takes only the goal description. The main model researches the
-task and the project, then writes or updates a short brief, the evaluator and the spec under `goal/`, then
-stops. A different task text does not reuse the frozen contract; the setup prompt tells the model when the
-existing goal files belong to a different goal. Freehand core validates the spec and runs
-the evaluator on the current project/artifact; once it returns a valid finite metric, core freezes the contract
-and starts the goal. The project layout is:
+**Automatic goal loops.** `/goal --auto TEXT` takes only the goal description and starts working immediately,
+without a separate setup phase. The main model creates or updates `goal/brief.md`, `goal/spec.json`, the
+evaluator and validator as part of its work. When a valid spec exists, Freehand core validates it, records the
+baseline, and starts the durable ledger; the model can keep updating the target, direction, brief or evaluator.
+The project layout is:
 
 - `goal/spec.json`: the version 2 spec.
 - `goal/brief.md`: the user goal, artifact, metric and rules.
@@ -269,25 +267,21 @@ and starts the goal. The project layout is:
 The model instructions include the mandatory rule `Do not talk to other competitors.` and require a
 deterministic out-of-band evaluator that prints a JSON object containing the metric key, validates the artifact or
 output, does not trust candidate-reported scores, and returns a valid finite baseline metric on the current
-project/artifact (creating a baseline artifact if needed). The spec's `success.frozen_files` must list at least one
-evaluator, validator or data file; core does not hardcode evaluator paths. Setup asks for bounded autonomy
-(`until_achieved: false`, `needs_human_pauses: true`, `ignore_budgets: false`), finite `budget` limits and a
-`review` cadence (`every`, `stall_rounds`), plus `versioning` `{"git": true, "branch_prefix": "goal/", "push": false}`
-and no `runner` block, so the main session runs the goal loop unless the model explicitly includes a runner (which
-then follows the normal runner supervision rules). Setup rounds are capped and pause the goal if the contract is
-still invalid. Frozen files are hashed at start; changing one pauses the goal. Spec continuations send only the
-target, the round's keep-going line, and reviewer advice on reviewer rounds.
+project/artifact. The spec's `success.frozen_files` must list at least one evaluator, validator or data file; core
+does not hardcode evaluator paths. The initial prompt asks for bounded autonomy (`until_achieved: false`,
+`needs_human_pauses: true`, `ignore_budgets: false`), finite `budget` limits and a `review` cadence (`every`,
+`stall_rounds`), plus `versioning` `{"git": true, "branch_prefix": "goal/", "push": false}`. Contract changes
+are recorded in the state and ledger; the model may update the evaluator or target as evidence changes. Spec
+continuations send only the target, the round's keep-going line, and reviewer advice on reviewer rounds.
 
-A later `/goal --auto TEXT` with the same normalized goal text reuses the frozen contract unchanged without a
-setup turn when `goal/frozen.json` parses, its `goal_hash` matches, `goal/spec.json` still validates, its
-`spec_hash` matches, every frozen file exists with the recorded SHA-256, and the baseline evaluation still returns
-a valid finite metric. If the goal text changed, the frozen files changed, or the evaluator or baseline no longer
-works, core returns to setup so the model can inspect the existing contract: it keeps the evaluator file unchanged
-when it still measures the current target and only updates `goal/brief.md` and the spec objective or target when
-the goal changed, and rewrites the evaluator when it is missing, broken or cannot measure the current target.
-Freezing after the next validation updates `goal/frozen.json` with the new goal hash, spec hash, file hashes and
-baseline. While setup is pending, `goal status`/`goal resume` and the interfaces report the setup round and
-resend the setup instructions on resume.
+A later `/goal --auto TEXT` reuses an existing valid `goal/spec.json` immediately, or records `contract_pending`
+rounds without blocking the main model until one exists. `goal/frozen.json` records the current goal hash, spec
+hash, frozen file hashes and baseline so later runs can inspect or reuse the contract. Reviewer evidence can be
+configured with `review.evidence` entries (`path`, optional `section` and `tail_chars`); the excerpts are bounded,
+provenance-tagged and labelled untrusted. Reviewer JSON may include an optional `research` object with
+`bottleneck`, `direction`, `next_experiment`, `stop_doing`, `confidence`, `evidence_ids`, `recommend_replan` and
+`search_limited`; these are advisory steering only. `/goal review` asks for one manual review without advancing a
+round or rerunning the evaluator.
 
 **External runner supervision.** A spec may include a `runner` block so an external, detached process drives the
 rounds instead of the model:

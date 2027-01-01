@@ -53,8 +53,9 @@ def _base_spec(evaluate: str) -> dict:
     }
 
 
-def _write_spec(project: Path, spec: dict) -> Path:
-    path = project / "goal-spec.json"
+def _write_spec(project: Path, spec: dict, name: str = "goal-spec.json") -> Path:
+    path = project / name
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(spec), encoding="utf-8")
     return path
 
@@ -197,11 +198,11 @@ def test_max_turns_still_stops_before_a_coincident_boundary(tmp_path):
         srv.close()
 
 
-def test_goal_round_boundary_active_excludes_setup_paused_and_runner(isolated_home, tmp_path):
+def test_goal_round_boundary_active_excludes_paused_and_runner(isolated_home, tmp_path):
     d = tmp_path / "session"
     assert goal.round_boundary_active(d) is False
-    goal.write(d, {"active": True, "version": 2, "mode": "setup", "text": "x"})
-    assert goal.round_boundary_active(d) is False
+    goal.write(d, {"active": True, "version": 2, "mode": "auto", "text": "x"})
+    assert goal.round_boundary_active(d) is True
     goal.write(d, {"active": False, "version": 2, "text": "x"})
     assert goal.round_boundary_active(d) is False
     goal.write(d, {"active": True, "version": 2, "mode": "runner", "text": "x"})
@@ -257,7 +258,8 @@ def test_terminal_spec_goal_forces_rounds_while_tool_calls_continue(isolated_hom
     spec["objective"] = "raise the score to two"
     spec["success"]["target"] = 2.0
     spec["review"] = {"every": None, "allow_achieved": False, "stall_rounds": None}
-    _write_spec(project, spec)
+    (project / "goal").mkdir(parents=True, exist_ok=True)
+    _write_spec(project, spec, "goal/spec.json")
 
     main = FakeResponses([
         [call("bash", 1, command="true")],
@@ -270,7 +272,7 @@ def test_terminal_spec_goal_forces_rounds_while_tool_calls_continue(isolated_hom
         session.save_setting("goal_round_tool_calls", 2)
         d = session.create(project, interactive=True)
         app = _interactive(d, project)
-        assert app.handle("/goal --spec goal-spec.json") is None
+        assert app.handle("/goal --auto raise the score to two") is None
         wait_until(lambda: (goal.status(d) or {}).get("achieved") is True and not app.busy,
                    what="goal achieved through forced round boundaries")
         state = goal.status(d)

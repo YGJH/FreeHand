@@ -118,7 +118,10 @@ def test_terminal_spec_goal_stuck_loop_steers_and_stops_at_max_rounds(isolated_h
     spec["review"] = {"every": None, "allow_achieved": False, "stall_rounds": 2}
     spec["directions"] = ["Fuse the reduction kernels", "Profile and tune the pollers"]
     spec["autonomy"] = {"until_achieved": True, "ignore_budgets": False}
+    (project / "goal").mkdir(parents=True, exist_ok=True)
     _write_spec(project, spec)
+    spec_path = project / "goal-spec.json"
+    (project / "goal" / "spec.json").write_text(spec_path.read_text(encoding="utf-8"), encoding="utf-8")
 
     reply_text = "Score 123,519; sweep, pollers, and all five CPU kernels active."
     main = FakeResponses([[say(reply_text)], [say(reply_text)], [say(reply_text)]])
@@ -131,7 +134,7 @@ def test_terminal_spec_goal_stuck_loop_steers_and_stops_at_max_rounds(isolated_h
                                                "model": "reviewer-model", "auth": "none"})
         d = session.create(project, interactive=True)
         app = _interactive(d, project)
-        assert app.handle("/goal --spec goal-spec.json") is None
+        assert app.handle("/goal --auto Improve the kernel benchmark score") is None
         wait_until(lambda: (goal.status(d) or {}).get("stopped_reason") == "max_rounds" and not app.busy,
                    what="spec goal stopped at max rounds")
         state = goal.status(d)
