@@ -779,7 +779,8 @@ def _goal_session(wanted: str | None) -> tuple[Path | None, str | None, str]:
     return None, "No session in this directory.", "session_not_found"
 
 
-def _run_runner_supervisor(d: Path, as_json: bool, *, resumed: bool = False) -> int:
+def _run_runner_supervisor(d: Path, as_json: bool, *, resumed: bool = False,
+                           grant: str | None = None) -> int:
     """Supervise an external runner for a headless runner-mode goal without making model calls."""
     from freehand import __version__, goal, session, ui
     last_key: list[Any] = [None]
@@ -820,7 +821,7 @@ def _run_runner_supervisor(d: Path, as_json: bool, *, resumed: bool = False) -> 
                           "version": __version__, "resumed": resumed}, ensure_ascii=False), flush=True)
     try:
         decision = goal.supervise_runner(d, cost_usd=_goal_cost(d), on_tick=emit_goal,
-                                         on_review=on_review)
+                                         on_review=on_review, grant=grant)
     except KeyboardInterrupt:
         state = goal.status(d)
         if state and state.get("active") and state.get("mode") == "runner":
@@ -850,6 +851,89 @@ def _run_runner_supervisor(d: Path, as_json: bool, *, resumed: bool = False) -> 
     elif summary:
         print(summary, file=sys.stdout if rc == 0 else sys.stderr)
     return rc
+
+
+def _goal_research_finding(item: dict[str, Any]) -> dict[str, Any]:
+    return {"id": item.get("id"), "source": item.get("source"), "revision": item.get("revision"),
+            "summary": item.get("summary"),
+            "evidence": (item.get("evidence") or {}).get("path"),
+            "candidate": (item.get("candidate") or {}).get("path")}
+
+
+def _cmd_goal_research(d: Path, args: argparse.Namespace, as_json: bool) -> int:
+    from freehand import goal, goal_research, session
+
+    state = goal.status(d)
+    if not state or not state.get("text"):
+        return startup_error("No goal is set.", "no_goal", as_json)
+    if state.get("version") != 2:
+        return startup_error("Research inbox is available for v2 spec goals only.",
+                             "invalid_goal_spec", as_json)
+    spec = state.get("spec") if isinstance(state.get("spec"), dict) else {}
+    config = spec.get("research") if isinstance(spec.get("research"), dict) else None
+    cwd = Path(str(state.get("cwd") or session.info(d).get("cwd") or "."))
+    grant = getattr(args, "allow_research_command", None)
+    question = " ".join(getattr(args, "question", []) or []).strip()
+    if getattr(args, "ingest", False):
+        if not config:
+            return startup_error("This goal has no research configuration.",
+                                 "invalid_goal_spec", as_json)
+        ingested = goal_research.ingest_inbox(d, cwd, config)
+        payload = {"accepted": ingested.get("accepted", 0),
+                   "duplicates": ingested.get("duplicates", 0),
+                   "rejected": ingested.get("rejected", 0),
+                   "errors": ingested.get("errors") or [],
+                   "research": goal_research.summary(d, state, config=config, grant=grant, cwd=cwd)}
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+        else:
+            print(f"research inbox: accepted {payload['accepted']}, duplicates {payload['duplicates']}, "
+                  f"rejected {payload['rejected']}")
+            for error in payload["errors"]:
+                print(str(error), file=sys.stderr)
+        return 0
+    if question:
+        if not config or not config.get("command"):
+            return startup_error("No research command is configured for this goal.",
+                                 "invalid_goal_spec", as_json)
+        result = goal_research.run_command(d, state, cwd, config, grant=grant, trigger="manual",
+                                           question=question)
+        payload = {"ok": bool(result.get("ok")), "error": result.get("error"),
+                   "accepted": result.get("accepted", 0), "duplicates": result.get("duplicates", 0),
+                   "rejected": result.get("rejected", 0),
+                   "findings": [_goal_research_finding(item) for item in result.get("items") or []],
+                   "research": goal_research.summary(d, state, config=config, grant=grant, cwd=cwd)}
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+        else:
+            if not payload["ok"]:
+                print(str(payload["error"] or "Research command failed."), file=sys.stderr)
+            print(f"research command: accepted {payload['accepted']}, duplicates {payload['duplicates']}, "
+                  f"rejected {payload['rejected']}")
+            for item in payload["findings"]:
+                print(f"[{item['id']}] {item['source']}: {item['summary']}")
+        return 0 if payload["ok"] else 1
+    info = goal_research.summary(d, state, config=config, grant=grant, cwd=cwd)
+    if as_json:
+        print(json.dumps({"research": info}, ensure_ascii=False), flush=True)
+        return 0
+    print(f"Research inbox: generation {info['generation']} · accepted {info['accepted']} · "
+          f"duplicates {info['duplicates']} · rejected {info['rejected']}")
+    pending = info.get("pending") or {}
+    print(f"Pending: main {pending.get('main', 0)} · reviewer {pending.get('reviewer', 0)} · "
+          f"runner {pending.get('runner', 0)}")
+    inbox = info.get("inbox") or {}
+    print(f"Inbox: {inbox.get('path') or '(not configured)'} offset {inbox.get('offset', 0)}")
+    command = info.get("command") or {}
+    if command.get("configured"):
+        print(f"Command: authorized={'yes' if command.get('allowed') else 'no'} "
+              f"digest={command.get('digest')} status={command.get('last_status') or 'not run'} "
+              f"next due round={command.get('next_due_round')}")
+        if command.get("last_error"):
+            print(f"Command error: {command['last_error']}")
+    else:
+        print("Command: (not configured)")
+    return 0
 
 
 def cmd_goal(args: argparse.Namespace) -> int:
@@ -886,6 +970,7 @@ def cmd_goal(args: argparse.Namespace) -> int:
         return 0 if result.get("valid") else 1
     if action == "run":
         cwd = Path(getattr(args, "cwd", ".") or ".").resolve()
+        grant = getattr(args, "allow_research_command", None)
         auto_text = getattr(args, "auto", None)
         spec = None
         if not cwd.is_dir():
@@ -916,17 +1001,17 @@ def cmd_goal(args: argparse.Namespace) -> int:
             shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
             return startup_error(str(exc), "invalid_goal_spec", as_json)
         if state.get("mode") == "runner":
-            return _run_runner_supervisor(d, as_json, resumed=False)
+            return _run_runner_supervisor(d, as_json, resumed=False, grant=grant)
         first_body = goal.initial_message(str(state.get("text") or ""), state)
         first = session.context_block(cwd, project=trusted) + first_body + "\n"
         (d / "task.md").write_text(first, encoding="utf-8")
         console = Console(stderr=True, highlight=False)
         json_out = sys.stdout if as_json else None
         rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=first,
-                                      overrides=overrides, goal_mode=True)
+                                      overrides=overrides, goal_mode=True, research_grant=grant)
         state = goal.status(d)
         if state and state.get("mode") == "runner" and state.get("active"):
-            return _run_runner_supervisor(d, as_json, resumed=True)
+            return _run_runner_supervisor(d, as_json, resumed=True, grant=grant)
         if summary and not as_json:
             print(summary, file=sys.stdout if rc == 0 else sys.stderr)
         return rc
@@ -936,6 +1021,8 @@ def cmd_goal(args: argparse.Namespace) -> int:
     d, problem, code = _goal_session(wanted)
     if d is None:
         return startup_error(problem or "No session found.", code, as_json)
+    if action == "research":
+        return _cmd_goal_research(d, args, as_json)
     if action == "ask":
         question = " ".join(getattr(args, "question", []) or []).strip()
         if not question:
@@ -974,6 +1061,7 @@ def cmd_goal(args: argparse.Namespace) -> int:
                 print(f"Wrote {path}", file=sys.stderr)
         return 0
     if action == "resume":
+        grant = getattr(args, "allow_research_command", None)
         state = goal.status(d)
         if not state or not state.get("text"):
             return startup_error("No goal is set.", "no_goal", as_json)
@@ -992,13 +1080,14 @@ def cmd_goal(args: argparse.Namespace) -> int:
                 if resumed is None:
                     return startup_error("No goal is set.", "no_goal", as_json)
                 state = resumed
-            return _run_runner_supervisor(d, as_json, resumed=True)
+            return _run_runner_supervisor(d, as_json, resumed=True, grant=grant)
         if not state.get("active"):
             resumed = goal.resume(d)
             if resumed is None:
                 return startup_error("No goal is set.", "no_goal", as_json)
             state = resumed
         message = goal.continuation(state)
+        goal.ack_continuation(d, message)
         overrides = _goal_overrides(args)
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
         if bound:
@@ -1008,10 +1097,10 @@ def cmd_goal(args: argparse.Namespace) -> int:
         json_out = sys.stdout if as_json else None
         rc, summary = ui.run_headless(d, console=console, json_out=json_out, message=message,
                                       overrides={k: v for k, v in overrides.items() if k not in bound},
-                                      goal_mode=True)
+                                      goal_mode=True, research_grant=grant)
         state = goal.status(d)
         if state and state.get("mode") == "runner" and state.get("active"):
-            return _run_runner_supervisor(d, as_json, resumed=True)
+            return _run_runner_supervisor(d, as_json, resumed=True, grant=grant)
         if summary and not as_json:
             print(summary, file=sys.stdout if rc == 0 else sys.stderr)
         return rc
@@ -1920,8 +2009,12 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("goal", help="run, resume, inspect and control the spec-driven /goal loop headlessly")
     g = p.add_subparsers(dest="goal_action", required=True)
 
-    def goal_leaf(name: str, help_text: str, *, spec: bool = False) -> argparse.ArgumentParser:
+    def goal_leaf(name: str, help_text: str, *, spec: bool = False,
+                  grant: bool = False) -> argparse.ArgumentParser:
         sp = g.add_parser(name, help=help_text)
+        if grant:
+            sp.add_argument("--allow-research-command", metavar="SHA256", default=None,
+                            help="authorize the project research command by its printed digest")
         sp.add_argument("session", nargs="?", metavar="SESSION", help="session ID (unique prefix; default: latest "
                         "session in this directory)")
         if spec:
@@ -1955,8 +2048,9 @@ def main(argv: list[str] | None = None) -> int:
     sc.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print JSON on stdout")
     sc.set_defaults(func=cmd_goal)
 
-    goal_leaf("run", "start a new headless session on a goal spec and run the loop", spec=True)
-    goal_leaf("resume", "resume the goal of a session and keep running its loop")
+    goal_leaf("run", "start a new headless session on a goal spec and run the loop", spec=True,
+              grant=True)
+    goal_leaf("resume", "resume the goal of a session and keep running its loop", grant=True)
     goal_leaf("status", "show the goal of a session")
     goal_leaf("pause", "pause the goal of a session")
     goal_leaf("done", "mark the goal of a session done")
@@ -1970,6 +2064,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--session", metavar="SESSION", default=None, help="session ID (default: FREEHAND_SESSION or latest)")
     ap.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print JSON on stdout")
     ap.set_defaults(func=cmd_goal)
+    rp2 = g.add_parser("research", help="inspect, ingest or run the goal research inbox")
+    rp2.add_argument("question", nargs="*", metavar="QUESTION", help="explicit producer question")
+    rp2.add_argument("--session", metavar="SESSION", default=None,
+                     help="session ID (default: FREEHAND_SESSION or latest)")
+    rp2.add_argument("--status", action="store_true",
+                     help="read-only research summary (default with no question)")
+    rp2.add_argument("--ingest", action="store_true", help="consume the configured inbox only")
+    rp2.add_argument("--allow-research-command", metavar="SHA256", default=None,
+                     help="authorize the project research command by its printed digest")
+    rp2.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print JSON on stdout")
+    rp2.set_defaults(func=cmd_goal)
     rn = g.add_parser("runner", help="run the built-in parallel /goal worker orchestrator in the foreground")
     from freehand import goal_runner as goal_runner_cli
     goal_runner_cli.add_run_arguments(rn)

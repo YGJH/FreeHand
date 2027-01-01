@@ -1682,9 +1682,22 @@ class GoalRunner:
         cfg = self.cfg
         with self.cond:
             entries = list(self.ctx.ledger_entries[-4:])
-            advice_raw = self._read_control_file().get("advice")
+            control = self._read_control_file()
+            advice_raw = control.get("advice")
+            research_raw = control.get("research")
+            seen_generation = int(self.ctx.status.get("research_generation_seen") or 0)
         advice = [sanitize_inline(item, 300) for item in advice_raw if isinstance(item, str) and item.strip()] \
             if isinstance(advice_raw, list) else []
+        research_lines = ""
+        research_generation = 0
+        if isinstance(research_raw, dict) and int(research_raw.get("generation") or 0) > seen_generation:
+            raw_lines = research_raw.get("lines") or []
+            cleaned = [sanitize_inline(str(line), 400) for line in raw_lines
+                       if isinstance(line, str) and line.strip()]
+            if cleaned:
+                research_lines = "\n".join("- " + line for line in cleaned[:8])
+                research_generation = int(research_raw.get("generation") or 0)
+        info["research_generation"] = research_generation
         direction_word = "maximize" if cfg.direction == "max" else "minimize"
         target_line = ""
         if cfg.target is not None:
@@ -1720,7 +1733,8 @@ class GoalRunner:
             min_delta=f"{cfg.min_delta:g}", target_line=target_line, best_line=best_line,
             parent_line=parent_line, direction=sanitize_inline(info["direction"], 1000),
             brief_block=brief_block, ledger_lines=ledger_lines, advice_lines=advice_lines,
-            rule_lines=rule_lines, artifact_or_workspace=cfg.artifact or "the workspace",
+            research_lines=research_lines, rule_lines=rule_lines,
+            artifact_or_workspace=cfg.artifact or "the workspace",
         )
         return rendered + "\n"
 
@@ -1787,6 +1801,10 @@ class GoalRunner:
             self._copy_attempt_work(info)
         text = self._brief_text(info)
         info["brief"].write_text(text, encoding="utf-8")
+        if info.get("research_generation"):
+            with self.cond:
+                self.ctx.status["research_generation_seen"] = int(info["research_generation"])
+                self._write_status_locked()
 
     # ---- delegate and score ------------------------------------------------------------------------------
 

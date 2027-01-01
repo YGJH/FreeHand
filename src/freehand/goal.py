@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import session
+from freehand import goal_research, session
 from freehand.promptfiles import read_prompt, render_prompt
 from freehand.runtime import providers
 from freehand.runtime.agent import Agent
@@ -92,8 +92,23 @@ class GoalError(ValueError):
 def parse_command(text: str) -> dict[str, Any]:
     """One parser for terminal and web: lifecycle words, `--auto TEXT`, `review`, or legacy goal text."""
     stripped = (text or "").strip()
+    grant: str | None = None
+    if stripped.startswith("--allow-research-command"):
+        rest = stripped[len("--allow-research-command"):]
+        if not rest or rest[0].isspace():
+            parts = rest.strip().split(None, 1)
+            if not parts:
+                raise GoalError("Usage: /goal --allow-research-command DIGEST [COMMAND]")
+            grant = parts[0]
+            stripped = parts[1].strip() if len(parts) > 1 else ""
+
+    def with_grant(result: dict[str, Any]) -> dict[str, Any]:
+        if grant:
+            result["research_grant"] = grant
+        return result
+
     if not stripped:
-        return {"action": "show"}
+        return with_grant({"action": "show"})
     replace = False
     if stripped.startswith("--replace"):
         rest = stripped[len("--replace"):]
@@ -104,7 +119,7 @@ def parse_command(text: str) -> dict[str, Any]:
                 raise GoalError("Usage: /goal --replace TEXT")
     if stripped.lower() in COMMAND_WORDS:
         result = {"action": COMMAND_WORDS[stripped.lower()]}
-        return {**result, "replace": True} if replace else result
+        return with_grant({**result, "replace": True} if replace else result)
     if stripped.startswith("--auto"):
         rest = stripped[len("--auto"):]
         if not rest or rest[0].isspace():
@@ -112,14 +127,14 @@ def parse_command(text: str) -> dict[str, Any]:
             if not text:
                 raise GoalError("Usage: /goal --auto TEXT")
             result = {"action": "auto", "text": text}
-            return {**result, "replace": True} if replace else result
+            return with_grant({**result, "replace": True} if replace else result)
         raise GoalError("Usage: /goal --auto TEXT")
     if stripped == "review" and not replace:
-        return {"action": "review"}
+        return with_grant({"action": "review"})
     if stripped.startswith("--spec"):
         raise GoalError("/goal --spec is no longer supported; use /goal --auto TEXT.")
     result = {"action": "text", "text": stripped}
-    return {**result, "replace": True} if replace else result
+    return with_grant({**result, "replace": True} if replace else result)
 
 
 def state_path(session_dir: Path) -> Path:
@@ -604,9 +619,17 @@ def load_spec(path: str | Path, cwd: Path) -> dict[str, Any]:
                                    "versioning.branch_prefix")
     versioning = {"git": git, "branch_prefix": branch_prefix, "push": push}
 
-    return {"version": 2, "objective": objective, "brief": brief, "success": success,
+    research_raw = raw.get("research")
+    try:
+        research = goal_research.normalize_config(research_raw, cwd)
+    except goal_research.ResearchError as exc:
+        raise GoalError(str(exc)) from None
+    spec = {"version": 2, "objective": objective, "brief": brief, "success": success,
             "budget": budget, "review": review, "directions": directions, "rules": rules,
             "final": final, "runner": runner, "autonomy": autonomy, "versioning": versioning}
+    if research is not None:
+        spec["research"] = research
+    return spec
 
 
 def _sha256_file(path: Path) -> str:
@@ -1963,13 +1986,16 @@ def _review_extra_trigger(state: dict[str, Any], cost_usd: float | None) -> bool
     return False
 
 
-def _review_evidence_key(state: dict[str, Any]) -> str:
+def _review_evidence_key(state: dict[str, Any], session_dir: Path | None = None) -> str:
     last = state.get("last_eval") or {}
-    payload = "|".join(str(x) for x in (
+    parts: list[Any] = [
         state.get("spec_hash"), int(state.get("stops") or 0), last.get("fingerprint"),
         last.get("metric"), last.get("decision"), state.get("no_progress_rounds"),
         state.get("contract_updated_by_reviewer"), state.get("last_contract_restore"),
-    ))
+    ]
+    if (state.get("spec") or {}).get("research") and session_dir is not None:
+        parts.append(goal_research.generation(session_dir))
+    payload = "|".join(str(x) for x in parts)
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -2142,11 +2168,13 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
 
 def sync_runner(session_dir: Path, settings: dict[str, Any] | None = None,
                 cost_usd: float | None = None,
-                on_review: Callable[[], None] | None = None) -> dict[str, Any]:
+                on_review: Callable[[], None] | None = None,
+                *, grant: str | None = None, poll_research: bool = False) -> dict[str, Any]:
     """Apply a runner's status file to the goal state and enforce heartbeat and budget rules."""
     state = read(session_dir)
     if not state or not state.get("active") or state.get("mode") != "runner":
         return {"action": "none"}
+    previous_stops = int(state.get("stops") or 0)
     runner = state.setdefault("runner", {})
     status_path = _runner_file(state, "status_file")
     now = time.time()
@@ -2290,6 +2318,21 @@ def sync_runner(session_dir: Path, settings: dict[str, Any] | None = None,
                                   control=control)
         if kind == "warn":
             detail = (detail + "\n" + budget_message).strip() if detail else budget_message
+    control = _read_control(state)
+    packet = control.get("research") if isinstance(control.get("research"), dict) else None
+    seen_raw = status.get("research_generation_seen") if status else None
+    if packet and isinstance(seen_raw, int) and not isinstance(seen_raw, bool):
+        if seen_raw >= int(packet.get("generation") or 0) and packet.get("ids"):
+            goal_research.ack_runner(session_dir, [str(x) for x in packet.get("ids") or []])
+            runner["research_generation_seen"] = seen_raw
+            _write_control(session_dir, state, research=None)
+    if (poll_research and status and status_value in ("", "running")
+            and int(state.get("stops") or 0) > previous_stops):
+        _poll_research(session_dir, state, _runner_cwd(state), int(state.get("stops") or 0),
+                       grant=grant, notice=False)
+        fresh = goal_research.runner_packet(session_dir)
+        if fresh:
+            _write_control(session_dir, state, research=fresh)
     if status and status_value in ("", "running") and _runner_review_trigger(state, settings):
         # Persist progress before the reviewer call so callbacks and a slow review see the current round.
         write(session_dir, state)
@@ -2304,7 +2347,8 @@ def sync_runner(session_dir: Path, settings: dict[str, Any] | None = None,
 def supervise_runner(session_dir: Path, *, settings: dict[str, Any] | None = None,
                      cost_usd: float | None = None,
                      on_tick: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
-                     on_review: Callable[[], None] | None = None) -> dict[str, Any]:
+                     on_review: Callable[[], None] | None = None,
+                     grant: str | None = None) -> dict[str, Any]:
     """Poll and sync an external runner until it reaches a terminal state or the user interrupts."""
     while True:
         try:
@@ -2320,7 +2364,7 @@ def supervise_runner(session_dir: Path, *, settings: dict[str, Any] | None = Non
                     on_tick(decision, state)
                 return decision
             decision = sync_runner(session_dir, settings=settings, cost_usd=cost_usd,
-                                   on_review=on_review)
+                                   on_review=on_review, grant=grant, poll_research=True)
             state = read(session_dir) or state
             if on_tick is not None:
                 on_tick(decision, state)
@@ -3017,7 +3061,8 @@ def _recent_context(session_dir: Path, max_chars: int = 7000, limit: int = 80) -
 
 
 def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[str, Any],
-                         settings: dict[str, Any] | None = None) -> str:
+                         settings: dict[str, Any] | None = None,
+                         research_packet: str | None = None) -> str:
     cwd = _runner_cwd(state)
     ledger = _runner_ledger_tail(state, status, 4)
     workspace = _workspace_evidence(session_dir, cwd if cwd.is_dir() else None, 2000,
@@ -3044,6 +3089,8 @@ def _runner_review_input(session_dir: Path, state: dict[str, Any], status: dict[
         parts += ["", "<<<UNTRUSTED_DATA project evidence>>>", evidence]
     if recent:
         parts += ["", "<<<UNTRUSTED_DATA recent context>>>", recent]
+    if research_packet:
+        parts += ["", research_packet]
     parts += ["", "<<<UNTRUSTED_DATA runner transcript>>>", "(runner mode has no session conversation)",
               "<<<END_UNTRUSTED_DATA>>>"]
     return "\n".join(parts)
@@ -3117,7 +3164,8 @@ def _evidence_packet(cwd: Path, state: dict[str, Any], max_total: int = 3000,
 
 
 def _review_input(session_dir: Path, state: dict[str, Any],
-                  settings: dict[str, Any] | None = None, question: str | None = None) -> str:
+                  settings: dict[str, Any] | None = None, question: str | None = None,
+                  research_packet: str | None = None) -> str:
     info = session.info(session_dir)
     cwd = Path(str(info.get("cwd") or state.get("cwd") or "."))
     ledger = _ledger_tail(session_dir, 4)
@@ -3142,6 +3190,8 @@ def _review_input(session_dir: Path, state: dict[str, Any],
         evidence = _evidence_packet(cwd, state, avoid=recent)
         if evidence:
             parts += ["", "<<<UNTRUSTED_DATA project evidence>>>", evidence]
+        if research_packet:
+            parts += ["", research_packet]
         parts += ["", "<<<END_UNTRUSTED_DATA>>>"]
         return "\n".join(parts)
     workspace = _workspace_evidence(session_dir, cwd if cwd.is_dir() else None, 2000,
@@ -3166,6 +3216,8 @@ def _review_input(session_dir: Path, state: dict[str, Any],
     if not recent:
         conversation = conversation_text(session_dir, limit=12, max_chars=3000)
         parts += ["", "<<<UNTRUSTED_DATA conversation tail>>>", conversation]
+    if research_packet:
+        parts += ["", research_packet]
     parts += ["", "<<<END_UNTRUSTED_DATA>>>"]
     return "\n".join(parts)
 
@@ -3429,7 +3481,9 @@ def _review_advice_text(outcome: dict[str, Any], *, reason_fallback: bool = Fals
 
 def _review_v2(session_dir: Path, state: dict[str, Any],
                settings: dict[str, Any] | None = None, question: str | None = None) -> dict[str, Any]:
-    input_text = _review_input(session_dir, state, settings, question=question)
+    packet, research_ids = goal_research.reviewer_packet(session_dir)
+    input_text = _review_input(session_dir, state, settings, question=question,
+                               research_packet=packet)
     outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT)
     base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
             "suggestions": [], "file_state": "", "research_state": "", "research": {},
@@ -3441,6 +3495,7 @@ def _review_v2(session_dir: Path, state: dict[str, Any],
     except ValueError as exc:
         base["error"] = f"Goal reviewer returned an invalid response: {exc}."
         return base
+    goal_research.ack_reviewer(session_dir, research_ids)
     return {"ok": True, "verdict": parsed["verdict"], "reason": parsed["reason"],
             "advice": parsed["advice"], "opinion": parsed["opinion"],
             "suggestions": parsed["suggestions"], "file_state": parsed["file_state"],
@@ -3451,7 +3506,9 @@ def _review_v2(session_dir: Path, state: dict[str, Any],
 
 def _review_runner(session_dir: Path, state: dict[str, Any], status: dict[str, Any],
                    settings: dict[str, Any] | None = None) -> dict[str, Any]:
-    input_text = _runner_review_input(session_dir, state, status, settings)
+    packet, research_ids = goal_research.reviewer_packet(session_dir)
+    input_text = _runner_review_input(session_dir, state, status, settings,
+                                      research_packet=packet)
     outcome = _invoke_reviewer(session_dir, input_text, settings=settings, prompt=REVIEW_V2_PROMPT)
     base = {"ok": False, "verdict": None, "reason": "", "advice": "", "opinion": "",
             "suggestions": [], "file_state": "", "research_state": "", "research": {},
@@ -3463,6 +3520,7 @@ def _review_runner(session_dir: Path, state: dict[str, Any], status: dict[str, A
     except ValueError as exc:
         base["error"] = f"Goal reviewer returned an invalid response: {exc}."
         return base
+    goal_research.ack_reviewer(session_dir, research_ids)
     return {"ok": True, "verdict": parsed["verdict"], "reason": parsed["reason"],
             "advice": parsed["advice"], "opinion": parsed["opinion"],
             "suggestions": parsed["suggestions"], "file_state": parsed["file_state"],
@@ -3530,7 +3588,7 @@ def ask_reviewer(session_dir: Path, question: str,
     question = " ".join(str(question or "").split())
     if not question:
         return {"ok": False, "error": "Question must be non-empty."}
-    key = _review_evidence_key(state)
+    key = _review_evidence_key(state, session_dir)
     last_ask = state.get("last_ask") if isinstance(state.get("last_ask"), dict) else {}
     if last_ask.get("question") == question and last_ask.get("key") == key:
         return {"ok": True, "advice": last_ask.get("advice") or "",
@@ -3746,6 +3804,38 @@ def _lifecycle_line(state: dict[str, Any]) -> str:
     return ""
 
 
+def _research_line(state: dict[str, Any] | None) -> str:
+    if not isinstance(state, dict):
+        return ""
+    notice = state.get("research_notice")
+    if not isinstance(notice, dict) or not notice.get("text"):
+        return ""
+    if int(notice.get("round") or 0) != int(state.get("stops") or 0):
+        return ""
+    return str(notice["text"])
+
+
+def ack_continuation(session_dir: Path, message: str) -> None:
+    """Acknowledge the research finding included in a dispatched continuation message."""
+    state = read(session_dir)
+    notice = state.get("research_notice") if isinstance(state, dict) else None
+    if not isinstance(notice, dict):
+        return
+    ids = [str(item) for item in (notice.get("ids") or []) if isinstance(item, str)]
+    text = str(notice.get("text") or "")
+    if ids and text and text in (message or ""):
+        goal_research.ack_main(session_dir, ids)
+        current = read(session_dir)
+        research = current.get("research") if isinstance(current.get("research"), dict) else None
+        if research and isinstance(research.get("pending"), dict):
+            pending = dict(research["pending"])
+            pending["main"] = max(0, int(pending.get("main") or 0) - len(ids))
+            research = dict(research)
+            research["pending"] = pending
+            current["research"] = research
+            write(session_dir, current)
+
+
 def continuation(state: dict[str, Any] | None) -> str:
     if not state or state.get("version") != 2:
         return _legacy_continuation(state)
@@ -3757,9 +3847,10 @@ def continuation(state: dict[str, Any] | None) -> str:
     target_text = f"{metric_key} {direction} {target}" if target is not None else "not set"
     advice_line = _advice_line(state, reminders=False)
     lifecycle_line = _lifecycle_line(state)
+    research_line = _research_line(state)
     rendered = render_prompt(
         "continuation", target_text=target_text, advice_line=advice_line,
-        lifecycle_line=lifecycle_line, keep_going=KEEP_GOING,
+        lifecycle_line=lifecycle_line, research_line=research_line, keep_going=KEEP_GOING,
     )
     return "\n".join(line for line in rendered.splitlines() if line.strip())
 
@@ -3877,6 +3968,8 @@ def present(state: dict[str, Any] | None, *, cost_usd: float | None = None,
         out["no_progress_rounds"] = int(state.get("no_progress_rounds") or 0)
         out["checkpoint_rounds"] = int(state.get("checkpoint_rounds") or 0)
         out["children"] = (state.get("session_tree") or {}).get("children")
+    if isinstance(state.get("research"), dict) or (state.get("spec") or {}).get("research"):
+        out["research"] = state.get("research")
     if state.get("version") == 2 and state.get("mode") == "runner":
         runner = state.get("runner") or {}
         out["mode"] = "runner"
@@ -4014,6 +4107,18 @@ def describe(state: dict[str, Any] | None) -> str:
     if state.get("elapsed_s") is not None:
         parts.append(_duration(float(state["elapsed_s"])))
     lines = [f"Goal: {state['text']}", " · ".join(parts)]
+    research = state.get("research") if isinstance(state.get("research"), dict) else None
+    if research:
+        pending = research.get("pending") if isinstance(research.get("pending"), dict) else {}
+        research_parts = [f"accepted {research.get('accepted', 0)}",
+                          f"pending main {pending.get('main', 0)} reviewer {pending.get('reviewer', 0)}"]
+        command = research.get("command") if isinstance(research.get("command"), dict) else {}
+        if command.get("configured"):
+            state_text = command.get("last_status") or "not run"
+            if command.get("last_error"):
+                state_text += f": {command.get('last_error')}"
+            research_parts.append(f"command {state_text}")
+        lines.append("Research: " + " · ".join(str(item) for item in research_parts))
     advice = state.get("advice")
     if isinstance(advice, dict) and advice.get("text"):
         lines.append(f"Advice (round {advice.get('round')}): {_bounded_advice(str(advice['text']), 400)}")
@@ -4545,6 +4650,9 @@ def _contract_files(spec: dict[str, Any], cwd: Path) -> list[str]:
                 continue
             if resolved.is_file() and rel not in files and not rel.startswith("state/"):
                 files.append(rel)
+    for rel in goal_research.command_files(cwd, spec.get("research") or {}):
+        if rel not in files:
+            files.append(rel)
     return files
 
 
@@ -4686,7 +4794,10 @@ def _apply_contract_patch(session_dir: Path, state: dict[str, Any], cwd: Path,
             orig_files[key] = resolved.read_bytes() if resolved.is_file() else None
         return key
 
+    protected = set(goal_research.command_files(cwd, spec_in.get("research") or {}))
     try:
+        if "research" in patch:
+            raise GoalError("Reviewer contract patch may not change research configuration.")
         for key, field in (("objective", None), ("target", "target"), ("direction", "direction"),
                            ("min_delta", "min_delta"), ("timeout_s", "timeout_s"),
                            ("metric_key", "metric_key"), ("evaluate", "evaluate"),
@@ -4713,10 +4824,14 @@ def _apply_contract_patch(session_dir: Path, state: dict[str, Any], cwd: Path,
                 raise GoalError(f"Reviewer contract file must be under goal/ or a frozen file: {key}")
             if key in {rel, AUTO_FROZEN_PATH}:
                 raise GoalError(f"Reviewer contract file may not overwrite {key}; use contract fields instead.")
+            if key.startswith("research/") or key in protected:
+                raise GoalError(f"Reviewer contract file may not overwrite {key}.")
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(str(item["content"]), encoding="utf-8")
         if "brief" in patch:
             brief_rel = str(spec.get("brief") or AUTO_BRIEF_PATH)
+            if brief_rel.startswith("research/") or brief_rel in protected:
+                raise GoalError(f"Reviewer contract may not overwrite {brief_rel}.")
             path = (cwd / brief_rel).resolve()
             remember(path)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -4866,8 +4981,28 @@ def _setup_review(session_dir: Path, state: dict[str, Any],
     _append_history(state, entry)
 
 
+def _poll_research(session_dir: Path, state: dict[str, Any], cwd: Path, round_no: int,
+                   *, grant: str | None = None, notice: bool = True) -> None:
+    config = (state.get("spec") or {}).get("research")
+    if not config:
+        return
+    try:
+        goal_research.poll(session_dir, state, cwd, grant=grant)
+    except OSError:
+        return
+    state["research"] = goal_research.summary(session_dir, state, config=config, grant=grant, cwd=cwd)
+    if not notice:
+        return
+    item = goal_research.prepare_main_notice(session_dir, round_no)
+    if item:
+        state["research_notice"] = item
+    else:
+        state.pop("research_notice", None)
+
+
 def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable[[], None] | None = None,
-                settings: dict[str, Any] | None = None, cost_usd: float | None = None) -> dict[str, Any]:
+                settings: dict[str, Any] | None = None, cost_usd: float | None = None,
+                grant: str | None = None) -> dict[str, Any]:
     cwd = Path(str(state.get("cwd") or "")) if state.get("cwd") else Path(
         str(session.info(session_dir).get("cwd") or Path.cwd()))
     auto = state.get("mode") in ("auto", "setup")
@@ -5101,6 +5236,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
         if kind == "warn":
             detail = message
 
+    _poll_research(session_dir, state, cwd, round_no, grant=grant)
     review_spec = spec.get("review") or {}
     trigger = _review_trigger_reason(state, settings, cost_usd=cost_usd)
     if trigger:
@@ -5133,6 +5269,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
                 return {"action": "none"}
             warning = str(outcome.get("error") or "Goal reviewer is unavailable.")
             message = continuation(state)
+            ack_continuation(session_dir, message)
             return {"action": "continue", "message": message,
                     "detail": (detail + "\n" + warning).strip() if detail else warning}
         verdict_value = str(outcome.get("verdict"))
@@ -5224,6 +5361,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
     message = continuation(state)
     if not save(state):
         return {"action": "none"}
+    ack_continuation(session_dir, message)
     result: dict[str, Any] = {"action": "continue", "message": message}
     if detail:
         result["detail"] = detail
@@ -5238,7 +5376,8 @@ def round_boundary_active(session_dir: Path) -> bool:
 
 
 def advance(session_dir: Path, on_review: Callable[[], None] | None = None,
-            settings: dict[str, Any] | None = None, *, cost_usd: float | None = None) -> dict[str, Any]:
+            settings: dict[str, Any] | None = None, *, cost_usd: float | None = None,
+            grant: str | None = None) -> dict[str, Any]:
     """After a normal stop: evaluate the round, decide, and return what the interface should do next."""
     state = read(session_dir)
     if not state or not state.get("active"):
@@ -5247,7 +5386,8 @@ def advance(session_dir: Path, on_review: Callable[[], None] | None = None,
         return {"action": "none"}
     if state.get("version") != 2:
         return _advance_legacy(session_dir, on_review, settings, cost_usd=cost_usd)
-    return _advance_v2(session_dir, state, on_review=on_review, settings=settings, cost_usd=cost_usd)
+    return _advance_v2(session_dir, state, on_review=on_review, settings=settings, cost_usd=cost_usd,
+                       grant=grant)
 
 
 # ---- offline audit verification and reporting ------------------------------------------------------------------
@@ -5769,6 +5909,10 @@ def verify(session_dir: Path) -> dict[str, Any]:
         if reviews is None or reviews < 0:
             add_issue(f"reviews must be a non-negative integer, got {reviews_raw!r}")
 
+    research_config = spec.get("research") if isinstance(spec.get("research"), dict) else None
+    if research_config:
+        for problem in goal_research.verify(session_dir, research_config):
+            add_issue(problem)
     result_best = ({"attempt": best["attempt"], "round": best["round"], "metric": best["metric"]}
                    if best is not None else None)
     result: dict[str, Any] = {

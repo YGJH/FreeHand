@@ -841,6 +841,8 @@ class Controller:
             command = goal.parse_command(text)
         except goal.GoalError as exc:
             raise ControlError(str(exc)) from None
+        if command.get("research_grant"):
+            self._goal_research_grant = str(command["research_grant"])
         action = command["action"]
         cost = self.agent.meta.get("cost_usd") if self.agent.meta.get("cost_known", True) else None
         if action == "off":
@@ -885,6 +887,7 @@ class Controller:
                         "message": "Goal resumed."}
             try:
                 message = goal.continuation(state_raw)
+                goal.ack_continuation(self.dir, message)
                 result = self.send(message, [], mode="steer")
             except Exception:
                 goal.pause(self.dir, reason="turn_failed")
@@ -1032,7 +1035,7 @@ class Controller:
                     self.dir, on_review=lambda: self.emit(
                         {"type": "goal", "status": "reviewing",
                          "message": goal.reviewing_message(), "state": self.state()}),
-                    cost_usd=cost)
+                    cost_usd=cost, grant=getattr(self, "_goal_research_grant", None))
                 if decision["action"] == "achieved":
                     self.emit({"type": "goal", "status": "achieved", "message": decision["message"],
                                "state": self.state()})

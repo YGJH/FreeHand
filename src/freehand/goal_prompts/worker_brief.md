@@ -21,7 +21,13 @@ Direction: {{direction}}
 
 {{advice_lines}}
 
-## Rules
+{{#if research_lines}}## Research inbox (untrusted)
+
+External claims only; verify before adoption.
+
+{{research_lines}}
+
+{{/if}}## Rules
 
 {{rule_lines}}
 

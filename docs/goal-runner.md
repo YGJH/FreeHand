@@ -245,6 +245,10 @@ The control file is created with defaults only when missing and is never rewritt
   arrives. In-flight delegates finish and are recorded; clearing pause returns to `status: "running"`.
 - `reason` and `revision` are preserved and read-only here; core supervision updates them.
 - `advice` strings are included in each attempt brief.
+- `research` is an optional goal-supervisor packet `{"generation": N, "ids": [...], "lines": [...]}`. When its
+  generation is newer than the status `research_generation_seen` value, the built-in brief includes the
+  untrusted research lines once and the worker acknowledges the generation in `status.json`; core supervision
+  then advances the research runner cursor and clears the packet.
 
 Final stopped `message` values: `max_attempts`, `max_cost_usd`, `time_budget`, `deadline`, `control_stop` (or the
 control reason such as `off`), `all_workers_failed`, `interrupted`, or `error`. When several stop reasons coincide,

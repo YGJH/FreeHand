@@ -2072,7 +2072,7 @@ class Interactive:
                         continue
                     decision = goal.advance(
                         self.dir, on_review=lambda: self.renderer.notice(goal.reviewing_message()),
-                        cost_usd=cost)
+                        cost_usd=cost, grant=getattr(self, "_goal_research_grant", None))
                     if decision["action"] == "achieved":
                         self.renderer.notice(decision["message"], "ok")
                         session.set_goal_prompt(self.dir, False)
@@ -2822,6 +2822,8 @@ class Interactive:
             except goal.GoalError as exc:
                 self.say(str(exc), "err")
                 return None
+            if command.get("research_grant"):
+                self._goal_research_grant = str(command["research_grant"])
             action = command["action"]
             cost = self.agent.meta.get("cost_usd") if self.agent.meta.get("cost_known", True) else None
             if action == "off":
@@ -2863,6 +2865,7 @@ class Interactive:
                     session.set_goal_prompt(self.dir, True)
                     self.agent.load_prompt()
                     message = goal.continuation(state)
+                    goal.ack_continuation(self.dir, message)
                     self.say("Goal resumed.")
                     self.renderer.user(message)
                     self.start_turn(message)
@@ -3861,7 +3864,8 @@ JSON_SCHEMA = 1          # of the events `-p --json` prints; raised when an even
 
 
 def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, message: str | None = None,
-                 overrides: dict[str, Any] | None = None, goal_mode: bool = False) -> tuple[int, str]:
+                 overrides: dict[str, Any] | None = None, goal_mode: bool = False,
+                 research_grant: str | None = None) -> tuple[int, str]:
     """Run a session without the interface. A new one works on its task.md; with *message* an earlier one gets that
     as its next message (*overrides*: the model and effort for this run) and ends when the model replies. With
     *goal_mode* the session keeps taking turns while the /goal loop asks for one."""
@@ -3925,7 +3929,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                 session_dir,
                 on_review=lambda: (goal_event("reviewing", goal.reviewing_message(settings)) if json_out
                                    is not None else renderer.notice(goal.reviewing_message(settings), "dim")),
-                settings=settings, cost_usd=cost)
+                settings=settings, cost_usd=cost, grant=research_grant)
             action = str(decision.get("action") or "none")
             message = str(decision.get("message") or "")
             detail = str(decision.get("detail") or "")

@@ -299,6 +299,48 @@ may include an optional `research` object with `bottleneck`, `direction`, `next_
 agents can ask the reviewer for help with `freehand goal ask "question"`; `/goal review` asks for one manual
 review without advancing a round or rerunning the evaluator.
 
+**Research inbox.** A v2 spec may add an optional `research` block so project-owned tools can feed external
+findings to the loop without giving the harness any built-in web researcher:
+
+```json
+"research": {
+  "inbox": "research/inbox.jsonl",
+  "command": ["python3", "goal/research.py"],
+  "every_rounds": 4,
+  "every_seconds": 1800,
+  "timeout_s": 60,
+  "max_output_chars": 4000
+}
+```
+
+At least one of `inbox` or `command` is required. An inbox is a project-relative `.jsonl` file under `research/`
+(never a runner protocol file); missing inbox files are empty, not an error. Each line or command output record is
+`{"source": "...", "summary": "...", "revision": "...", "evidence": "research/evidence/file", "candidate":
+"research/candidates/file"}`; `source` and `summary` are required, referenced files must exist, stay inside the
+project without symlinks, and fit size limits (16 KiB record, 1 MiB evidence, 64 MiB candidate). Findings are
+deduplicated by normalized source, summary and referenced content hashes, stored under
+`.state/goal/research/`, and never added to the ledger or used to change scores, stalls, budgets or contracts.
+
+The optional producer `command` is an argv list run with `shell=False`, a fixed project working directory, an
+allowlisted environment (no provider credentials), bounded stdout, process-tree timeout, a single-flight lock and
+exponential failure backoff. It needs an invocation grant: `freehand goal run|resume --allow-research-command
+SHA256` or `freehand goal research --allow-research-command SHA256`. `freehand goal research --status` prints the
+required digest for the current spec, command and producer script contents; interactive `/goal
+--allow-research-command SHA256 ...` sets the same grant for that process. The producer reads one JSON object on
+stdin (`version`, `trigger`, `question`, `round`, `objective`, `best_metric`) and prints a JSON object with
+`findings`, a JSON array, or JSONL. Findings are ingested on each completed frozen round (not setup, paused or
+stopped) before the review trigger; the producer runs when `every_rounds` or `every_seconds` has elapsed since its
+last attempt (default `every_rounds: 4`).
+
+The main agent receives at most one sanitized continuation line per review round:
+`Research (untrusted; verify) [R000001] source: summary (+N pending)`, at most 300 characters, and only the
+included ID is acknowledged. The reviewer gets a bounded `<<<UNTRUSTED_DATA research inbox (new findings)>>>`
+block (at most 1500 characters) and its cursor advances only after a successful parsed review. Runner mode writes
+the packet to the control file once per generation; the built-in worker brief consumes it once and acknowledges
+through status `research_generation_seen`. `freehand goal research [--session SESSION] [--json]` prints status
+(default), `--ingest` consumes the inbox only, and a positional question invokes the authorized command once with
+`trigger: "manual"` without calling the reviewer. Legacy `/goal TEXT` has no research inbox.
+
 **External runner supervision.** A spec may include a `runner` block so an external, detached process drives the
 rounds instead of the model:
 
