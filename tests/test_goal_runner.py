@@ -1324,7 +1324,8 @@ def test_runner_reviewer_malformed_and_unavailable_continue_with_failures_and_co
         assert decision["action"] == "continue" and "invalid response" in decision.get("detail", "")
         state = goal.status(d)
         assert state["active"] is True
-        assert state["reviewer_failures"] == 1 and state["reviews"] == 1
+        assert state["reviewer_failures"] == 1 and state["reviews"] == 0
+        assert state["review_retry_round"] == 2
         assert state["last_review"] == "unavailable"
         assert "invalid response" in state["last_review_text"]
         assert state["reviewer_cost_usd"] == pytest.approx(0.25)

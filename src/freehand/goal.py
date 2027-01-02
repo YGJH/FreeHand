@@ -2076,6 +2076,9 @@ def _review_trigger_reason(state: dict[str, Any], settings: dict[str, Any] | Non
     last_round = int(state.get("last_review_round") or 0)
     if last_round == stops or int(state.get("last_ask_round") or 0) == stops:
         return None
+    retry_round = state.get("review_retry_round")
+    if retry_round and stops >= int(retry_round):
+        return "retry"
     every = _review_every(settings, state)
     if (state.get("mode") in ("auto", "setup") and every and stops >= 1
             and not int(state.get("reviews") or 0)):
@@ -2132,6 +2135,7 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
         # A failed review never consumes the first/periodic cadence: leave reviews and the
         # last_review_* stamps untouched so a transient outage retries on the next review stop.
         state["reviewer_failures"] = int(state.get("reviewer_failures") or 0) + 1
+        state["review_retry_round"] = stops + 1
         state["last_review"] = "unavailable"
         state["last_review_text"] = str(outcome.get("error") or "")
         entry["applied"] = "continue"
@@ -2140,6 +2144,7 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
         warning = str(outcome.get("error") or "Goal reviewer is unavailable.")
         return {"action": "continue",
                 "detail": (detail + "\n" + warning).strip() if detail else warning}
+    state.pop("review_retry_round", None)
     state["reviews"] = int(state.get("reviews") or 0) + 1
     state["last_review_round"] = stops
     state["last_review_at"] = time.time()
@@ -5088,11 +5093,13 @@ def _setup_review(session_dir: Path, state: dict[str, Any],
         # A failed review never consumes the first/periodic cadence: leave reviews and the
         # last_review_* stamps untouched so a transient outage retries on the next stop.
         state["reviewer_failures"] = int(state.get("reviewer_failures") or 0) + 1
+        state["review_retry_round"] = round_no + 1
         state["last_review"] = "unavailable"
         state["last_review_text"] = str(outcome.get("error") or "")
         entry["applied"] = "continue"
         _append_history(state, entry)
         return
+    state.pop("review_retry_round", None)
     state["reviews"] = int(state.get("reviews") or 0) + 1
     state["last_review_round"] = round_no
     state["last_review_at"] = time.time()
@@ -5397,6 +5404,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             # A failed review never consumes the first/periodic cadence: leave reviews and the
             # last_review_* stamps untouched so a transient outage retries on the next stop.
             state["reviewer_failures"] = int(state.get("reviewer_failures") or 0) + 1
+            state["review_retry_round"] = round_no + 1
             state["last_review"] = "unavailable"
             state["last_review_text"] = str(outcome.get("error") or "")
             entry["applied"] = "continue"
@@ -5408,6 +5416,7 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             ack_continuation(session_dir, message)
             return {"action": "continue", "message": message,
                     "detail": (detail + "\n" + warning).strip() if detail else warning}
+        state.pop("review_retry_round", None)
         state["reviews"] = int(state.get("reviews") or 0) + 1
         state["last_review_round"] = round_no
         state["last_review_at"] = time.time()

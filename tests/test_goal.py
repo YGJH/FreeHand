@@ -3015,3 +3015,23 @@ def test_failed_ask_does_not_move_review_baselines(isolated_home, tmp_path):
         assert state["reviews"] == 1
     finally:
         reviewer.close()
+
+
+def test_failed_periodic_review_retries_next_stop(tmp_path):
+    reviewer = FakeChat([{"content": "not json"},
+                         {"content": '{"verdict":"steer","reason":"x","advice":"try B"}'}])
+    try:
+        session.save_setting("goal_reviewer", {"provider": "openai-chat", "api_base": reviewer.url,
+                                               "model": "reviewer-model", "auth": "none"})
+        session_dir, _, _, _ = _start(tmp_path, changes={
+            "review": {"every": 4, "allow_achieved": False, "stall_rounds": None}})
+        for _ in range(4):
+            goal.advance(session_dir)
+        state = goal.status(session_dir)
+        assert state["reviews"] == 0 and state["reviewer_failures"] == 1
+        goal.advance(session_dir)
+        state = goal.status(session_dir)
+        assert state["reviews"] == 1 and state["advice"]["text"] == "try B"
+        assert state["review_history"][-1]["trigger"] == "retry"
+    finally:
+        reviewer.close()
