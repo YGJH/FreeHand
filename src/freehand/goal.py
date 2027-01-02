@@ -1015,6 +1015,21 @@ def _record_ledger(session_dir: Path, record: dict[str, Any]) -> None:
             os.fsync(handle.fileno())
         os.replace(tmp, ledger)
         return
+    numbers = [n for n in (_audit_int(_ledger_attempt(raw)) for raw in existing) if n is not None]
+    new_number = _audit_int(attempt)
+    if new_number is not None and any(number > new_number for number in numbers):
+        # Setup rows can be recorded before the late baseline 000; rewrite in attempt order so the
+        # ledger matches the numerically sorted records that verify replays.
+        ordered = [raw for raw in existing if _ledger_attempt(raw) is not None]
+        ordered.append(line)
+        ordered.sort(key=lambda raw: _audit_int(_ledger_attempt(raw)) or 0)
+        tmp = ledger.with_name(ledger.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(ordered) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, ledger)
+        return
     with open(ledger, "a", encoding="utf-8") as handle:
         handle.write(line + "\n")
         handle.flush()
@@ -1048,12 +1063,20 @@ def _ledger_records(session_dir: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _first_fingerprint_attempt(session_dir: Path, fingerprint: str | None) -> str | None:
+def _first_fingerprint_attempt(session_dir: Path, fingerprint: str | None,
+                               before: str | None = None) -> str | None:
     if not fingerprint:
         return None
+    limit = _audit_int(before) if before is not None else None
     for row in _ledger_records(session_dir):
-        if row.get("fingerprint") == fingerprint and row.get("attempt"):
-            return str(row["attempt"])
+        if row.get("fingerprint") != fingerprint or not row.get("attempt"):
+            continue
+        number = _audit_int(row.get("attempt"))
+        if limit is not None and number is not None and number >= limit:
+            # A crash-retried round can find its own row already in the ledger; a round is only a
+            # duplicate of an earlier attempt.
+            continue
+        return str(row["attempt"])
     return None
 
 
@@ -1574,7 +1597,7 @@ def _build_record(session_dir: Path, state: dict[str, Any], cwd: Path, round_no:
         "attempt": attempt_no, "round": int(round_no), "decision": decision, "parent": parent,
         "valid": bool(ev.get("valid")), "metric": ev.get("metric"), "error": ev.get("error"),
         "fingerprint": ev.get("fingerprint"),
-        "duplicate_of": _first_fingerprint_attempt(session_dir, ev.get("fingerprint")),
+        "duplicate_of": _first_fingerprint_attempt(session_dir, ev.get("fingerprint"), attempt_no),
         "frozen_ok": bool(ev.get("frozen_ok", True)),
         "artifact": ev.get("artifact"), "validator": ev.get("validator"),
         "evaluation": ev.get("evaluation"), "direction": ev.get("direction"),
@@ -5791,6 +5814,9 @@ def verify(session_dir: Path) -> dict[str, Any]:
 
     adopted_round = _audit_int(state.get("contract_adopted_round"))
 
+    pending_ids = {str(row.get("attempt")) for row in rows
+                   if row.get("decision") == "contract_pending"}
+
     def check_sequence(ids: list[str], label: str) -> None:
         if not ids:
             return
@@ -5800,7 +5826,17 @@ def verify(session_dir: Path) -> dict[str, Any]:
                 add_issue(f"{label} attempt ids are not numeric: {ids}")
                 return
             numbers.append(int(str(attempt_id)))
-        if not numbers or numbers[0] != 0 or any(b <= a for a, b in zip(numbers, numbers[1:])):
+        # Contract-pending setup rows are written before the late baseline 000, so they may lead
+        # the sequence; everything from 000 on must still increase.
+        start = 0
+        while start < len(numbers) and numbers[start] != 0:
+            start += 1
+        leading, main = numbers[:start], numbers[start:]
+        if not main or any(b <= a for a, b in zip(leading, leading[1:])) \
+                or any(b <= a for a, b in zip(main, main[1:])):
+            add_issue(f"{label} attempt ids are not strictly increasing from 000: {ids}")
+            return
+        if any(str(ids[i]) not in pending_ids for i in range(len(leading))):
             add_issue(f"{label} attempt ids are not strictly increasing from 000: {ids}")
             return
         missing = sorted(set(range(numbers[-1] + 1)) - set(numbers))
@@ -5853,12 +5889,19 @@ def verify(session_dir: Path) -> dict[str, Any]:
     recomputed_no_progress = 0
     checkpoint_streak = 0
     non_baseline_count = 0
+    pending_count = 0
     for row in rows:
         raw_id = row.get("attempt")
         attempt = str(raw_id) if raw_id is not None else "?"
         round_no = _audit_round_of(row, attempt)
         metric = _audit_number(row.get("metric"))
         valid = row.get("valid") is True and metric is not None
+        if row.get("decision") == "contract_pending":
+            pending_count += 1
+            if attempt == "000" or valid or row.get("fingerprint") is not None \
+                    or row.get("parent") is not None or row.get("best_improved") is True:
+                add_issue(f"contract_pending setup row at attempt {attempt} carries result fields")
+            continue
         best_before = best
         fingerprint = row.get("fingerprint")
         expected_duplicate: str | None = None
@@ -5958,9 +6001,9 @@ def verify(session_dir: Path) -> dict[str, Any]:
         gaps = sorted(set(range(row_numbers[-1] + 1)) - set(row_numbers)) if row_numbers else []
         adopted_stops = 1 if len(gaps) == 1 and gaps[0] > 0 else 0
     if mode == "session":
-        if state_stops != non_baseline_count + adopted_stops:
+        if state_stops != non_baseline_count + pending_count + adopted_stops:
             add_issue(f"stops mismatch: state {state_stops} != ledger rows "
-                      f"{non_baseline_count} + adoption stops {adopted_stops}")
+                      f"{non_baseline_count} + setup rows {pending_count} + adoption stops {adopted_stops}")
     else:
         if state_stops > non_baseline_count:
             add_issue(f"stops mismatch: state stops {state_stops} exceeds ledger rows {non_baseline_count}")

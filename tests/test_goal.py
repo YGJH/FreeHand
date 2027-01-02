@@ -702,6 +702,19 @@ def test_round_selection_keep_discard_invalid_and_parent_chain(isolated_home, tm
     records = _records(session_dir)
     assert records[4]["decision"] == "discard" and records[4]["duplicate_of"] == "002"
 
+
+def test_crash_retry_does_not_mark_round_as_its_own_duplicate(isolated_home, tmp_path):
+    session_dir, project, _state, _spec = _start(tmp_path)
+    saved_state = goal.state_path(session_dir).read_text(encoding="utf-8")   # baseline 000 only
+    _set_artifact(project, "3.0")
+    goal.advance(session_dir)           # attempt 001 reaches the ledger, then the process dies
+    goal.state_path(session_dir).write_text(saved_state, encoding="utf-8")
+    goal.advance(session_dir)
+    records = _records(session_dir)
+    retried = [rec for rec in records if rec["attempt"] == "001"]
+    assert len(retried) == 1 and retried[0]["metric"] == 3.0 and retried[0]["duplicate_of"] is None
+    assert goal.verify(session_dir)["ok"]
+
     # A deterministic validator failure marks the round invalid and counts as no progress.
     validator = _write_script(project, "reject.py", (
         "import os, sys\nfrom pathlib import Path\n"

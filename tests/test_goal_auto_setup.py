@@ -532,3 +532,18 @@ def test_failed_review_does_not_consume_first_review_cadence(tmp_path, monkeypat
     state = goal.status(session_dir)
     assert len(calls) == 2 and state["reviews"] == 1
     assert state["advice"]["text"] == "try A"
+
+
+def test_verify_accepts_setup_pending_rows_before_adoption(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    session_dir = tmp_path / "session"
+    goal.start_auto(session_dir, "raise the score", cwd=project)
+    assert goal.advance(session_dir)["action"] == "continue"
+    _write_contract(project, objective="raise the score", target=5.0)
+    assert goal.advance(session_dir)["action"] == "continue"
+    (project / "artifact.txt").write_text("2.0", encoding="utf-8")
+    goal.advance(session_dir)
+    report = goal.verify(session_dir)
+    assert report["ok"], report["issues"]
