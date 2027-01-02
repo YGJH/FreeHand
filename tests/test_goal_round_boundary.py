@@ -367,3 +367,71 @@ def test_interactive_goal_round_keeps_persistent_deadline_across_boundary(tmp_pa
         assert agent.submit("finish", interactive=True, goal_round=True) == ("replied", "finished")
     finally:
         srv.close()
+
+
+def test_background_bash_returns_at_once_and_reports_in_a_later_round(tmp_path):
+    srv = FakeResponses([
+        [call("bash", 1, command="echo begun; sleep 1; echo finished", background=True, timeout_s=30)],
+        [say("Next round.")],
+        [say("Third round.")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url, goal_round_tool_calls=1, goal_round_seconds=None)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        started = time.monotonic()
+        assert agent.submit("go", interactive=False, goal_round=True) == ("replied", "")
+        assert time.monotonic() - started < 0.6            # the call did not wait for the 1 s job
+        output = [i["output"] for i in agent.items if i.get("type") == "function_call_output"][-1]
+        assert "started background job 1" in output and "do not sleep-poll" in output
+        assert _journal(h)[-1]["kind"] == "goal_round_boundary"
+        wait_until(lambda: not agent._jobs, timeout=5, what="the background job to finish")
+        assert agent.submit("continue", interactive=False, goal_round=True) == ("replied", "Next round.")
+        assert "background job 1 finished" in json.dumps(srv.requests[1]["input"])
+        # The note is delivered once, not again on every later round.
+        assert agent.submit("again", interactive=False, goal_round=True) == ("replied", "Third round.")
+        assert json.dumps(srv.requests[2]["input"]).count("[harness] background job 1 finished") == 1
+    finally:
+        srv.close()
+
+
+def test_goal_round_deadline_ends_the_wait_for_a_background_job(tmp_path):
+    srv = FakeResponses([
+        [call("bash", 1, command="sleep 30", background=True, timeout_s=40)],
+        [say("Waiting on job 1.")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url, goal_round_tool_calls=100, goal_round_seconds=1)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        started = time.monotonic()
+        assert agent.submit("go", interactive=False, goal_round=True) == ("replied", "Waiting on job 1.")
+        assert 0.9 <= time.monotonic() - started < 10
+        boundary = [e for e in _journal(h) if e["kind"] == "goal_round_boundary"][-1]
+        assert boundary["reason"] == "seconds" and boundary["tool_calls"] == 1
+        assert len(srv.requests) == 2
+        # The job keeps its own timeout and stays alive past the boundary; its result reaches a later round.
+        assert agent._jobs and agent._jobs[0]["timeout"] == 40
+    finally:
+        agent._discard_background()
+        srv.close()
+
+
+def test_bash_rejects_a_non_boolean_background_argument(tmp_path):
+    srv = FakeResponses([
+        [call("bash", 1, command="touch marker", background="yes")],
+        [say("ok")],
+    ])
+    try:
+        h = make_session(tmp_path, srv.url, goal_round_tool_calls=10)
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        assert agent.submit("go", interactive=False, goal_round=True) == ("replied", "ok")
+        output = [i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output"][-1]
+        assert "background must be true or false" in output
+        assert not (tmp_path / "work" / "marker").exists()
+    finally:
+        srv.close()

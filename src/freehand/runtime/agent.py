@@ -327,13 +327,16 @@ def _tool_specs(user: str) -> list[dict[str, Any]]:
         "description": (
             f"Run a bash command (bash -lc) as {user} in the workdir from config.json. Returns combined stdout+stderr and the "
             "exit code; the process group is killed after timeout_s seconds (default from config.json). For a job that "
-            "should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later."
+            "should keep running, pass background true: the call returns at once and the result is delivered as a note "
+            "when the command finishes, so do not sleep-poll for it."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
                 "timeout_s": {"type": "integer", "description": "seconds before the command is killed"},
+                "background": {"type": "boolean",
+                               "description": "return at once and deliver the result as a note when it finishes"},
             },
             "required": ["command"],
             "additionalProperties": False,
@@ -1806,13 +1809,17 @@ class Agent:
             return f"bash: timeout_s must be a number of seconds, got {json.dumps(raw_timeout)[:200]}; the command was not run"
         if timeout < 1 or timeout > 86400:
             return f"bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"
+        background = args.get("background", False)
+        if type(background) is not bool:
+            return (f"bash: background must be true or false, got {json.dumps(background)[:200]}; "
+                    "the command was not run")
         requested = timeout
         round_deadline = getattr(self, "_round_deadline", None)
         if round_deadline is not None:
             left = round_deadline - time.monotonic()
             if left <= 0:
                 return "[harness] the goal round's time limit is reached; the command was not run"
-            if left < timeout:
+            if left < timeout and not background:
                 timeout = max(1, int(left) + (1 if left % 1 else 0))
         cwd = self.cfg.get("workdir") or "/app"
         Path(cwd).mkdir(parents=True, exist_ok=True)
@@ -1846,7 +1853,12 @@ class Agent:
             killed_children: list[int] = []
             bg_job: dict[str, Any] | None = None
             try:
-                rc = self._wait_command(p, timeout, wait_deadline)
+                if background and not cancelled:
+                    rc = 0
+                    bg_job = self._start_background(p, outfile, cmd, t1, wait_deadline, timeout, k,
+                                                    call_id=call_id, explicit=True)
+                else:
+                    rc = self._wait_command(p, timeout, wait_deadline)
             except _BackgroundCommand:
                 bg_job = self._start_background(p, outfile, cmd, t1, wait_deadline, timeout, k,
                                                 call_id=call_id)
@@ -1865,6 +1877,12 @@ class Agent:
         if bg_job is not None:
             self._last_tool_bg = bg_job
             elapsed = now() - t1
+            if background and not killed:
+                return (f"$ {cmd}\n"
+                        f"[harness] started background job {bg_job['id']} (pid {bg_job['pid']}, killed after "
+                        f"{bg_job['timeout']}s if still running). Its output goes to {outfile}; the result is "
+                        f"delivered as a note when it finishes; do not sleep-poll for it.\n"
+                        f"[background job {bg_job['id']}, {elapsed:.1f}s]")
             return (f"$ {cmd}\n"
                     f"[harness] the command is still running (pid {bg_job['pid']}); it was moved to background job "
                     f"{bg_job['id']} so the person's message can be answered now. Its output goes to {outfile}; "
@@ -1881,7 +1899,7 @@ class Agent:
                                       killed_children=len(killed_children))
         if timeout < requested:
             text += (f" [harness] timeout_s {requested} capped to {timeout}: the goal round ends in {timeout}s; "
-                     f"detach a longer job in a call that returns instead of waiting for it")
+                     f"pass background true for a longer job instead of waiting for it")
         return text
 
     def _bash_result_text(self, outfile: Path, cmd: str, rc: int, killed: bool, dur: float, timeout: int,
@@ -1949,13 +1967,14 @@ class Agent:
 
     def _start_background(self, p: subprocess.Popen, outfile: Path, cmd: str, t1: float,
                           deadline: float, timeout: int, k: int,
-                          call_id: str | None = None) -> dict[str, Any]:
+                          call_id: str | None = None, explicit: bool = False) -> dict[str, Any]:
         with self._bg_lock:
             self._bg_seq += 1
             job: dict[str, Any] = {
                 "id": self._bg_seq, "proc": p, "pid": p.pid, "command": cmd, "output": str(outfile),
                 "k": k, "t1": t1, "deadline": deadline, "timeout": timeout, "started": now(),
                 "rc": None, "killed": False, "dur": 0.0, "cancelled": False, "call_id": call_id,
+                "explicit": explicit,     # the model asked not to wait for it (background: true)
             }
             self._jobs.append(job)
         self.journal("tool_background", tool="bash", job=job["id"], pid=p.pid, command=cmd,
@@ -2032,17 +2051,31 @@ class Agent:
         with self._bg_lock:
             return bool(self._jobs or self._done_jobs)
 
-    def _wait_background(self) -> None:
+    def _has_blocking_background(self) -> bool:
+        """Whether a command the model was waiting for is still running (a steering move put it in the background)."""
+        with self._bg_lock:
+            return any(not job.get("explicit") for job in self._jobs)
+
+    def _wait_background(self, deadline: float | None = None) -> str:
         """Wait for a background command to finish or for a new message, so the model answers messages at once and
-        continues the task when the command ends."""
+        continues the task when the command ends. Returns "message", "done", "idle" or "deadline" (the time limit
+        passed with a job still running)."""
         while True:
             self._check_cancel()
             if self._has_pending_message():
-                return
+                return "message"
             with self._bg_lock:
-                if self._done_jobs or not self._jobs:
-                    return
-            self._bg_wake.wait(0.1)
+                if self._done_jobs:
+                    return "done"
+                if not self._jobs:
+                    return "idle"
+            wait = 0.1
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return "deadline"
+                wait = min(wait, left)
+            self._bg_wake.wait(wait)
             self._bg_wake.clear()
 
     def _wait_command(self, p: subprocess.Popen, timeout: int, deadline: float | None = None) -> int:
@@ -2289,6 +2322,21 @@ class Agent:
               and limit_s > 0 and elapsed >= limit_s):
             return "seconds", calls, round(elapsed, 1), float(limit_s)
         return None
+
+    def _goal_round_stop(self, boundary: tuple[str, int, float, float], reply: str,
+                         interactive: bool, start_turn: int) -> tuple[str, str] | None:
+        """End the turn at a goal round boundary and journal it; None lets the loop's stop checks decide instead."""
+        if self.meta["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
+            return None
+        if self._budget_stop():
+            return None
+        self._check_cancel()
+        reason, count, seconds, limit = boundary
+        overrun = (round(max(0.0, seconds - limit), 1) if reason == "seconds"
+                   else float(max(0, count - int(limit))))
+        self.journal("goal_round_boundary", reason=reason, tool_calls=count, seconds=seconds,
+                     limit=limit, overrun=overrun)
+        return ("replied" if interactive else "done"), reply
 
     def _round_deadline_at(self, start: float) -> float | None:
         """When the goal round's seconds limit runs out (monotonic), or None if it has none. Bash calls a goal
@@ -2578,25 +2626,27 @@ class Agent:
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
                 if self._has_background():
-                    self._wait_background()
+                    # Wait for the job, but never past the goal round's deadline: the loop still gets its round, and
+                    # a job left running keeps going and reports to a later round instead of holding this one open.
+                    why = self._wait_background(self._round_deadline if goal_round else None)
+                    if goal_round and why == "deadline":
+                        boundary = self._goal_round_boundary(round_calls, round_t0)
+                        if boundary is not None:
+                            stopped = self._goal_round_stop(boundary, reply, interactive, start_turn)
+                            if stopped is not None:
+                                return stopped
                     continue
                 return ("replied" if interactive else "done"), reply
             # An endless tool-call loop would never let an active goal loop evaluate a round. Only goal-loop
-            # callers opt in, and a running background command or a hard stop takes precedence.
+            # callers opt in; a hard stop takes precedence. A job the model asked to run in the background
+            # (background: true) does not hold the boundary: it keeps running and reports in a later round.
             if calls and goal_round:
                 boundary = self._goal_round_boundary(round_calls, round_t0)
-                if boundary is not None and not self._has_background():
-                    if self.meta["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
-                        continue
-                    if self._budget_stop():
-                        continue
-                    self._check_cancel()
-                    reason, count, seconds, limit = boundary
-                    overrun = (round(max(0.0, seconds - limit), 1) if reason == "seconds"
-                               else float(max(0, count - int(limit))))
-                    self.journal("goal_round_boundary", reason=reason, tool_calls=count, seconds=seconds,
-                                 limit=limit, overrun=overrun)
-                    return ("replied" if interactive else "done"), reply
+                if boundary is not None and not self._has_blocking_background():
+                    stopped = self._goal_round_stop(boundary, reply, interactive, start_turn)
+                    if stopped is not None:
+                        return stopped
+                    continue
 
 
 def main() -> int:
