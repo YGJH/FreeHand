@@ -2119,9 +2119,6 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
     outcome = _review_runner(session_dir, state, status, settings)
     cost = float(outcome.get("cost_usd") or 0.0)
     trigger = _review_trigger_reason(state, settings)
-    state["reviews"] = int(state.get("reviews") or 0) + 1
-    state["last_review_round"] = stops
-    state["last_review_at"] = time.time()
     state["last_review_spend_usd"] = _spent(state, None)
     state["reviewer_cost_usd"] = round(float(state.get("reviewer_cost_usd") or 0.0) + cost, 6)
     entry: dict[str, Any] = {"round": stops, "at": time.time(),
@@ -2132,6 +2129,8 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
                              "error": outcome.get("error"),
                              "trigger": trigger, "cost_usd": cost}
     if not outcome.get("ok"):
+        # A failed review never consumes the first/periodic cadence: leave reviews and the
+        # last_review_* stamps untouched so a transient outage retries on the next review stop.
         state["reviewer_failures"] = int(state.get("reviewer_failures") or 0) + 1
         state["last_review"] = "unavailable"
         state["last_review_text"] = str(outcome.get("error") or "")
@@ -2141,6 +2140,9 @@ def _apply_runner_review(session_dir: Path, state: dict[str, Any], status: dict[
         warning = str(outcome.get("error") or "Goal reviewer is unavailable.")
         return {"action": "continue",
                 "detail": (detail + "\n" + warning).strip() if detail else warning}
+    state["reviews"] = int(state.get("reviews") or 0) + 1
+    state["last_review_round"] = stops
+    state["last_review_at"] = time.time()
     verdict_value = str(outcome.get("verdict"))
     contract_changed, contract_note = _apply_outcome_contract(
         session_dir, state, _runner_cwd(state), outcome)
@@ -5072,9 +5074,6 @@ def _setup_review(session_dir: Path, state: dict[str, Any],
     review_s = round(time.monotonic() - started, 2)
     cost = float(outcome.get("cost_usd") or 0.0)
     round_no = int(state.get("stops") or 0)
-    state["reviews"] = int(state.get("reviews") or 0) + 1
-    state["last_review_round"] = round_no
-    state["last_review_at"] = time.time()
     state["last_review_spend_usd"] = _spent(state, cost_usd)
     state["reviewer_cost_usd"] = round(float(state.get("reviewer_cost_usd") or 0.0) + cost, 6)
     state["reviewer_time_s"] = round(float(state.get("reviewer_time_s") or 0.0) + review_s, 2)
@@ -5086,12 +5085,17 @@ def _setup_review(session_dir: Path, state: dict[str, Any],
                              "error": outcome.get("error"),
                              "trigger": trigger, "cost_usd": cost}
     if not outcome.get("ok"):
+        # A failed review never consumes the first/periodic cadence: leave reviews and the
+        # last_review_* stamps untouched so a transient outage retries on the next stop.
         state["reviewer_failures"] = int(state.get("reviewer_failures") or 0) + 1
         state["last_review"] = "unavailable"
         state["last_review_text"] = str(outcome.get("error") or "")
         entry["applied"] = "continue"
         _append_history(state, entry)
         return
+    state["reviews"] = int(state.get("reviews") or 0) + 1
+    state["last_review_round"] = round_no
+    state["last_review_at"] = time.time()
     verdict_value = str(outcome.get("verdict") or "continue")
     state["last_review"] = verdict_value
     state["last_review_text"] = outcome.get("reason") or ""
@@ -5379,9 +5383,6 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
         outcome = _review_v2(session_dir, state, settings)
         review_s = round(time.monotonic() - review_started, 2)
         cost = float(outcome.get("cost_usd") or 0.0)
-        state["reviews"] = int(state.get("reviews") or 0) + 1
-        state["last_review_round"] = round_no
-        state["last_review_at"] = time.time()
         state["last_review_spend_usd"] = _spent(state, cost_usd)
         state["reviewer_cost_usd"] = round(float(state.get("reviewer_cost_usd") or 0.0) + cost, 6)
         state["reviewer_time_s"] = round(float(state.get("reviewer_time_s") or 0.0) + review_s, 2)
@@ -5393,6 +5394,8 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
                                  "error": outcome.get("error"),
                                  "trigger": trigger, "cost_usd": cost}
         if not outcome.get("ok"):
+            # A failed review never consumes the first/periodic cadence: leave reviews and the
+            # last_review_* stamps untouched so a transient outage retries on the next stop.
             state["reviewer_failures"] = int(state.get("reviewer_failures") or 0) + 1
             state["last_review"] = "unavailable"
             state["last_review_text"] = str(outcome.get("error") or "")
@@ -5405,6 +5408,9 @@ def _advance_v2(session_dir: Path, state: dict[str, Any], *, on_review: Callable
             ack_continuation(session_dir, message)
             return {"action": "continue", "message": message,
                     "detail": (detail + "\n" + warning).strip() if detail else warning}
+        state["reviews"] = int(state.get("reviews") or 0) + 1
+        state["last_review_round"] = round_no
+        state["last_review_at"] = time.time()
         verdict_value = str(outcome.get("verdict"))
         contract_changed, contract_note = _apply_outcome_contract(session_dir, state, cwd, outcome)
         if contract_note:

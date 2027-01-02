@@ -504,3 +504,31 @@ def test_start_auto_reuse_baseline_copy_verifies(tmp_path):
     assert state["mode"] == "auto"
     report = goal.verify(session_dir)
     assert report["ok"] is True, report.get("issues")
+
+
+def test_failed_review_does_not_consume_first_review_cadence(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "artifact.txt").write_text("1.0", encoding="utf-8")
+    _write_contract(project, objective="raise the score", target=5.0, budget={"max_cost_usd": 5.0})
+    session_dir = tmp_path / "retry-review"
+    goal.start_auto(session_dir, "raise the score", cwd=project)
+    session.save_setting("goal_review_every", 4)
+    calls: list[int] = []
+
+    def fake(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            return {"ok": False, "error": "HTTP 429 subscription sharing"}
+        return {"ok": True, "verdict": "steer", "reason": "x", "advice": "try A", "cost_usd": 0.0}
+
+    monkeypatch.setattr(goal, "_review_v2", fake)
+    first = goal.advance(session_dir)
+    assert "HTTP 429" in first.get("detail", "")
+    state = goal.status(session_dir)
+    assert state["reviewer_failures"] == 1 and state["reviews"] == 0
+    assert state.get("last_review_round") in (None, 0)
+    goal.advance(session_dir)
+    state = goal.status(session_dir)
+    assert len(calls) == 2 and state["reviews"] == 1
+    assert state["advice"]["text"] == "try A"
